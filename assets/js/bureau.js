@@ -18,6 +18,8 @@ const Bureau = {
     this._carteReglages();
     this._plusieursFenetres();
     this._dictionnaire();
+    // Les menus du système dans les mots du projet : « Nouveau chapitre », « Rechercher dans le roman »
+    this._prete().then(() => window.bureau.menus?.({ nouveau: Roman.traduire('Nouvel épisode'), rechercher: Roman.traduire('Rechercher dans la série'), dans: Roman.traduire('dans la série') })).catch(() => {});
   },
 
   // ─── Les noms de la série dans le dictionnaire du correcteur (au démarrage, puis en revenant sur la fenêtre) ───
@@ -49,24 +51,6 @@ const Bureau = {
     }
     // En quittant la fenêtre, ce qui attendait d'être enregistré part tout de suite
     window.addEventListener('blur', () => { if (typeof Ecriture !== 'undefined' && Ecriture._notesAttente) Ecriture.viderNotes?.(); });
-    // En revenant, le brouillon affiché est relu : il a pu changer dans une autre fenêtre
-    window.addEventListener('focus', () => this._resynchroniser().catch(() => {}));
-  },
-
-  async _resynchroniser() {
-    if (typeof Ecriture === 'undefined' || !Ecriture.epId) return;
-    const champ = document.getElementById('ec-brouillon');
-    if (!champ || Object.keys(Ecriture._notesAttente || {}).length) return;
-    const cle = `brouillon:${Ecriture.epId}`;
-    const notes = await api.get('analyse_notes');
-    const ailleurs = notes?.[cle] ?? '';
-    if (ailleurs === champ.value) return;
-    Ecriture.notes[cle] = ailleurs;
-    const commentaires = `commentaires:${Ecriture.epId}`;
-    if (notes?.[commentaires] !== undefined) Ecriture.notes[commentaires] = notes[commentaires];
-    else delete Ecriture.notes[commentaires];
-    Ecriture.rendreVue();
-    toast('Ce brouillon a changé dans une autre fenêtre : il est à jour.', 'info');
   },
 
   // Même chose qu'un clic sur le menu, en attendant que l'onglet soit prêt (palette.js)
@@ -81,6 +65,8 @@ const Bureau = {
 
   async commande(nom, valeur) {
     await this._prete();
+    // Projet abîmé : il n'y a pas d'onglet à ouvrir, seulement une sauvegarde à reprendre
+    if (Projets.actuel()?.panne && !['fichier-projet', 'sauvegarde-faite'].includes(nom)) return;
     if (nom === 'onglet') {
       if (!(await this._ouvrirOnglet(String(valeur)))) toast('Cet onglet est masqué (Config → Interface).', 'info');
     } else if (nom === 'recherche' || nom === 'chercher') {
@@ -141,7 +127,8 @@ const Bureau = {
     const fichierDe = e => [...(e.dataTransfer?.items || [])].some(i => i.kind === 'file');
     window.addEventListener('dragover', e => { if (fichierDe(e)) e.preventDefault(); });
     window.addEventListener('drop', async e => {
-      if (!e.dataTransfer?.files?.length) return;
+      // Une zone de la page l'a déjà pris (le script lâché sur un épisode)
+      if (e.defaultPrevented || !e.dataTransfer?.files?.length) return;
       // Les champs qui acceptent un fichier (images, scripts) gardent leur comportement
       if (e.target instanceof Element && e.target.closest('input[type=file], .pt-depot, [data-depot]')) return;
       e.preventDefault();
@@ -160,11 +147,12 @@ const Bureau = {
 
   async recevoirProjet(j) {
     if (!j || j.error) { toast(j?.error || 'Ce fichier n\'a pas pu être lu.', 'error'); return; }
-    await this._ouvrirOnglet('settings');
+    const panne = Projets.actuel()?.panne;
+    if (!panne) await this._ouvrirOnglet('settings');
     await this._attendrePortable();
     Portable.recu = j;
     Portable.nom = j.existe ? `${j.nom} (importé)` : j.nom;
-    Portable.mode = 'nouveau';
+    Portable.mode = panne ? 'remplacer' : 'nouveau';
     Portable.rendre();
     document.getElementById('portable-panel')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     toast(`« ${j.nom} » est prêt à être importé : vérifie puis valide.`, 'info');
@@ -280,6 +268,7 @@ const Bureau = {
   },
 
   _capturer(i) {
+    this._finCapture?.();
     this._capture = i;
     this._rendreCarte();
     const ecouter = e => {
@@ -291,8 +280,18 @@ const Bureau = {
       fin();
       this._raccourci('regler', i, touche);
     };
-    const fin = () => { document.removeEventListener('keydown', ecouter, true); this._capture = null; this._rendreCarte(); };
+    const fin = () => {
+      document.removeEventListener('keydown', ecouter, true);
+      document.removeEventListener('mousedown', ailleurs, true);
+      this._capture = null;
+      this._finCapture = null;
+      this._rendreCarte();
+    };
+    // Un clic ailleurs annule : sinon le clavier resterait pris, même dans le brouillon
+    const ailleurs = e => { if (!e.target.closest?.('.bu-touche')) fin(); };
+    this._finCapture = fin;
     document.addEventListener('keydown', ecouter, true);
+    document.addEventListener('mousedown', ailleurs, true);
   },
 
   // Une touche du clavier en raccourci de menu Electron (« CmdOrCtrl+Shift+E »), ou rien si elle ne suffit pas
@@ -351,6 +350,7 @@ const Bureau = {
     if (!d || d.format !== 'continuite-reglages' || typeof d.notes !== 'object') { toast('Ce fichier n\'est pas un fichier de réglages de Continuité.', 'error'); return; }
     const notes = Object.entries(d.notes || {}).filter(([cle, v]) => this.REGLAGES_NOTES.includes(cle) && typeof v === 'string' && v.length < 500000);
     for (const [, v] of notes) { try { JSON.parse(v); } catch (e) { toast('Le fichier de réglages est abîmé.', 'error'); return; } }
+    if (!await peutPartir()) return;
     if (!confirm(`Reprendre ces réglages dans le projet ouvert ? (${notes.map(([c]) => c).join(', ') || 'rien'}${Array.isArray(d.raccourcis) && d.raccourcis.length ? ', raccourcis' : ''}) Tes textes ne changent pas.`)) return;
     for (const [cle, valeur] of notes) await api.put('analyse_notes', { cle, valeur });
     if (window.bureau.raccourcis && Array.isArray(d.raccourcis)) {
@@ -367,9 +367,11 @@ const Bureau = {
     const r = this.surveille || {};
     const quand = d => new Date(d).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' });
     const code = j => `S${j.saison}E${String(j.numero).padStart(2, '0')}`;
+    const maj = t => t.charAt(0).toUpperCase() + t.slice(1), serie = Roman.type === 'serie';
+    const noms = serie || Roman.plusieurs ? `${serie ? '« S2E05 », ' : ''}« 2x05 » ou « ${maj(Roman.haut.s)} 2 ${Roman.unite.s} 5 »` : `« ${maj(Roman.unite.s)} 5 »`;
     const statut = { importe: 'importé', remplace: 'repris (ancien texte dans les Versions)', erreur: 'illisible' };
     return `<h3 class="an-label">Dossier surveillé</h3>
-      <p class="settings-card-subtitle">Tu écris dans Final Draft, Word, Fountain, Montage… ? Choisis le dossier de tes scripts : quand un fichier change, l'app reprend son texte dans l'épisode. Le nom du fichier donne l'épisode (« S2E05 », « 2x05 » ou « Saison 2 épisode 5 »). L'ancien texte reste dans les Versions de l'épisode ; les fichiers « old », « copie » ou « ancien » sont laissés de côté. Au premier passage, seuls les épisodes encore vides sont remplis.</p>
+      <p class="settings-card-subtitle">Tu écris dans Final Draft, Word, Fountain, Montage… ? Choisis le dossier de tes scripts : quand un fichier change, l'app reprend son texte dans l'épisode. Le nom du fichier donne l'épisode (<span class="vo-brut">${esc(noms)}</span>). L'ancien texte reste dans les Versions de l'épisode ; les fichiers « old », « copie » ou « ancien » sont laissés de côté. Au premier passage, seuls les épisodes encore vides sont remplis.</p>
       <div class="bu-ligne">
         <span class="bu-dossier">${r.dossier ? esc(r.dossier) : '<em>Aucun dossier surveillé pour ce projet</em>'}</span>
         <button type="button" class="btn btn-secondary btn-sm" onclick="Bureau._surveiller('choisir')">${r.dossier ? 'Changer' : 'Choisir un dossier'}</button>

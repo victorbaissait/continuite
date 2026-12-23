@@ -96,7 +96,7 @@ const Comparateur = {
     return `
       <div class="empty-state comparateur-empty">
         <div class="empty-icon">⇄</div>
-        <div class="empty-title">Sélectionnez deux épisodes</div>
+        <div class="empty-title">Sélectionne deux épisodes</div>
         <div class="empty-sub">Le comparateur cherchera les zones miroir : personnages, décors, thèmes, promesses, mots et scènes proches.</div>
       </div>
     `;
@@ -128,7 +128,7 @@ const Comparateur = {
 
   async compare() {
     if (!this.canCompare()) {
-      toast('Choisissez deux épisodes différents', 'error');
+      toast('Choisis deux épisodes différents', 'error');
       return;
     }
     this.loading = true;
@@ -223,9 +223,9 @@ const Comparateur = {
         <div class="comparateur-code">${this._escape(ep.code)}</div>
         <div class="comparateur-title">${this._escape(ep.titre || 'Sans titre')}</div>
         <div class="comparateur-mini-stats">
-          <span>${ep.stats.nb_scenes || 0} scènes</span>
+          <span>${accorder(ep.stats.nb_scenes || 0, 'scènes')}</span>
           <span>${ep.stats.nb_repliques_total || 0} répl.</span>
-          <span>${ep.stats.nb_mots || 0} mots</span>
+          <span>${accorder(ep.stats.nb_mots || 0, 'mots')}</span>
         </div>
       </div>
     `;
@@ -243,7 +243,7 @@ const Comparateur = {
           <div class="comparateur-word-cloud">
             ${shared.length ? shared.slice(0, 24).map(w => `
               <span title="${w.a} occurrence(s) dans ${this._escape(this.result.episode_a.code)} · ${w.b} dans ${this._escape(this.result.episode_b.code)}">
-                ${this._escape(w.mot)}
+                <span class="vo-brut">${this._escape(w.mot)}</span>
                 <small>${w.total} (${w.a}/${w.b})</small>
               </span>
             `).join('') : '<span class="comparateur-muted">Aucun mot fort partagé</span>'}
@@ -260,7 +260,7 @@ const Comparateur = {
     const renderRows = rows => rows.length ? rows.map(p => `
       <div class="comparateur-promise">
         <strong>${this._escape(p.titre)}</strong>
-        <span>${this._escape(p.type_promesse || 'promesse')} · ${this._escape(p.statut || '')}</span>
+        <span>${this._escape(Themes.promiseTypeMeta(p.type_promesse).label)} · ${this._escape(Themes.promiseStatusMeta(p.statut).label)}</span>
       </div>
     `).join('') : '<div class="comparateur-muted">Aucune promesse</div>';
 
@@ -300,8 +300,8 @@ const Comparateur = {
             ${(structure?.rows || []).map(row => `
               <div class="${row.same ? 'is-same' : ''}">
                 <span>${this._escape(row.label)}</span>
-                <strong>${this._escape(row.a ?? '—')}</strong>
-                <em>${this._escape(row.b ?? '—')}</em>
+                <strong>${this._escape(Journal.valeur(row.cle, row.a) || '—')}</strong>
+                <em>${this._escape(Journal.valeur(row.cle, row.b) || '—')}</em>
               </div>
             `).join('')}
           </div>

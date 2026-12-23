@@ -87,6 +87,8 @@ jobs:
           }
 
       - name: Essais (serveur PHP, sauvegarde automatique, mises à jour)
+        # Avec bash, le premier essai raté arrête tout ; avec PowerShell (Windows), seul le dernier compterait
+        shell: bash
         run: |
           npm run test:serveur
           npm run test:sauvegarde
@@ -94,6 +96,8 @@ jobs:
           npm run test:verrou
           npm run test:surveillance
           npm run test:lecture-reseau
+          npm run test:robustesse
+          npm run test:calculs
 
       - name: Fabrication des installateurs
         run: npx electron-builder ${{ matrix.dist }} --publish never

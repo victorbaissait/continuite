@@ -3,7 +3,7 @@
 // Noms écrits de deux façons, personnage mort qui reparle, âge qui ne colle pas, dates qui reculent
 
 function sansAccents(string $t): string {
-    return strtolower((string)iconv('UTF-8', 'ASCII//TRANSLIT', $t));
+    return normaliserNomPersoPourMatch($t);
 }
 
 // Distance d'édition au caractère près (levenshtein compte les octets, pas les lettres accentuées)
@@ -31,6 +31,7 @@ function continuite(PDO $db): array {
     $ignores = json_decode((string)$db->query("SELECT valeur FROM analyse_notes WHERE cle = 'continuite-ignores'")->fetchColumn(), true);
     $ignores = is_array($ignores) ? $ignores : [];
 
+    $nommer = nommeurEcriture($db);
     // Qui parle, où, et combien de fois
     $parle = [];
     foreach ($lignes as $id => $lu) foreach ($lu['lignes'] as [$sc, $qui, $t]) {
@@ -48,8 +49,10 @@ function continuite(PDO $db): array {
     $vu = [];
     foreach ($noms as $i => $a) foreach (array_slice($noms, $i + 1) as $b) {
         $na = sansAccents($a); $nb = sansAccents($b);
-        $proche = $na === $nb || (mb_strlen($a) >= 5 && distanceNoms($na, $nb) === 1 && !preg_match('/\d/', $a . $b));
+        $proche = $na === $nb || (min(mb_strlen($a), mb_strlen($b)) >= 4 && max(mb_strlen($a), mb_strlen($b)) >= 5 && !preg_match('/\d/', $a . $b) && distanceNoms($na, $nb) === 1);
         if (!$proche || isset($vu["$a|$b"])) continue;
+        // JULIE et JULIEN ont chacun leur fiche, ou MIMI est déjà rangée sous Marie : rien à signaler
+        if ($na !== $nb && ($fa = matcherPersonnageDepuisNom($a, $fiches)) && matcherPersonnageDepuisNom($b, $fiches)) continue;
         $vu["$a|$b"] = true;
         [$rare, $courant] = array_sum($parle[$a]) < array_sum($parle[$b]) ? [$a, $b] : [$b, $a];
         $ep = array_key_first($parle[$rare]);
@@ -59,7 +62,11 @@ function continuite(PDO $db): array {
     // 2. Un personnage mort qui reparle plus tard, hors flashback
     foreach ($morts as $nom => $epMort) {
         if (!isset($rang[(int)$epMort])) continue;
-        foreach ($parle[$nom] ?? [] as $id => $n) {
+        // Sous toutes ses graphies : « LÉONIE », « LEONIE », ou un nom rangé sous sa fiche
+        $dit = [];
+        foreach ($parle as $q => $eps) if ((string)$q === (string)$nom || $nommer((string)$q) === $nommer((string)$nom)) foreach ($eps as $id => $n) $dit[$id] = ($dit[$id] ?? 0) + $n;
+        ksort($dit);
+        foreach ($dit as $id => $n) {
             if ($rang[$id] <= $rang[(int)$epMort] || !empty($episodes[$id]['flash'])) continue;
             $ajouter("mort:$nom:$id", 'Mort qui reparle', "$nom est mort plus tôt, et reparle ici ($n réplique(s)) sans que l'épisode soit marqué comme flashback.", $id, $nom);
         }
@@ -68,15 +75,19 @@ function continuite(PDO $db): array {
     // 3. L'âge dit dans le texte, comparé à la fiche (date de naissance et date dans l'histoire)
     foreach ($fiches as $f) {
         $nom = mb_strtoupper(trim($f['prenom'] ?: $f['nom']), 'UTF-8');
-        if ($nom === '' || empty($parle[$nom])) continue;
-        foreach (array_keys($parle[$nom]) as $id) {
+        $siens = array_filter(array_keys($parle), fn($q) => (int)(matcherPersonnageDepuisNom((string)$q, $fiches)['id'] ?? 0) === (int)$f['id']);
+        if ($nom === '' || !$siens) continue;
+        foreach (array_unique(array_merge(...array_map(fn($q) => array_keys($parle[$q]), array_values($siens)))) as $id) {
             foreach ($lignes[$id]['lignes'] as [$sc, $qui, $t]) {
-                if ($qui !== $nom || !preg_match("/\\bj'ai\\s+(\\d{1,3})\\s+ans\\b/iu", $t, $m)) continue;
+                if ($qui === null || !in_array($qui, $siens, true) || !preg_match("/\\bj'ai\\s+(\\d{1,3})\\s+ans\\b" . PAS_UN_AGE . '/iu', $t, $m)) continue;
                 $dit = (int)$m[1];
                 $attendu = null;
-                if ($f['date_naissance'] && !empty($episodes[$id]['date_diege'])) {
-                    $attendu = (int)date_diff(date_create($f['date_naissance']), date_create($episodes[$id]['date_diege']))->y;
-                } elseif ((int)$f['age'] > 0) {
+                // Une date illisible (« vers 1980 », vieille base) ne compte pas, au lieu de faire échouer toute la vue
+                $ne = dateReelle($f['date_naissance']);
+                $quand = dateReelle($episodes[$id]['date_diege'] ?? null);
+                if ($ne && $quand) {
+                    $attendu = (int)date_diff($ne, $quand)->y;
+                } elseif ((int)$f['age'] > 0 && empty($episodes[$id]['flash'])) {
                     $attendu = (int)$f['age'];
                 }
                 if ($attendu !== null && abs($attendu - $dit) > 1) $ajouter("age:$nom:$id", 'Âge qui ne colle pas', "$nom dit avoir $dit ans ; d'après sa fiche, il ou elle en a $attendu à ce moment de l'histoire.", $id, $nom);

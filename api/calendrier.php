@@ -97,7 +97,7 @@ function calendrierSerie(PDO $db): array {
                     }
                 }
                 // L'âge dit par un personnage, pour le comparer d'un épisode à l'autre
-                if ($qui !== '' && preg_match("/\\bj'ai\\s+([\\p{L}\\d][\\p{L}\\d -]{0,30}?)\\s+ans\\b/iu", $t, $m)) {
+                if ($qui !== '' && preg_match("/\\bj'ai\\s+([\\p{L}\\d][\\p{L}\\d -]{0,30}?)\\s+ans\\b" . PAS_UN_AGE . '/iu', $t, $m)) {
                     $n = nombreFrancais($m[1]);
                     if ($n !== null && $n > 0 && $n < 130) $repliques[$qui][] = ['ep' => $e['id'], 'date' => $e['date'], 'age' => $n];
                 }
@@ -122,10 +122,9 @@ function calendrierSerie(PDO $db): array {
 
     // 4. Un âge qui ne suit pas le temps : 30 ans en 2016, 30 ans encore en 2018
     $fiches = [];
-    foreach ($db->query('SELECT prenom, nom_affichage, date_naissance, age FROM personnages')->fetchAll() as $p) {
-        $nom = trim((string)($p['prenom'] ?: $p['nom_affichage']));
-        if ($nom !== '') $fiches[$nom] = $p;
-    }
+    $personnages = $db->query('SELECT id, prenom, nom, nom_affichage, date_naissance, age FROM personnages')->fetchAll();
+    $courts = nomsCourts($personnages);
+    foreach ($personnages as $p) $fiches[$courts[(int)$p['id']]] = $p;
     foreach ($repliques as $nom => $dits) {
         // La continuité compare déjà le texte à la fiche : ici, seulement ceux qu'aucune fiche ne date
         if (!empty($fiches[$nom]['date_naissance']) || (int)($fiches[$nom]['age'] ?? 0) > 0) continue;
@@ -148,14 +147,18 @@ function calendrierSerie(PDO $db): array {
         foreach ($episodes as $e) if ($e['date'] && !$e['flashback']) $parDate[$e['date']][] = $e['id'];
         $mentionne = function (string $date) use ($episodes): ?int {
             foreach ($episodes as $e) {
-                if (!$e['date'] || abs(strtotime($e['date']) - strtotime($date)) > 3 * 86400) continue;
+                if (!$e['date'] || abs(strtotime($e['date']) - strtotime($date)) > 3.5 * 86400) continue;
                 foreach ($e['scenes'] as $sc) foreach ($sc['lignes'] as [, $t]) if (preg_match('/\banniversaire\b/iu', $t)) return $e['id'];
             }
             return null;
         };
+        // Une histoire de plusieurs siècles : seulement les années où il se passe quelque chose
+        $annees = range((int)substr($periode['debut'], 0, 4), (int)substr($periode['fin'], 0, 4));
+        if (count($annees) > 120) $annees = array_values(array_unique(array_map(fn($e) => (int)substr((string)$e['date'], 0, 4), array_filter($episodes, fn($e) => $e['date']))));
         foreach ($fiches as $nom => $p) {
             if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', (string)$p['date_naissance'], $n)) continue;
-            for ($an = (int)substr($periode['debut'], 0, 4); $an <= (int)substr($periode['fin'], 0, 4); $an++) {
+            foreach ($annees as $an) {
+                if ($an <= (int)$n[1]) continue; // pas encore né, ou le jour même de sa naissance
                 $jour = sprintf('%04d-%s-%s', $an, $n[2], $n[3] === '29' && $n[2] === '02' && !checkdate(2, 29, $an) ? '28' : $n[3]);
                 if ($jour < $periode['debut'] || $jour > $periode['fin']) continue;
                 $anniversaires[] = ['nom' => $nom, 'date' => $jour, 'age' => $an - (int)$n[1], 'eps' => $parDate[$jour] ?? [], 'fete' => $mentionne($jour)];
@@ -167,7 +170,7 @@ function calendrierSerie(PDO $db): array {
     $numeros = $db->query('SELECT id, numero_episode FROM episodes')->fetchAll(PDO::FETCH_KEY_PAIR);
     // Les points écartés à la main ne reviennent plus
     $ignores = lireNoteJson($db, 'calendrier-ignores') ?? [];
-    foreach ($alertes as &$a) $a['cle'] = $a['type'] . ':' . $a['ep'] . ':' . ($a['fete'] ?? $a['nom'] ?? $a['autre'] ?? $a['dit'] ?? '');
+    foreach ($alertes as &$a) $a['cle'] = $a['type'] . ':' . $a['ep'] . ':' . ($a['fete'] ?? $a['nom'] ?? $a['autre'] ?? $a['quoi'] ?? $a['dit'] ?? '');
     unset($a);
     $alertes = array_values(array_filter($alertes, fn($a) => !in_array($a['cle'], $ignores, true)));
     return [

@@ -34,7 +34,7 @@ const Aide = {
     if (this.guide) return this.guide;
     const r = await fetch('docs/GUIDE.md', { cache: 'no-cache' });
     if (!r.ok) throw new Error('Le guide est introuvable.');
-    this.guide = await r.text();
+    this.guide = (await r.text()).replace(/\r\n?/g, '\n');
     return this.guide;
   },
 
@@ -73,7 +73,7 @@ const Aide = {
 
   // Un Markdown simple (titres, listes, tableaux, gras, code, liens) ; tout est échappé d'abord
   _html(md, surligner = '') {
-    const plat = t => String(t).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    const plat = sansAccent;
     const cible = surligner ? plat(surligner) : '';
     const enLigne = t => esc(t)
       .replace(/`([^`]+)`/g, '<code>$1</code>')

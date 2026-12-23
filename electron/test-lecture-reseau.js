@@ -61,6 +61,16 @@ const demander = (port, chemin, methode = 'GET') => new Promise(resolve => {
   const apres = await demander(port, `/t/${jeton}`);
   verifier('arrêté : plus rien ne répond', apres.status === 0 && !r.actif());
 
+  // Plusieurs clics d'affilée : un seul serveur, et « arrêter » n'en laisse aucun
+  const ouverts = [];
+  const creer = http.createServer;
+  http.createServer = (...args) => { const s = creer(...args); ouverts.push(s); return s; };
+  await Promise.all([1, 2, 3, 4].map(() => r.demarrer({ titre: 'x', lignes: [{ qui: 'A', texte: 'b' }] })));
+  const pendant = ouverts.filter(s => s.listening).length;
+  await r.arreter();
+  http.createServer = creer;
+  verifier('clics répétés : un seul serveur, puis aucun', pendant === 1 && !ouverts.some(s => s.listening), `${pendant} puis ${ouverts.filter(s => s.listening).length}`);
+
   if (echecs.length) { console.error(`\n${echecs.length} échec(s)`); process.exit(1); }
   console.log('\nLecture en réseau : tout est bon.');
 })().catch(e => { console.error('✗ ' + e.message); process.exit(1); });

@@ -7,11 +7,11 @@ const PORTABLE_VERSION = 1;
 // Les fichiers du projet qui voyagent toujours, à côté de la base
 const PORTABLE_FICHIERS = ['projet.json', 'analyse-cache.json', 'analyse-expressions.json', 'ecriture-cache.json', 'ecriture-lignes.json'];
 const PORTABLE_MEDIA = '/^[a-z0-9-]{1,80}\.(png|jpg|jpeg|webp|wav|webm|ogg|mp3|m4a|mp4)$/';
-const PORTABLE_MAX = 512 * 1024 * 1024;
+const PORTABLE_MAX = 2 * 1024 * 1024 * 1024 - 1;
 
 function dossierImports(): string {
     $dossier = PROJETS_RACINE . '/imports';
-    if (!is_dir($dossier)) mkdir($dossier, 0775, true);
+    if (!is_dir($dossier)) @mkdir($dossier, 0775, true);
     return $dossier;
 }
 
@@ -38,7 +38,7 @@ function mediasProjet(string $slug): array {
     return $medias;
 }
 
-// Ce que PHP accepte vraiment d'un seul envoi (post_max_size), au plus 512 Mo
+// Ce que PHP accepte vraiment d'un seul envoi (post_max_size), au plus 2 Go
 function limiteEnvoi(): int {
     $v = trim((string)ini_get('post_max_size'));
     $n = (float)$v;
@@ -65,14 +65,14 @@ function taillesPortable(string $slug): array {
     ] + $groupes;
 }
 
-// Construit l'archive dans un fichier temporaire et renvoie son chemin
 // Une copie partielle : une seule saison, ou la bible sans aucun épisode. Tout ce qui pointe vers un
-// épisode retiré part avec lui ; un décor garde sa fiche mais perd sa « première apparition »
-function reduirePortable(PDO $copie, string $portee): void {
-    if ($portee === 'tout') return;
+// épisode retiré part avec lui ; un décor garde sa fiche mais perd sa « première apparition ».
+// $autrui : le projet entier, mais pour quelqu'un d'autre : sans lecteurs, journal, ni restes d'épisodes supprimés
+function reduirePortable(PDO $copie, string $portee, bool $autrui = false): void {
+    if ($portee === 'tout' && !$autrui) return;
     $copie->exec('PRAGMA foreign_keys = ON');
     if ($portee === 'bible') $copie->exec('DELETE FROM episodes');
-    else $copie->prepare('DELETE FROM saisons WHERE numero != ?')->execute([(int)substr($portee, 1)]);
+    elseif ($portee !== 'tout') $copie->prepare('DELETE FROM saisons WHERE numero != ?')->execute([(int)substr($portee, 1)]);
     foreach ($copie->query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")->fetchAll(PDO::FETCH_COLUMN) as $table) {
         if ($table === 'episodes') continue;
         foreach ($copie->query('PRAGMA table_info("' . str_replace('"', '""', $table) . '")')->fetchAll() as $col) {
@@ -81,9 +81,11 @@ function reduirePortable(PDO $copie, string $portee): void {
             $t = '"' . str_replace('"', '""', $table) . '"';
             $q = '"' . str_replace('"', '""', $c) . '"';
             if (str_starts_with($c, 'premiere')) $copie->exec("UPDATE $t SET $q = NULL WHERE $q IS NOT NULL AND $q NOT IN (SELECT id FROM episodes)");
-            else $copie->exec("DELETE FROM $t WHERE $q IS NOT NULL AND $q NOT IN (SELECT id FROM episodes)");
+            // Zéro : la fiche dessinée d'un personnage, qui n'est dans aucun épisode
+            else $copie->exec("DELETE FROM $t WHERE $q IS NOT NULL AND $q != 0 AND $q NOT IN (SELECT id FROM episodes)");
         }
     }
+    retirerNotesAbsentes($copie);
     // Un secret appris dans un épisode absent redevient « à noter »
     $note = $copie->query("SELECT valeur FROM analyse_notes WHERE cle = 'secrets'")->fetchColumn();
     $d = json_decode((string)$note, true);
@@ -112,7 +114,45 @@ function reduirePortable(PDO $copie, string $portee): void {
     }
 }
 
-function construirePortable(string $slug, array $garder, string $portee = 'tout'): string {
+/**
+ * Dans une copie partielle, rien ne doit rester des épisodes gardés à la maison : ni leurs brouillons, notes, commentaires et
+ * plans, ni le journal des modifications, ni les phrases relevées dans leurs scripts, ni les lecteurs (noms, téléphones), ni ton suivi d'écriture.
+ */
+function retirerNotesAbsentes(PDO $copie): void {
+    $ids = array_flip($copie->query('SELECT id FROM episodes')->fetchAll(PDO::FETCH_COLUMN));
+    $saisons = array_flip($copie->query('SELECT DISTINCT s.numero FROM saisons s JOIN episodes e ON e.saison_id = s.id')->fetchAll(PDO::FETCH_COLUMN));
+    $textes = mb_strtolower(implode("\n", $copie->query("SELECT COALESCE(texte_episode, '') FROM episodes")->fetchAll(PDO::FETCH_COLUMN)));
+    $simple = fn($s) => typoSimple(mb_strtolower($s, 'UTF-8'));
+    $textes = $simple($textes);
+    $perso = ['reprise', 'sprints', 'seances', 'seances-heures', 'aveugle', 'objets-ignores', 'continuite-ignores', 'film-pivots', 'prod-bd'];
+    $suppr = $copie->prepare('DELETE FROM analyse_notes WHERE cle = ?');
+    $maj = $copie->prepare('UPDATE analyse_notes SET valeur = ? WHERE cle = ?');
+    foreach ($copie->query('SELECT cle, valeur FROM analyse_notes')->fetchAll(PDO::FETCH_ASSOC) as $n) {
+        $cle = (string)$n['cle'];
+        [$genre, $suite] = array_pad(explode(':', $cle, 2), 2, '');
+        if ($suite === '') { if (in_array($cle, $perso, true)) $suppr->execute([$cle]); continue; }
+        if ($genre === 'arc') {
+            // L'arc d'un personnage : une étape par épisode, ou par scène (« 12:3 »)
+            $d = json_decode((string)$n['valeur'], true);
+            if (is_array($d)) $maj->execute([json_encode((object)array_filter($d, fn($k) => !preg_match('/^(\d+)(?=:|$)/', (string)$k, $m) || isset($ids[(int)$m[1]]), ARRAY_FILTER_USE_KEY), JSON_UNESCAPED_UNICODE), $cle]);
+        } elseif ($genre === 'pub-brief') {
+            if (!isset($saisons[(int)$suite])) $suppr->execute([$cle]);
+        } elseif (in_array($genre, ['gag', 'expression', 'expression-perso', 'expression-masquee', 'mot-masque'], true)) {
+            if (!str_contains($textes, $simple($suite))) $suppr->execute([$cle]);
+        } elseif ($genre === 'liege') {
+            $suppr->execute([$cle]);
+        } elseif (preg_match('/^(\d+)(:|$)/', $suite, $m) && !isset($ids[(int)$m[1]])) {
+            $suppr->execute([$cle]);
+        }
+    }
+    foreach (['DELETE FROM journal', 'DELETE FROM lecteurs'] as $sql) {
+        try { $copie->exec($sql); } catch (Throwable $e) { /* table absente d'un projet jamais ouvert */ }
+    }
+}
+
+// Construit l'archive dans un fichier temporaire et renvoie son chemin
+function construirePortable(string $slug, array $garder, string $portee = 'tout', bool $autrui = false): string {
+    $reduite = $portee !== 'tout' || $autrui;
     $dossier = dossierProjet($slug);
     $base = tempnam(sys_get_temp_dir(), 'lemenu-db');
     @unlink($base);
@@ -120,9 +160,9 @@ function construirePortable(string $slug, array $garder, string $portee = 'tout'
     $medias = mediasProjet($slug);
     $copie = new PDO('sqlite:' . $base);
     $copie->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    reduirePortable($copie, $portee);
+    reduirePortable($copie, $portee, $autrui);
     // Une copie partielle n'emporte que les dessins et les voix des épisodes qu'elle garde
-    if ($portee !== 'tout') {
+    if ($reduite) {
         $utiles = [];
         foreach (['SELECT image FROM storyboard_plans WHERE image IS NOT NULL', 'SELECT fichier FROM storyboard_sons'] as $sql) {
             try { foreach ($copie->query($sql)->fetchAll(PDO::FETCH_COLUMN) as $f) $utiles['storyboard/' . basename((string)$f)] = true; } catch (Throwable $e) {}
@@ -148,7 +188,7 @@ function construirePortable(string $slug, array $garder, string $portee = 'tout'
             $copie->prepare("UPDATE analyse_notes SET valeur = ? WHERE cle = 'cartes'")->execute([json_encode($d, JSON_UNESCAPED_UNICODE)]);
         }
     }
-    if ($portee !== 'tout') $copie->exec('VACUUM');
+    if ($reduite) $copie->exec('VACUUM');
     $copie = null;
 
     $infos = infosProjet($slug);
@@ -163,10 +203,10 @@ function construirePortable(string $slug, array $garder, string $portee = 'tout'
     $lu = null;
     $zipChemin = tempnam(sys_get_temp_dir(), 'lemenu-zip');
     $zip = new ZipArchive();
-    $zip->open($zipChemin, ZipArchive::OVERWRITE);
+    if ($zip->open($zipChemin, ZipArchive::OVERWRITE) !== true) throw new RuntimeException('Impossible de préparer le fichier : le disque est plein ou le dossier temporaire est protégé.');
     $zip->addFile($base, 'sitcom.db');
     // Les caches d'analyse parlent de tous les épisodes : une copie partielle les recalculera
-    foreach (PORTABLE_FICHIERS as $f) if (is_file("$dossier/$f") && ($portee === 'tout' || $f === 'projet.json')) $zip->addFile("$dossier/$f", $f);
+    foreach (PORTABLE_FICHIERS as $f) if (is_file("$dossier/$f") && (!$reduite || $f === 'projet.json')) $zip->addFile("$dossier/$f", $f);
     $elements = 1;
     foreach ($medias as $g => $liste) {
         if (empty($garder[$g])) continue;
@@ -180,8 +220,13 @@ function construirePortable(string $slug, array $garder, string $portee = 'tout'
     }
     $manifeste['elements'] = $elements;
     $zip->addFromString('manifeste.json', json_encode($manifeste, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
-    $zip->close();
+    // C'est ici que tout s'écrit : un disque plein ou une image illisible ne doit pas donner un fichier vide annoncé comme bon
+    $ok = @$zip->close();
     @unlink($base);
+    if (!$ok || !filesize($zipChemin)) {
+        @unlink($zipChemin);
+        throw new RuntimeException('Le fichier n\'a pas pu être préparé en entier : le disque est peut-être plein, ou une image du projet est illisible.');
+    }
     return $zipChemin;
 }
 
@@ -219,7 +264,7 @@ function lirePortable(string $chemin): array {
     }
     $zip->close();
     if (!$aBase) throw new RuntimeException('Le fichier est incomplet : la base du projet manque.');
-    if ($total > PORTABLE_MAX) throw new RuntimeException('Le projet décompressé dépasse 512 Mo.');
+    if ($total > PORTABLE_MAX) throw new RuntimeException('Le projet décompressé dépasse 2 Go.');
     return [
         'nom' => mb_substr(trim(texteCorps($manifeste['nom'] ?? '')), 0, 80) ?: 'Projet importé',
         'type' => in_array($manifeste['type'] ?? '', PROJET_TYPES, true) ? $manifeste['type'] : 'serie',
@@ -236,13 +281,14 @@ function lirePortable(string $chemin): array {
 function extrairePortable(string $chemin, string $cible): void {
     $zip = new ZipArchive();
     $zip->open($chemin);
-    foreach (['storyboard', 'cartes'] as $sous) if (!is_dir("$cible/$sous")) mkdir("$cible/$sous", 0775, true);
+    foreach (['storyboard', 'cartes'] as $sous) if (!is_dir("$cible/$sous")) @mkdir("$cible/$sous", 0775, true);
     // Les tailles écrites dans une archive peuvent mentir : on compte ce qui sort vraiment
     $reste = PORTABLE_MAX;
     for ($i = 0; $i < $zip->numFiles; $i++) {
         $nom = (string)$zip->getNameIndex($i);
         $dest = null;
-        if ($nom === 'sitcom.db' || in_array($nom, PORTABLE_FICHIERS, true)) $dest = "$cible/$nom";
+        // Les caches d'analyse sont recalculés : ceux d'un fichier reçu pourraient contenir n'importe quoi
+        if ($nom === 'sitcom.db' || $nom === 'projet.json') $dest = "$cible/$nom";
         elseif (preg_match('#^(storyboard|cartes)/(.+)$#', $nom, $m) && preg_match(PORTABLE_MEDIA, $m[2])) $dest = "$cible/{$m[1]}/{$m[2]}";
         if ($dest === null) continue;
         $in = $zip->getStream($nom);
@@ -254,7 +300,7 @@ function extrairePortable(string $chemin, string $cible): void {
         $reste -= $ecrit;
         if ($reste < 0) {
             $zip->close();
-            throw new RuntimeException('Le projet décompressé dépasse 512 Mo : l\'import est annulé.');
+            throw new RuntimeException('Le projet décompressé dépasse 2 Go : l\'import est annulé.');
         }
     }
     $zip->close();
@@ -263,8 +309,10 @@ function extrairePortable(string $chemin, string $cible): void {
         $pdo = new PDO('sqlite:' . "$cible/sitcom.db");
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         if ($pdo->query('PRAGMA quick_check')->fetchColumn() !== 'ok') throw new RuntimeException();
+        retirerVues($pdo);
         $pdo->query('SELECT COUNT(*) FROM episodes')->fetchColumn();
         migrateSchema($pdo);
+        assainirBase($pdo);
     } catch (Throwable $e) {
         throw new RuntimeException('La base du projet est abîmée : l\'import est annulé.');
     }
@@ -304,15 +352,24 @@ function importerPortable(string $jeton, string $mode, ?string $slug, string $no
         // L'ancienne version part dans la corbeille : on peut la restaurer
         $corbeille = PROJETS_RACINE . '/corbeille/' . ($slug === '' ? 'origine' : $slug) . '-' . date('Ymd-His');
         mkdir($corbeille, 0775, true);
-        foreach (fichiersRemplaces($slug) as $f) rename(dossierProjet($slug) . "/$f", "$corbeille/$f");
-        foreach (scandir($tmp) ?: [] as $f) if ($f !== '.' && $f !== '..') rename("$tmp/$f", dossierProjet($slug) . "/$f");
-        rmdir($tmp);
+        // Un fichier qui résiste (encore ouvert sous Windows) : tout revient à sa place, plutôt qu'un projet moitié ancien, moitié nouveau
+        $faits = [];
+        try {
+            foreach (fichiersRemplaces($slug) as $f) { deplacer(dossierProjet($slug) . "/$f", "$corbeille/$f"); $faits[] = ["$corbeille/$f", dossierProjet($slug) . "/$f"]; }
+            foreach (scandir($tmp) ?: [] as $f) if ($f !== '.' && $f !== '..') { deplacer("$tmp/$f", dossierProjet($slug) . "/$f"); $faits[] = [dossierProjet($slug) . "/$f", "$tmp/$f"]; }
+        } catch (Throwable $e) {
+            foreach (array_reverse($faits) as [$de, $vers]) @rename($de, $vers);
+            supprimerDossier($tmp);
+            @rmdir($corbeille);
+            throw $e;
+        }
+        @rmdir($tmp);
         ecrireInfosProjet($slug, ['nom' => nomProjet($slug)]);
         $cible = $slug;
     } else {
         $cible = nouveauSlug($nom);
-        if (!is_dir(PROJETS_RACINE . '/projets')) mkdir(PROJETS_RACINE . '/projets', 0775);
-        rename($tmp, dossierProjet($cible));
+        if (!is_dir(PROJETS_RACINE . '/projets')) @mkdir(PROJETS_RACINE . '/projets', 0775);
+        deplacer($tmp, dossierProjet($cible));
         $ancien = nomProjet($cible);
         ecrireNomProjet($cible, $nom);
         renommerTitre(ouvrirBaseProjet($cible), $ancien, $nom);
@@ -346,9 +403,11 @@ function handlePortable(string $method, string $action, ?string $slug, array $bo
             $st->execute([(int)substr($portee, 1)]);
             if (!$st->fetchColumn()) { $erreur('Cette saison n\'existe pas.', 404); return true; }
         }
-        $zip = construirePortable($slug, $garder, $portee);
+        $zip = construirePortable($slug, $garder, $portee, ($_GET['autrui'] ?? '') === '1');
         $suffixe = $portee === 'tout' ? '' : ($portee === 'bible' ? ' - bible' : ' - S' . (int)substr($portee, 1));
         $nomFichier = nomFichierPortable(nomProjet($slug) . $suffixe);
+        // Un téléchargement abandonné en route ne laisse pas le projet dans le dossier temporaire
+        register_shutdown_function(static fn() => @unlink($zip));
         header('Content-Type: application/zip');
         header('Content-Disposition: attachment; filename="' . addcslashes(preg_replace('/[^\x20-\x7e]/', '_', $nomFichier), '"\\') . '"; filename*=UTF-8\'\'' . rawurlencode($nomFichier));
         header('Content-Length: ' . filesize($zip));
@@ -361,16 +420,22 @@ function handlePortable(string $method, string $action, ?string $slug, array $bo
 
     if ($action === 'apercu_import') {
         nettoyerImports();
-        $jeton = bin2hex(random_bytes(12));
+        // L'app de bureau a déjà rangé le fichier (php-server.js) ; ailleurs, il arrive dans la requête
+        $jeton = (string)($_SERVER['HTTP_X_APP_DEPOT'] ?? '');
+        $depose = preg_match('/^[a-f0-9]{24}$/', $jeton) && is_file(dossierImports() . "/$jeton.lemenu");
+        if (!$depose) $jeton = bin2hex(random_bytes(12));
         $chemin = dossierImports() . "/$jeton.lemenu";
-        $entree = fopen('php://input', 'rb');
-        $sortie = fopen($chemin, 'wb');
-        $copie = stream_copy_to_stream($entree, $sortie, PORTABLE_MAX + 1);
-        fclose($entree);
-        fclose($sortie);
+        if ($depose) {
+            $copie = filesize($chemin);
+        } else {
+            $entree = fopen('php://input', 'rb');
+            $sortie = fopen($chemin, 'wb');
+            $copie = stream_copy_to_stream($entree, $sortie, PORTABLE_MAX);
+            fclose($entree);
+            fclose($sortie);
+        }
         if (!$copie) { @unlink($chemin); $erreur('Le fichier est vide.'); return true; }
-        if ($copie > PORTABLE_MAX) { @unlink($chemin); $erreur('Le fichier dépasse 512 Mo.'); return true; }
-        if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $copie) { @unlink($chemin); $erreur('Le fichier n\'est pas arrivé en entier (limite post_max_size de PHP ?).'); return true; }
+        if (!$depose && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $copie) { @unlink($chemin); $erreur('Le fichier n\'est pas arrivé en entier (limite post_max_size de PHP ?).'); return true; }
         // Une sauvegarde chiffrée ne s'ouvre que par l'app de bureau, qui demande son mot de passe
         if (file_get_contents($chemin, false, null, 0, 20) === 'CONTINUITE-CHIFFRE-1') {
             @unlink($chemin);
@@ -381,7 +446,7 @@ function handlePortable(string $method, string $action, ?string $slug, array $bo
             $infos = lirePortable($chemin);
         } catch (RuntimeException $e) {
             @unlink($chemin);
-            $erreur($e->getMessage(), 422);
+            $erreur($e instanceof PDOException ? 'Le projet contenu dans ce fichier est abîmé : il ne peut pas être importé.' : $e->getMessage(), 422);
             return true;
         }
         $nomsPris = array_map('nomProjet', slugsProjets());
@@ -407,6 +472,7 @@ function handlePortable(string $method, string $action, ?string $slug, array $bo
             @unlink(dossierImports() . "/$jeton.base.db");
             echo json_encode($bilan + ['ok' => true], JSON_UNESCAPED_UNICODE);
         } catch (RuntimeException $e) {
+            if ($e instanceof PDOException) throw $e;
             $erreur($e->getMessage(), 422);
         }
         return true;
@@ -422,6 +488,7 @@ function handlePortable(string $method, string $action, ?string $slug, array $bo
     try {
         echo json_encode(importerPortable($jeton, $mode, $mode === 'remplacer' ? $slug : null, $nom), JSON_UNESCAPED_UNICODE);
     } catch (RuntimeException $e) {
+        if ($e instanceof PDOException) throw $e;
         $erreur($e->getMessage(), 422);
     }
     return true;

@@ -134,6 +134,9 @@ const Analyse = {
     const [data, notes] = await Promise.all([api.get('analyse_data'), api.get('analyse_notes')]);
     this.data = AnalyseCalcul.preparer(data);
     this.notes = notes || {};
+    this._registres = null;
+    // Un personnage renommé ou supprimé depuis : on revient à « Tout le texte »
+    for (const cle of ['motsPerso', 'exprPerso']) if (this[cle] && !this.data.parleurs.some(p => p.n === this[cle])) this[cle] = '';
     if (!this._selectionLue) {
       this._selectionLue = true;
       this.sel = this._lireSelection();
@@ -223,9 +226,12 @@ const Analyse = {
     return ANALYSE_PALETTE[somme % ANALYSE_PALETTE.length];
   },
 
-  // Assombrit les couleurs de personnage quand elles servent de texte sur fond clair
+  // La couleur d'un personnage ou d'une saison, quand elle sert de texte : mêlée d'encre sur fond clair,
+  // et sur fond sombre si elle est trop sombre pour s'y lire
   _encre(couleur) {
-    return `color-mix(in srgb, ${couleur}, var(--text) var(--encre))`;
+    let part = 0;
+    if (/^#[0-9a-f]{6}$/i.test(couleur)) while (part < 60 && Interface._clarte(Interface.melange('#e8e8e0', part / 100, couleur)) < 0.2) part += 10;
+    return `color-mix(in srgb, ${couleur}, var(--text) ${part ? `max(var(--encre), ${part}%)` : 'var(--encre)'})`;
   },
 
   _puce(nom) {
@@ -309,14 +315,14 @@ const Analyse = {
   },
 
   _listeEpisodes() {
-    const q = this.filtre.trim().toLowerCase();
+    const q = sansAccent(this.filtre.trim());
     return this.data.saisons.map(s => {
-      const eps = this.data.eps.filter(x => x.sa === s.n && (!q || `${this._code(x)} ${x.t}`.toLowerCase().includes(q)));
+      const eps = this.data.eps.filter(x => x.sa === s.n && (!q || sansAccent(`${this._code(x)} ${x.t}`).includes(q)));
       if (!eps.length) return '';
       return `
         <div class="an-liste-saison" style="color:${s.c}">${esc(s.nom || `Saison ${s.n}`)}</div>
         ${eps.map(x => `
-          <label class="an-episode" style="opacity:${x.x ? 1 : 0.5}">
+          <label class="an-episode" style="opacity:${x.x ? 1 : 0.72}">
             <input type="checkbox" ${this.sel.has(x.id) ? 'checked' : ''} onchange="Analyse.basculerEpisode(${x.id})">
             <span>E${String(x.n).padStart(2, '0')}${x.t ? ` — ${esc(x.t)}` : ''}</span>
           </label>
@@ -336,7 +342,7 @@ const Analyse = {
     this._calculer();
     const racine = this._racine();
     const defilement = racine?.querySelector('.an-liste')?.scrollTop || 0;
-    this.rendrePanel();
+    Saisie.garder(() => this.rendrePanel());
     const liste = this._racine()?.querySelector('.an-liste');
     if (liste) liste.scrollTop = defilement;
     this.rendreVue();
@@ -443,7 +449,11 @@ const Analyse = {
 
   // Les registres de langue de chaque personnage : tutoiement ou vouvoiement, argot, mots soutenus
   async _chargerRegistres() {
-    if (!this._registres) this._registres = await api.get('registres').catch(() => null);
+    const data = this.data;
+    const registres = this._registres || await api.get('registres').catch(() => null);
+    // Les textes ont changé pendant la lecture : la vue suivante relira
+    if (this.data !== data) return;
+    this._registres = registres;
     const slot = document.getElementById('an-registres');
     const d = this._registres;
     if (!slot || !d) return;
@@ -534,7 +544,6 @@ const Analyse = {
     const nomsPrincipaux = principaux.map(p => p.nom);
     const estSecondaire = p => p.g === 'r' || p.g === 'a';
     const dansFiltre = p => (this.persosF.includes('p') && p.g === 'p') || (this.persosF.includes('s') && estSecondaire(p)) || (this.persosF.includes('x') && p.g === 'x');
-    const sansAccent = t => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     const termes = sansAccent(this.presQ).split(/[\s,+]+/).filter(Boolean);
     // Une recherche porte sur tous les personnages, quels que soient les groupes cochés
     const retenu = p => (termes.length ? termes.some(t => sansAccent(p.nom).includes(t)) : dansFiltre(p))
@@ -575,7 +584,7 @@ const Analyse = {
         if (courant.length > meilleur.length) meilleur = courant;
       });
       if (meilleur.length >= Math.max(1, this.presDuree)) {
-        alertes.push({ titre: `${nom} s'efface`, texte: `Moins de ${this.presSeuil} répliques sur ${meilleur.length} épisodes d'affilée (${this._code(meilleur[0])} à ${this._code(meilleur[meilleur.length - 1])}).`, c: this._couleur(nom) });
+        alertes.push({ titre: `${nom} s'efface`, texte: `Moins de ${accorder(this.presSeuil, 'répliques')} sur ${accorder(meilleur.length, 'épisodes')} d'affilée (${this._code(meilleur[0])} à ${this._code(meilleur[meilleur.length - 1])}).`, c: this._couleur(nom) });
       }
     });
     if (!termes.length && principaux.length > 1 && principaux[principaux.length - 1].total_repliques) {
@@ -607,7 +616,7 @@ const Analyse = {
                 const v = mesure.calc(x)(nom), repliques = val(x, nom) || 0, plafond = plafonds.get(nom);
                 const force = 0.1 + (0.9 * Math.min(v, plafond)) / plafond;
                 const fond = v
-                  ? `background:rgba(${hexa(this._couleur(nom))},${force.toFixed(2)});color:${force > 0.57 ? '#0a0a0a' : 'var(--text)'}`
+                  ? `background:rgba(${hexa(this._couleur(nom))},${force.toFixed(2)});color:${Interface._clarte(Interface.melange(this._couleur(nom), force, '#141414')) < 0.18 ? 'var(--text)' : '#0a0a0a'}`
                   : 'border:1px solid var(--border2)';
                 const estompe = this.presAbsences ? v : v && repliques < this.presMinCase;
                 const style = this.presAbsences && !v ? 'background:var(--accent)' : `${fond}${estompe ? ';opacity:.2' : ''}`;
@@ -704,7 +713,6 @@ const Analyse = {
   vueCombos() {
     const R = this.res;
     const noms = { 2: 'Duos', 3: 'Trios', 4: 'Quartets', 5: 'Quintettes', 6: 'Sextettes' };
-    const sansAccent = t => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     const termes = sansAccent(this.comboQ).split(/[\s,+]+/).filter(Boolean);
     const contient = persos => termes.every(t => persos.some(p => sansAccent(p).includes(t)));
     const combos = R.combos.filter(c => contient(c.persos));
@@ -778,8 +786,8 @@ const Analyse = {
         <div class="an-ligne">${tous.map(nom => `<span class="an-note">${this._puce(nom)} ${esc(nom)}</span>`).join('')}</div>
         ${scenes.map((s, i) => {
           const r = ratio(s), noms = this._nomsScene(s);
-          const label = this.metric === 'repliques' ? `${s[1]} rép.` : this.metric === 'mots' ? `${s[0]} mots` : this.metric === 'persos' ? `${noms.length} perso${noms.length > 1 ? 's' : ''}` : `${Math.round(r * 100)} / 100`;
-          return `<div class="an-densite" title="Scène ${i + 1} — ${s[1]} rép. ${s[0]} mots">
+          const label = this.metric === 'repliques' ? `${s[1]} rép.` : this.metric === 'mots' ? `${accorder(s[0], 'mots')}` : this.metric === 'persos' ? `${noms.length} perso${noms.length > 1 ? 's' : ''}` : `${Math.round(r * 100)} / 100`;
+          return `<div class="an-densite" title="Scène ${i + 1} — ${s[1]} rép. ${accorder(s[0], 'mots')}">
             <span class="an-note">${i + 1}</span>
             <div>
               <div class="an-densite-ligne"><div><div style="height:9px;border-radius:2px;background:${stops[Math.min(3, Math.floor(r * 4))]};width:${Math.max(3, Math.round(r * 100))}%"></div></div><span class="an-note">${label}</span></div>
@@ -796,7 +804,7 @@ const Analyse = {
             <span class="an-timeline-nom" title="${esc(nom)}">${esc(nom)} <span class="an-note">${Math.round((compte[nom] * 100) / scenes.length)}%</span></span>
             <div class="an-timeline-cases">${scenes.map((s, i) => {
               const present = this._nomsScene(s).includes(nom);
-              return `<div title="Scène ${i + 1}${present ? ` — ${s[1]} rép. ${s[0]} mots` : ' — absent'}" style="flex:${flex(s)} 1 0;min-width:2px;height:18px;border-radius:2px;background:${this._couleur(nom)};opacity:${present ? 0.9 : 0.1}"></div>`;
+              return `<div title="Scène ${i + 1}${present ? ` — ${s[1]} rép. ${accorder(s[0], 'mots')}` : ' — absent'}" style="flex:${flex(s)} 1 0;min-width:2px;height:18px;border-radius:2px;background:${this._couleur(nom)};opacity:${present ? 0.9 : 0.1}"></div>`;
             }).join('')}</div>
           </div>
         `).join('')}
@@ -831,7 +839,7 @@ const Analyse = {
     const haut = Math.max(...sc.map(s => s[0]), medScene * 2, 1);
     const signaux = [];
 
-    if (medNb && sc.length >= medNb * 1.5) signaux.push(`${sc.length} scènes, quand la série en compte ${medNb} d'habitude : l'épisode est très découpé.`);
+    if (medNb && sc.length >= medNb * 1.5) signaux.push(`${accorder(sc.length, 'scènes')}, quand la série en compte ${medNb} d'habitude : l'épisode est très découpé.`);
     if (medNb && sc.length <= medNb * 0.5) signaux.push(`${sc.length} scène(s) seulement, quand la série en compte ${medNb} d'habitude.`);
     sc.forEach((s, i) => {
       if (s[0] >= medScene * 2.5 && s[0] >= 150) signaux.push(`La scène ${i + 1} (${s[2] || 'sans décor'}) fait ${this._num((s[0] / medScene).toFixed(1))} fois une scène habituelle.`);
@@ -852,7 +860,7 @@ const Analyse = {
     });
     Object.keys(couleurs).forEach(k => {
       const pos = tags.map((t, i) => (t === k ? i : -1)).filter(i => i >= 0);
-      for (let j = 1; j < pos.length; j++) if (pos[j] - pos[j - 1] > 4) { signaux.push(`On quitte l'intrigue ${k} pendant ${pos[j] - pos[j - 1] - 1} scènes (de la scène ${pos[j - 1] + 1} à la scène ${pos[j] + 1}).`); break; }
+      for (let j = 1; j < pos.length; j++) if (pos[j] - pos[j - 1] > 4) { signaux.push(`On quitte l'intrigue ${k} pendant ${accorder(pos[j] - pos[j - 1] - 1, 'scènes')} (de la scène ${pos[j - 1] + 1} à la scène ${pos[j] + 1}).`); break; }
     });
 
     return `
@@ -861,15 +869,15 @@ const Analyse = {
           <h2 class="an-titre">Profil d'un épisode</h2>
           <select aria-label="Épisode" onchange="Analyse.regler('epScene', Number(this.value))">${this._optionsEpisodes()}</select>
         </div>
-        <div class="ry-profil" role="img" aria-label="Longueur des ${sc.length} scènes de ${esc(this._code(ep))}">
-          <span class="ry-repere" style="bottom:${((medScene * 100) / haut).toFixed(1)}%" title="Scène habituelle : ${medScene} mots"></span>
+        <div class="ry-profil" role="img" aria-label="Longueur des ${accorder(sc.length, 'scènes')} de ${esc(this._code(ep))}">
+          <span class="ry-repere" style="bottom:${((medScene * 100) / haut).toFixed(1)}%" title="Scène habituelle : ${accorder(medScene, 'mots')}"></span>
           ${sc.map((s, i) => {
             const k = tags[i];
-            return `<div class="ry-scene" style="flex:1 1 0" title="Scène ${i + 1} · ${esc(s[2] || 'sans décor')} · ${s[0]} mots · ${s[1]} répl.${k ? ` · intrigue ${k}` : ''}"><div style="height:${((s[0] * 100) / haut).toFixed(1)}%;background:${k ? couleurs[k] : s[0] >= medScene * 2.5 ? 'var(--orange)' : 'var(--accent4)'}"></div></div>`;
+            return `<div class="ry-scene" style="flex:1 1 0" title="Scène ${i + 1} · ${esc(s[2] || 'sans décor')} · ${accorder(s[0], 'mots')} · ${s[1]} répl.${k ? ` · intrigue ${k}` : ''}"><div style="height:${((s[0] * 100) / haut).toFixed(1)}%;background:${k ? couleurs[k] : s[0] >= medScene * 2.5 ? 'var(--orange)' : 'var(--accent4)'}"></div></div>`;
           }).join('')}
         </div>
         <div class="an-ligne an-note">
-          <span>Trait : une scène habituelle de la série (${medScene} mots)</span>
+          <span>Trait : une scène habituelle de la série (${accorder(medScene, 'mots')})</span>
           <span>Tempo par tiers : ${tempo.map((v, t) => `<strong class="${v >= 1.5 ? 'ec-orange' : ''}">${['début', 'milieu', 'fin'][t]} ${tiers[t].length ? `${this._num(v.toFixed(1))}×` : '—'}</strong>`).join(' · ')}</span>
         </div>
         ${signaux.length ? `<ul class="ec-liste">${signaux.map(t => `<li><span>${esc(t)}</span></li>`).join('')}</ul>` : '<p class="an-note">Rien d\'inhabituel : les scènes ont la longueur et le tempo de la série.</p>'}
@@ -891,7 +899,6 @@ const Analyse = {
       if (s[0] >= (this.seuilMots || 0) && s[3].length <= (this.seuilPersos || 1)) longues.push({ x, s, i });
     }));
     longues.sort((a, b) => b.s[0] - a.s[0]);
-    const sansAccent = t => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     const typeScene = s => (s[3].length <= 1 ? 'Monologue' : s[3].length === 2 ? 'Duo' : `${s[3].length} persos`);
     const termes = sansAccent(this.longuesQ).split(/\s+/).filter(Boolean);
     const trouvees = longues.filter(({ x, s }) => {
@@ -938,13 +945,13 @@ const Analyse = {
           <tbody>${trouvees.map(({ x, s, i }) => {
             const solo = s[3].length <= 1, c = solo ? 'var(--accent2)' : 'var(--orange)';
             return `<tr>
-              <td>${esc(this._code(x))}</td><td>#${i + 1}</td><td>${esc(s[2])}</td><td>${this._fr(s[0])} mots</td><td>~${durScene(s[0])}</td>
+              <td>${esc(this._code(x))}</td><td>#${i + 1}</td><td>${esc(s[2])}</td><td>${accorder(this._fr(s[0]), 'mots')}</td><td>~${durScene(s[0])}</td>
               <td><span class="an-badge" style="color:${c};border-color:${c}">${typeScene(s)}</span></td>
               <td class="an-note">${esc(this._nomsScene(s).join(', '))}</td>
             </tr>`;
           }).join('')}</tbody>
         </table></div>
-        <p class="an-note">Estimation à ${mpm} mots/min.</p>
+        <p class="an-note">Estimation à ${accorder(mpm, 'mots')}/min.</p>
       </section>
       <section class="an-carte">
         <h2 class="an-titre">Longueur des répliques</h2>
@@ -1016,7 +1023,7 @@ const Analyse = {
     if (valeur) this.notes[cle] = valeur;
     else delete this.notes[cle];
     this.rendreVue();
-    const res = await api.put('analyse_notes', { cle, valeur });
+    const res = await api.essai.put('analyse_notes', { cle, valeur });
     if (res.error) toast(res.error, 'error');
   },
 
@@ -1127,10 +1134,10 @@ const Analyse = {
 
   _personnagesVoix() {
     const parole = this._lireParole();
-    const q = this.voixNom.trim().toLowerCase();
+    const q = sansAccent(this.voixNom.trim());
     const liste = this.data.parleurs
       .filter(p => this.voixGroupes.includes(p.g) && parole.has(p.n) && parole.get(p.n).mots >= (this.voixMin || 0))
-      .filter(p => !q || p.n.toLowerCase().includes(q))
+      .filter(p => !q || sansAccent(p.n).includes(q))
       .map(p => ({ ...p, ...parole.get(p.n) }));
     const tris = {
       mots: (a, b) => b.mots - a.mots,
@@ -1141,7 +1148,7 @@ const Analyse = {
   },
 
   _lexiqueVoix(nom) {
-    const filtre = this.voixFiltre.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const filtre = sansAccent(this.voixFiltre.trim());
     return AnalyseCalcul.lexique(this.data, this._lireParole(), nom, {
       reference: this.voixRef, mode: this.voixMode, occurrences: this.voixOcc || 1, lettres: this.voixLettres || 0,
       verbes: this.voixVerbes, masque: mot => this._motMasque(mot),
@@ -1156,7 +1163,7 @@ const Analyse = {
   exporterVoix() {
     const lignes = [['personnage', 'mot', 'emplois', 'ailleurs']];
     this._personnagesVoix().forEach(p => this._lexiqueVoix(p.nom).slice(0, this.voixNb || 10).forEach(m => lignes.push([p.nom, m.affiche, m.n, m.ailleurs])));
-    const blob = new Blob([lignes.map(l => l.join(';')).join('\n')], { type: 'text/csv;charset=utf-8' });
+    const blob = enCSV(lignes);
     const lien = document.createElement('a');
     lien.href = URL.createObjectURL(blob);
     lien.download = 'voix.csv';
@@ -1165,7 +1172,7 @@ const Analyse = {
   },
 
   _quiDit() {
-    const q = this.voixQ.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const q = sansAccent(this.voixQ.trim());
     if (!q) return '';
     const i = this.data.vocab.indexOf(q);
     const qui = i < 0 ? [] : AnalyseCalcul.quiDit(this.data, this._lireParole(), i);
@@ -1211,10 +1218,10 @@ const Analyse = {
         ${entete}
         ${d.voix.length < 2 ? '<p class="an-note">Il faut au moins deux personnages qui parlent beaucoup ailleurs dans la série pour comparer leurs voix.</p>' : visibles.length ? `
         <ul class="vx-ecarts">${visibles.map(x => `<li>
-          <div class="an-entete"><span><strong style="color:${this._encre(this._couleur(x.qui))}">${esc(x.qui)}</strong> · sc. ${x.i} · <span class="an-note">${esc(x.slug)}</span></span>
+          <div class="an-entete"><span><strong style="color:${this._encre(this._couleur(x.qui))}">${esc(x.qui)}</strong> · sc. ${x.i}${lieuScene(x.slug) ? ` · <span class="an-note">${esc(lieuScene(x.slug))}</span>` : ''}</span>
             <button type="button" class="btn btn-ghost btn-sm" onclick="Analyse.voixVoulue(${ep.id}, ${x.i}, ${esc(JSON.stringify(x.texte))})">C'est voulu</button></div>
           <blockquote>${esc(x.texte)}</blockquote>
-          <span class="an-note">Ça sonne plutôt comme <strong style="color:${this._encre(this._couleur(x.plutot))}">${esc(x.plutot)}</strong>${x.mots.length ? ` : ${x.mots.map(m => `« ${esc(m)} »`).join(', ')}, des mots de ${esc(x.plutot)} que ${esc(x.qui)} n'emploie presque jamais` : ''}.</span>
+          <span class="an-note">Ça sonne plutôt comme <strong style="color:${this._encre(this._couleur(x.plutot))}">${esc(x.plutot)}</strong>${x.mots.length ? ` : ${x.mots.map(m => `« <span class="vo-brut">${esc(m)}</span> »`).join(', ')}, des mots de ${esc(x.plutot)} que ${esc(x.qui)} n'emploie presque jamais` : ''}.</span>
         </li>`).join('')}</ul>` : `<p class="an-note">Aucune réplique de ${esc(this._code(ep))} ne détonne : chacun parle comme d'habitude.</p>`}
         <p class="an-note">${d.examinees} réplique(s) d'au moins 8 mots comparée(s) aux voix de ${esc(d.voix.join(', '))}, apprises sur les autres épisodes. Une réplique ressort quand ses mots sont nettement plus courants chez un autre personnage. Un accent, une langue étrangère ou une imitation ressortent aussi.</p>
       </section>`;
@@ -1224,8 +1231,9 @@ const Analyse = {
     return this._enregistrerNote(`voix-ok:${epId}:${i}:${this._plat(texte).slice(0, 60)}`, '1');
   },
 
+  // Sert de clé à ce qui est déjà enregistré : sa forme ne change pas (pour chercher : sansAccent)
   _plat(t) {
-    return String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+    return String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/’/g, "'").replace(/\s+/g, ' ').trim();
   },
 
   vueVoix() {
@@ -1275,8 +1283,8 @@ const Analyse = {
         const lexique = this._lexiqueVoix(p.nom).slice(0, this.voixNb || 10);
         const mx = Math.max(...lexique.map(m => m.n), 1);
         return `<section class="an-carte">
-          <div class="an-entete"><h2 class="an-titre" style="color:${this._encre(this._couleur(p.nom))};font-size:18px">${esc(p.nom)}</h2><span class="an-note">${this._fr(p.mots)} mots · ${this._num((p.mots / Math.max(p.repliques, 1)).toFixed(1))} mots/répl.</span></div>
-          <div class="an-ligne an-lexique">${lexique.map(m => `<button type="button" class="an-mot-nuage" title="${m.n} emplois · ${m.ailleurs} chez les autres" style="font-size:${Math.round(15 + 17 * Math.sqrt(m.n / mx))}px" onclick="Analyse.regler('voixQ', ${esc(JSON.stringify(m.mot))})">${esc(m.affiche)} <small class="an-note">${m.n}</small></button>`).join('') || '<span class="an-note">Aucun mot avec ces réglages.</span>'}</div>
+          <div class="an-entete"><h2 class="an-titre" style="color:${this._encre(this._couleur(p.nom))};font-size:18px">${esc(p.nom)}</h2><span class="an-note">${accorder(this._fr(p.mots), 'mots')} · ${accorder(this._num((p.mots / Math.max(p.repliques, 1)).toFixed(1)), 'mots')}/répl.</span></div>
+          <div class="an-ligne an-lexique">${lexique.map(m => `<button type="button" class="an-mot-nuage vo-brut" title="${m.n} emplois · ${m.ailleurs} chez les autres" style="font-size:${Math.round(15 + 17 * Math.sqrt(m.n / mx))}px" onclick="Analyse.regler('voixQ', ${esc(JSON.stringify(m.mot))})">${esc(m.affiche)} <small class="an-note">${m.n}</small></button>`).join('') || '<span class="an-note">Aucun mot avec ces réglages.</span>'}</div>
         </section>`;
       }).join('')}</div>
       <section class="an-carte" id="an-registres"><p class="an-note">Lecture des registres…</p></section>
@@ -1307,6 +1315,11 @@ const Analyse = {
     this.rendreVue();
   },
 
+  // Les mots se comptent sans accents, mais se lisent avec : la graphie la plus fréquente
+  _graphie(m) {
+    return this.data.accents?.[m.i] || m.mot;
+  },
+
   _motsAffiches() {
     const source = this.motsPerso ? AnalyseCalcul.motsPersonnage(this.data, this.res.eps, this.motsPerso) : this.res.mots;
     const liste = source.filter(m => (this.verbes || !m.verbe) && !this._motMasque(m.mot)
@@ -1318,8 +1331,8 @@ const Analyse = {
   },
 
   exporterMots() {
-    const lignes = [['mot', 'occurrences', 'episodes'], ...this._motsAffiches().map(m => [m.mot, m.nb, m.ep])];
-    const blob = new Blob([lignes.map(l => l.join(';')).join('\n')], { type: 'text/csv;charset=utf-8' });
+    const lignes = [['mot', 'occurrences', 'episodes'], ...this._motsAffiches().map(m => [this._graphie(m), m.nb, m.ep])];
+    const blob = enCSV(lignes);
     const lien = document.createElement('a');
     lien.href = URL.createObjectURL(blob);
     lien.download = `mots-${this.motsPerso ? this.motsPerso.toLowerCase().replace(/[^a-z0-9]+/g, '-') : 'tous'}.csv`;
@@ -1334,7 +1347,7 @@ const Analyse = {
     return `
       <div class="an-kpi an-mot-detail">
         <div class="an-entete">
-          <strong>${esc(m.mot)} — ${this._fr(m.nb)} occurrence${m.nb > 1 ? 's' : ''} dans ${m.ep} épisode${m.ep > 1 ? 's' : ''}</strong>
+          <strong><span class="vo-brut">${esc(this._graphie(m))}</span> — ${this._fr(m.nb)} occurrence${m.nb > 1 ? 's' : ''} dans ${m.ep} épisode${m.ep > 1 ? 's' : ''}</strong>
           <button type="button" class="btn btn-ghost btn-sm" onclick="Analyse.masquerMot(${esc(JSON.stringify(m.mot))})">Masquer ce mot</button>
         </div>
         <div class="an-mot-saisons">${saisons.map(s => `<div title="Saison ${s.n} : ${detail.saisons[s.n] || 0}"><div class="an-mot-barre"><span style="height:${Math.round(((detail.saisons[s.n] || 0) * 60) / mx)}px;background:${s.c}"></span></div><span class="an-label">S${s.n}</span></div>`).join('')}</div>
@@ -1348,13 +1361,13 @@ const Analyse = {
     const top = liste.slice(0, 300), mx = Math.max(...top.map(m => m.nb), 1);
     const listeTop = liste.slice(0, this.motsNombre);
     const pal = ['var(--accent)', 'var(--accent4)', 'var(--orange)', this._encre('#f08fb0'), this._encre('#c9b8ff'), 'var(--text)'];
-    const q = this.q.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const q = sansAccent(this.q.trim());
     let resultat = '';
     if (q) {
       const exact = liste.find(m => m.mot === q);
       const partiels = exact ? [] : liste.filter(m => m.mot.includes(q)).slice(0, 8);
       resultat = exact ? this._detailMot(exact)
-        : partiels.length ? `<div class="an-ligne">${partiels.map(m => `<button type="button" class="an-choix" onclick="Analyse.voirMot(${esc(JSON.stringify(m.mot))})">${esc(m.mot)} ${this._fr(m.nb)}×</button>`).join('')}</div>`
+        : partiels.length ? `<div class="an-ligne">${partiels.map(m => `<button type="button" class="an-choix" onclick="Analyse.voirMot(${esc(JSON.stringify(m.mot))})">${esc(this._graphie(m))} ${this._fr(m.nb)}×</button>`).join('')}</div>`
         : '<p class="an-note">Mot non trouvé avec ces réglages.</p>';
     }
     const masques = Object.keys(this.notes).filter(k => k.startsWith('mot-masque:')).map(k => k.slice(11)).sort();
@@ -1389,21 +1402,21 @@ const Analyse = {
         </div>
         <input id="an-mot" class="an-recherche" type="text" aria-label="Rechercher un mot" placeholder="Rechercher un mot…" value="${esc(this.q)}" oninput="Analyse.regler('q', this.value, 'an-mot')">
         ${resultat}
-        <p class="an-note">${this._fr(liste.length)} mots avec ces réglages. Clique sur un mot pour voir son détail.</p>
+        <p class="an-note">${accorder(this._fr(liste.length), 'mots')} avec ces réglages. Clique sur un mot pour voir son détail.</p>
         <div class="an-mots">
           <div class="an-nuage">${top.map((m, i) => {
             const fs = Math.round(11 + (m.nb / mx) * 17);
-            return `<button type="button" class="an-mot-nuage" title="${m.nb} occurrences · ${m.ep} épisodes" style="font-size:${fs}px;color:${pal[i % pal.length]};font-weight:${fs > 15 ? 700 : 400}" onclick="Analyse.voirMot(${esc(JSON.stringify(m.mot))})">${esc(m.mot)}</button> `;
+            return `<button type="button" class="an-mot-nuage" title="${accorder(m.nb, 'occurrences')} · ${accorder(m.ep, 'épisodes')}" style="font-size:${fs}px;color:${pal[i % pal.length]};font-weight:${fs > 15 ? 700 : 400}" onclick="Analyse.voirMot(${esc(JSON.stringify(m.mot))})"><span class="vo-brut">${esc(this._graphie(m))}</span></button> `;
           }).join('')}</div>
           <div>
             <div class="an-label">Top ${listeTop.length}</div>
-            ${listeTop.map((m, i) => `<div class="an-top"><button type="button" class="an-mot-lien" onclick="Analyse.voirMot(${esc(JSON.stringify(m.mot))})">${esc(m.mot)}</button><div class="an-jauge"><div style="background:${pal[i % pal.length]};width:${Math.round((m.nb * 100) / mx)}%"></div></div><span class="an-note" title="Présent dans ${m.ep} épisodes">${this._fr(m.nb)}×</span><button type="button" class="an-mot-masquer" title="Masquer ce mot" aria-label="Masquer ${esc(m.mot)}" onclick="Analyse.masquerMot(${esc(JSON.stringify(m.mot))})">✕</button></div>`).join('')}
+            ${listeTop.map((m, i) => `<div class="an-top"><button type="button" class="an-mot-lien vo-brut" onclick="Analyse.voirMot(${esc(JSON.stringify(m.mot))})">${esc(this._graphie(m))}</button><div class="an-jauge"><div style="background:${pal[i % pal.length]};width:${Math.round((m.nb * 100) / mx)}%"></div></div><span class="an-note" title="Présent dans ${accorder(m.ep, 'épisodes')}">${this._fr(m.nb)}×</span><button type="button" class="an-mot-masquer vo-brut" title="Masquer ce mot" aria-label="Masquer ${esc(this._graphie(m))}" onclick="Analyse.masquerMot(${esc(JSON.stringify(m.mot))})">✕</button></div>`).join('')}
           </div>
         </div>
         ${masques.length ? `
           <details class="noms-regles">
             <summary>Mots masqués (${masques.length})</summary>
-            <div class="an-ligne">${masques.map(m => `<button type="button" class="an-choix" title="Réafficher" onclick="Analyse.masquerMot(${esc(JSON.stringify(m))}, false)">${esc(m)} ✕</button>`).join('')}</div>
+            <div class="an-ligne">${masques.map(m => `<button type="button" class="an-choix vo-brut" title="Réafficher" onclick="Analyse.masquerMot(${esc(JSON.stringify(m))}, false)">${esc(m)} ✕</button>`).join('')}</div>
           </details>
         ` : ''}
         <p class="an-note">Stopwords français exclus · mots &lt; 3 caractères exclus · noms propres exclus · « Dit par » ne compte que les dialogues</p>
@@ -1432,7 +1445,7 @@ const Analyse = {
   // La liste des expressions est recalculée par le serveur (quelques secondes)
   async _changerMesExpressions(texte, ajouter) {
     toast('Recherche de cette expression dans tous les épisodes…', 'info');
-    const res = await api.put('analyse_notes', { cle: `expression-perso:${texte}`, valeur: ajouter ? '1' : null });
+    const res = await api.essai.put('analyse_notes', { cle: `expression-perso:${texte}`, valeur: ajouter ? '1' : null });
     if (res.error) {
       toast(res.error, 'error');
       return;
@@ -1447,14 +1460,16 @@ const Analyse = {
   },
 
   _expressionsAffichees() {
-    const q = this.exprQ.trim().toLowerCase();
+    // Les expressions sont gardées en mots nus : « à tout à l'heure » y est « à tout à l heure »
+    const nue = t => sansAccent(t).replace(/[^a-z]+/g, ' ').trim();
+    const q = nue(this.exprQ);
     const liste = AnalyseCalcul.expressions(this.data, this.res.eps, this.exprPerso).filter(x => {
       const statut = this.notes[`expression:${x.texte}`] || 'aucun';
       if (this.notes[`expression-masquee:${x.texte}`]) return false;
       if (this.exprSource === 'miennes' && !x.mienne) return false;
       if (this.exprSource === 'detectees' && x.mienne) return false;
       if (this.exprStatut !== 'tous' && statut !== this.exprStatut) return false;
-      if (q && !x.texte.includes(q)) return false;
+      if (q && !nue(x.texte).includes(q)) return false;
       return x.ep >= (this.exprEp || 0) && x.total >= (this.exprOcc || 0) && x.texte.split(' ').length >= (this.exprMots || 0);
     });
     const tris = {
@@ -1469,7 +1484,7 @@ const Analyse = {
   exporterExpressions() {
     const lignes = [['expression', 'episodes', 'occurrences', 'dite surtout par', 'statut'],
       ...this._expressionsAffichees().map(x => [x.texte, x.ep, x.total, x.qui.join(' et '), this.notes[`expression:${x.texte}`] || ''])];
-    const blob = new Blob([lignes.map(l => l.join(';')).join('\n')], { type: 'text/csv;charset=utf-8' });
+    const blob = enCSV(lignes);
     const lien = document.createElement('a');
     lien.href = URL.createObjectURL(blob);
     lien.download = 'expressions.csv';
@@ -1531,13 +1546,13 @@ const Analyse = {
             const statut = this.notes[`expression:${x.texte}`];
             const arg = esc(JSON.stringify(x.texte));
             return `<tr>
-              <td class="an-expression"><button type="button" class="an-mot-lien" aria-expanded="${this.exprDetail === x.texte}" onclick="Analyse.voirExpression(${arg})">« ${esc(x.texte)} »</button>${x.mienne ? ' <span class="an-badge" style="color:var(--accent);border-color:var(--accent)">à moi</span>' : ''}</td>
+              <td class="an-expression"><button type="button" class="an-mot-lien vo-brut" aria-expanded="${this.exprDetail === x.texte}" onclick="Analyse.voirExpression(${arg})">« ${esc(x.texte)} »</button>${x.mienne ? ' <span class="an-badge" style="color:var(--accent);border-color:var(--accent)">à moi</span>' : ''}</td>
               <td class="an-note">${x.ep} ép. · ${x.total}×</td>
               <td>${esc(x.qui.join(', ')) || '—'}</td>
               <td><div class="an-mini">${saisons.map(s => `<span title="S${s.n} : ${x.saison[s.n] || 0}" style="height:${Math.max(2, Math.round(((x.saison[s.n] || 0) * 30) / mx))}px"></span>`).join('')}</div></td>
               <td><div class="an-ligne">
                 ${this._bouton(libelles[statut] || 'À classer', statut === 'gag', `Analyse.basculerExpression(${arg})`)}
-                <button type="button" class="an-mot-masquer" title="${x.mienne ? 'Retirer cette expression' : 'Masquer cette expression'}" aria-label="Retirer ${esc(x.texte)}" onclick="${x.mienne ? `Analyse._changerMesExpressions(${arg}, false)` : `Analyse.masquerExpression(${arg})`}">✕</button>
+                <button type="button" class="an-mot-masquer vo-brut" title="${x.mienne ? 'Retirer cette expression' : 'Masquer cette expression'}" aria-label="Retirer ${esc(x.texte)}" onclick="${x.mienne ? `Analyse._changerMesExpressions(${arg}, false)` : `Analyse.masquerExpression(${arg})`}">✕</button>
               </div></td>
             </tr>${this.exprDetail === x.texte ? this._detailExpression(x, saisons) : ''}`;
           }).join('')}</tbody>

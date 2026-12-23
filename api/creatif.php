@@ -4,24 +4,59 @@
 //   objets  : les « fusils de Tchekhov », des objets mis en avant dans une didascalie qui ne reviennent jamais
 //   annee   : le bilan d'une année d'écriture (versions, épisodes les plus repris, qui a le plus parlé)
 
-// Les lignes d'un script, comme les classe l'éditeur : en-tête, nom de réplique, réplique, parenthèse, action
+// Les lignes d'un script, à partir de la première scène : en-tête, nom de réplique, réplique, parenthèse, action
+// 'vide' : la ligne vient après une ligne vide (un autre paragraphe)
 function lignesClassees(string $texte): array {
     $sortie = [];
+    // Une pièce, un roman, une BD, un spot ou un jeu n'écrivent pas leurs noms comme un scénario : on prend la lecture de l'analyse
+    if (!estScenario()) {
+        $lu = lireLignesEpisode($texte);
+        $ouvertes = 0;
+        foreach ($lu['lignes'] as [$sc, $qui, $t]) {
+            for (; $ouvertes < $sc; $ouvertes++) $sortie[] = ['type' => 'scene', 'texte' => $lu['scenes'][$ouvertes + 1][0], 'qui' => null, 'vide' => true];
+            // Dans un roman, on ne sait pas toujours qui parle
+            $nom = $qui === 'INCONNU' ? null : $qui;
+            if ($nom !== null) $sortie[] = ['type' => 'perso', 'texte' => $nom, 'qui' => $nom, 'vide' => true];
+            $sortie[] = ['type' => $qui === null ? 'action' : 'dialogue', 'texte' => $t, 'qui' => $nom, 'vide' => $nom === null];
+        }
+        return $sortie;
+    }
+    $faites = 0;
+    $vide = true;
+    // La ligne vide d'avant se note sur la première ligne qui suit
+    $noter = function () use (&$sortie, &$faites, &$vide): void {
+        for ($k = $faites; $k < count($sortie); $k++) { $sortie[$k]['vide'] = $vide; $vide = false; }
+        $faites = count($sortie);
+    };
+    // Qui parle : les mêmes règles que lireLignesEpisode, ligne par ligne
+    $lignes = array_map('trim', explode("\n", depuisPremiereScene(sansCote(typoSimple(str_replace("\r", '', $texte))))));
+    $ecarte = nomsEcartes($lignes);
+    $net = fn(string $nom): string => trim(preg_replace('/\s+/u', ' ', $nom), " .-'");
     $qui = null;
-    $note = false;
-    foreach (explode("\n", str_replace(["\r", "\u{2019}"], ['', "'"], $texte)) as $brut) {
-        $l = trim($brut);
-        if ($note || str_starts_with($l, '/*')) { $note = !str_contains($l, '*/'); continue; }
-        if ($l === '') { $qui = null; continue; }
-        if (preg_match('/^(INT|EXT)\b/iu', $l)) { $qui = null; $sortie[] = ['type' => 'scene', 'texte' => $l, 'qui' => null]; continue; }
+    $ouvert = false;
+    foreach ($lignes as $l) {
+        $noter();
+        // La ligne vide ferme la réplique, pas celle qui suit le nom
+        if ($l === '') { if ($ouvert) $qui = null; $ouvert = false; $vide = true; continue; }
+        if (estSlugline($l)) { $qui = null; $ouvert = false; $sortie[] = ['type' => 'scene', 'texte' => $l, 'qui' => null]; continue; }
         if (preg_match('/^\(.*\)$/u', $l)) { $sortie[] = ['type' => 'parenthese', 'texte' => $l, 'qui' => $qui]; continue; }
-        if (preg_match("/^([A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ\\s'\\-\\d]{0,35})(\\s*\\(.*\\))?\\.?$/u", $l, $m)) {
-            $qui = trim(preg_replace('/\s+/u', ' ', $m[1]), " .-'");
+        if (($nom = nomEnTeteDeReplique($l)) !== null && !$ecarte($nom)) {
+            [$qui, $ouvert] = [$net($nom), false];
             $sortie[] = ['type' => 'perso', 'texte' => $l, 'qui' => $qui];
             continue;
         }
-        $sortie[] = ['type' => $qui !== null ? 'dialogue' : 'action', 'texte' => $l, 'qui' => $qui];
+        // « PAUL : Bonjour. » : le nom, puis sa réplique
+        if (!($nom !== null && $qui === null) && ($enLigne = repliqueEnLigne($l))) {
+            $sortie[] = ['type' => 'perso', 'texte' => $enLigne[0], 'qui' => $net($enLigne[0])];
+            $sortie[] = ['type' => 'dialogue', 'texte' => $enLigne[1], 'qui' => $net($enLigne[0])];
+            [$qui, $ouvert] = [null, false];
+            continue;
+        }
+        if ($qui !== null && transitionSousReplique($l)) $qui = null;
+        $ouvert = $qui !== null;
+        $sortie[] = ['type' => $ouvert ? 'dialogue' : 'action', 'texte' => $l, 'qui' => $qui];
     }
+    $noter();
     return $sortie;
 }
 
@@ -37,7 +72,7 @@ function testAveugle(PDO $db, array $q): array {
     $personnages = $db->query('SELECT id, prenom, nom, nom_affichage FROM personnages')->fetchAll();
     $parQui = [];
     $noms = [];
-    $choisis = array_values(array_filter(array_map('trim', explode(',', (string)($q['persos'] ?? ''))), fn($x) => $x !== ''));
+    $choisis = array_values(array_filter(array_map('trim', explode(',', texteCorps($q['persos'] ?? ''))), fn($x) => $x !== ''));
     foreach (episodesAvecScript($db) as $e) {
         $code = sprintf('S%dE%02d', $e['saison'], $e['numero_episode']);
         foreach (lignesClassees((string)$e['texte_episode']) as $l) {
@@ -57,7 +92,7 @@ function testAveugle(PDO $db, array $q): array {
     $n = max(5, min(40, (int)($q['n'] ?? 15)));
     // Une réplique qui contient le nom d'une des voix en lice donnerait un indice : on en tire une autre
     $prenoms = [];
-    foreach ($ids as $id) foreach (preg_split('/\s+/u', mb_strtolower($noms[$id])) as $m) if (mb_strlen($m) >= 3) $prenoms[] = preg_quote($m, '/');
+    foreach ($ids as $id) foreach (preg_split('/\s+/u', mb_strtolower(typoSimple($noms[$id]))) as $m) if (mb_strlen($m) >= 3) $prenoms[] = preg_quote($m, '/');
     $indice = $prenoms ? '/(?<![\p{L}])(?:' . implode('|', $prenoms) . ')(?![\p{L}])/iu' : null;
     for ($k = 0; $k < $n && count($ids) >= 2; $k++) {
         $id = $ids[random_int(0, count($ids) - 1)];
@@ -83,8 +118,10 @@ function objetsOublies(PDO $db): array {
     $exclus = array_flip(OBJETS_MOTS_VIDES);
     foreach ($personnages as $p) foreach ([$p['prenom'], $p['nom'], $p['nom_affichage']] as $n) foreach (preg_split('/\s+/u', mb_strtolower((string)$n)) as $m) if ($m !== '') $exclus[$m] = true;
     $episodes = episodesAvecScript($db);
-    $textes = array_map(fn($e) => ' ' . mb_strtolower(str_replace("\u{2019}", "'", (string)$e['texte_episode'])) . ' ', $episodes);
+    $textes = array_map(fn($e) => ' ' . mb_strtolower(str_replace("\u{2019}", "'", sansCote((string)$e['texte_episode']))) . ' ', $episodes);
     $candidats = [];
+    // « LES CLÉS » puis « la clé », « des chevaux » puis « un cheval » : le même objet
+    $singulier = fn(string $m) => mb_strlen($m) < 4 ? $m : (preg_match('/[^e]aux$/u', $m) ? mb_substr($m, 0, -2) . 'l' : (string)preg_replace('/(?<=[^suxi])s$|(?<=eu|ou|au)x$|(?<=i)s$/u', '', $m));
     foreach ($episodes as $i => $e) {
         $code = sprintf('S%dE%02d', $e['saison'], $e['numero_episode']);
         $local = [];
@@ -98,21 +135,22 @@ function objetsOublies(PDO $db): array {
             $mots = max(1, preg_match_all('/\p{L}+/u', $l['texte']));
             $enMinuscules = preg_match_all('/\p{L}*\p{Ll}\p{L}*/u', $l['texte']) / $mots >= 0.6;
             if ($enMinuscules && preg_match_all('/(?<![\p{L}])(\p{Lu}{3,})(?![\p{L}])/u', $l['texte'], $m)) {
-                foreach ($m[1] as $mot) { $k = mb_strtolower($mot); if (!isset($exclus[$k])) $local[$k] = ['fort' => true, 'n' => ($local[$k]['n'] ?? 0) + 1, 'ligne' => $local[$k]['ligne'] ?? $l['texte']]; }
+                foreach ($m[1] as $mot) { $k = $singulier(mb_strtolower($mot)); if (!isset($exclus[$k]) && !isset($exclus[mb_strtolower($mot)])) $local[$k] = ['fort' => true, 'n' => ($local[$k]['n'] ?? 0) + 1, 'ligne' => $local[$k]['ligne'] ?? $l['texte']]; }
             }
             // Un objet nommé (« un revolver », « la lettre ») qui revient plusieurs fois dans les didascalies de l'épisode
             if (preg_match_all("/(?<![\\p{L}])(?:(?:un|une|le|la|les|des|son|sa|ses)\\s+|l')([\\p{L}-]{4,})/iu", $l['texte'], $m)) {
-                foreach ($m[1] as $mot) { $k = mb_strtolower($mot); if (isset($exclus[$k])) continue; $local[$k] = ['fort' => $local[$k]['fort'] ?? false, 'n' => ($local[$k]['n'] ?? 0) + 1, 'ligne' => $local[$k]['ligne'] ?? $l['texte']]; }
+                foreach ($m[1] as $mot) { $k = $singulier(mb_strtolower($mot)); if (isset($exclus[$k]) || isset($exclus[mb_strtolower($mot)])) continue; $local[$k] = ['fort' => $local[$k]['fort'] ?? false, 'n' => ($local[$k]['n'] ?? 0) + 1, 'ligne' => $local[$k]['ligne'] ?? $l['texte']]; }
             }
         }
         foreach ($local as $mot => $c) {
             if (!$c['fort'] && $c['n'] < 2) continue;
+            $motif = '/(?<![\p{L}])' . (str_ends_with((string)$mot, 'al') ? preg_quote(mb_substr((string)$mot, 0, -1), '/') . '(?:l|ls|ux)' : preg_quote((string)$mot, '/') . '[sx]?') . '(?![\p{L}])/u';
             // Déjà présent avant cet épisode : ce n'est pas un objet qui apparaît ici
             $avant = false;
-            for ($j = 0; $j < $i && !$avant; $j++) $avant = (bool)preg_match('/(?<![\p{L}])' . preg_quote($mot, '/') . 's?(?![\p{L}])/u', $textes[$j]);
+            for ($j = 0; $j < $i && !$avant; $j++) $avant = (bool)preg_match($motif, $textes[$j]);
             if ($avant || isset($candidats[$mot])) continue;
             $apres = false;
-            for ($j = $i + 1; $j < count($episodes) && !$apres; $j++) $apres = (bool)preg_match('/(?<![\p{L}])' . preg_quote($mot, '/') . 's?(?![\p{L}])/u', $textes[$j]);
+            for ($j = $i + 1; $j < count($episodes) && !$apres; $j++) $apres = (bool)preg_match($motif, $textes[$j]);
             if ($apres) continue;
             $candidats[$mot] = ['mot' => $mot, 'ep' => (int)$e['id'], 'code' => $code, 'fort' => $c['fort'], 'n' => $c['n'], 'ligne' => mb_substr($c['ligne'], 0, 180),
                 'recent' => count($episodes) - $i <= 2];
@@ -126,7 +164,7 @@ function objetsOublies(PDO $db): array {
 // ─── L'année d'écriture ───
 
 function anneeEcriture(PDO $db, array $q): array {
-    $annee = max(2000, min(2100, (int)($q['annee'] ?? date('Y'))));
+    $annee = max(2000, min(2100, (int)($q['annee'] ?? substr(aujourdhui(), 0, 4))));
     $db->exec("CREATE TABLE IF NOT EXISTS brouillon_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL, texte TEXT NOT NULL, motif TEXT NOT NULL, mots INTEGER NOT NULL, cree_le TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))");
     $st = $db->prepare("SELECT v.episode_id, COUNT(*) AS n, e.numero_episode, e.titre, s.numero AS saison FROM brouillon_versions v JOIN episodes e ON e.id = v.episode_id JOIN saisons s ON s.id = e.saison_id
         WHERE substr(v.cree_le, 1, 4) = ? GROUP BY v.episode_id ORDER BY n DESC LIMIT 5");
@@ -169,29 +207,46 @@ function handleCreatif(PDO $db, string $resource, string $method): void {
 
 // ─── Roman : les cinq sens et les tics de plume, chapitre par chapitre ───
 
+// Une étoile : le début du mot suffit (« brill* » : brille, brillante). Sans étoile : le mot, ou son pluriel (« voit » n'est pas « voiture »)
 const SENS_MOTS = [
-    'vue' => ['voir', 'vois', 'voit', 'vu', 'vue', 'regard', 'regarde', 'regarda', 'regarder', 'aperçoit', 'aperçut', 'contempl', 'lumière', 'ombre', 'couleur', 'brill', 'éclat', 'sombre', 'clair', 'pâle', 'rouge', 'bleu', 'vert', 'jaune', 'noir', 'blanc', 'gris', 'scintill', 'reflet', 'observ', 'fixa', 'yeux', 'œil', 'visage'],
-    'ouie' => ['entend', 'entendit', 'entendre', 'écoute', 'écouta', 'bruit', 'voix', 'murmur', 'chuchot', 'cri', 'cria', 'hurl', 'silence', 'craqu', 'grinc', 'tinte', 'résonn', 'écho', 'musique', 'chant', 'sonn', 'claqu', 'gronde', 'siffl', 'fracas', 'rumeur'],
-    'odorat' => ['odeur', 'parfum', 'sent', 'sentit', 'senteur', 'arôme', 'effluve', 'puanteur', 'pue', 'puait', 'renifl', 'flair', 'relent', 'fum', 'encens', 'moisi', 'humid'],
-    'toucher' => ['touch', 'caress', 'froid', 'chaud', 'tiède', 'glacé', 'brûl', 'rugueux', 'lisse', 'doux', 'douce', 'peau', 'frôl', 'effleur', 'serr', 'press', 'poids', 'lourd', 'humide', 'moite', 'piqu', 'frisson', 'chatouill', 'gratt'],
-    'gout' => ['goût', 'goûte', 'goûta', 'saveur', 'sucré', 'salé', 'amer', 'acide', 'aigre', 'fade', 'savour', 'langue', 'bouche', 'mâch', 'croqu', 'aval', 'boire', 'mange', 'mangea', 'délicieux', 'épic'],
+    'vue' => ['voir', 'vois', 'voit', 'voient', 'voyait', 'voyaient', 'vit', 'virent', 'verra', 'vu', 'vue', 'regard*', 'aperç*', 'aperc*', 'contempl*', 'lumière', 'lumineu*', 'ombre', 'couleur', 'brill*', 'éclat*', 'sombre', 'clair', 'claire', 'clarté', 'pâle', 'rouge', 'bleu', 'bleue', 'bleuté*', 'vert', 'verte', 'jaune', 'noir', 'noire', 'blanc', 'blanche', 'gris', 'grise', 'scintill*', 'reflet', 'reflét*', 'observ*', 'fixa', 'fixait', 'yeux', 'œil', 'visage'],
+    'ouie' => ['enten*', 'écout*', 'bruit', 'voix', 'murmur*', 'chuchot*', 'cri', 'crie', 'crient', 'cria', 'criait', 'criaient', 'crier', 'crièrent', 'hurl*', 'silence', 'silencieu*', 'craqu*', 'grinc*', 'grinç*', 'tint*', 'résonn*', 'écho', 'musique', 'chant', 'chante', 'chanta', 'chantait', 'chanter', 'sonn*', 'claqu*', 'grond*', 'siffl*', 'fracas', 'rumeur'],
+    'odorat' => ['odeur', 'odorant*', 'parfum*', 'sent', 'sentit', 'sentait', 'sentaient', 'sentir', 'senteur', 'arôme', 'effluve', 'puanteur', 'pue', 'puait', 'puaient', 'renifl*', 'flair*', 'relent', 'fumée', 'encens', 'moisi*'],
+    'toucher' => ['touch*', 'caress*', 'froid', 'froide', 'chaud', 'chaude', 'chaleur', 'tiède', 'glacé*', 'brûl*', 'rugueu*', 'lisse', 'doux', 'douce', 'douceur', 'peau', 'frôl*', 'effleur*', 'serra', 'serre', 'serrait', 'serrer', 'serré*', 'pressa', 'pressait', 'poids', 'lourd', 'lourde', 'humide', 'humidité', 'moite', 'piqu*', 'frisson*', 'chatouill*', 'gratt*'],
+    'gout' => ['goût', 'goûte*', 'goûta*', 'saveur', 'savour*', 'sucré*', 'salé', 'salée', 'amer', 'amère', 'amertume', 'acide', 'aigre', 'fade', 'langue', 'bouche', 'mâch*', 'croqu*', 'avala*', 'avale*', 'boire', 'boit', 'but', 'buvait', 'mange*', 'mangea*', 'délicieu*', 'épice', 'épicé*'],
 ];
+
+// « lentement », « vraiment », « absolument », « constamment » ; ni « logement », ni « ils aiment », ni « ils dorment »
+const ADVERBES_I_U = ['vraiment', 'poliment', 'impoliment', 'joliment', 'hardiment', 'infiniment', 'indéfiniment', 'quasiment', 'gentiment', 'uniment', 'étourdiment', 'absolument', 'résolument', 'éperdument', 'prétendument', 'ingénument', 'dûment', 'indûment', 'goulûment', 'crûment', 'continûment', 'assidûment'];
+const NOMS_EN_EMENT = ['moment', 'vêtement', 'appartement', 'gouvernement', 'mouvement', 'événement', 'évènement', 'commencement', 'traitement', 'jugement', 'logement', 'département', 'paiement', 'changement', 'avancement', 'déplacement', 'rangement', 'enterrement', 'stationnement', 'équipement', 'bombardement', 'grincement', 'craquement', 'claquement', 'battement', 'tremblement', 'hurlement', 'ronflement', 'sifflement', 'bourdonnement', 'soulagement', 'étonnement', 'émerveillement', 'licenciement', 'engagement', 'enseignement', 'renseignement', 'comportement', 'emplacement', 'entraînement', 'raisonnement', 'fonctionnement', 'remerciement', 'remplacement', 'arrangement', 'chargement', 'écoulement', 'effondrement', 'éloignement', 'enlèvement', 'encouragement', 'glissement', 'jaillissement', 'ralentissement', 'recueillement', 'règlement', 'rassemblement', 'redressement', 'ricanement', 'roulement', 'ruissellement', 'scintillement', 'versement', 'dénouement', 'dévouement', 'abonnement', 'accouchement', 'acharnement', 'aboiement', 'agacement', 'aveuglement', 'bâillement', 'clignement', 'crépitement', 'croisement', 'débarquement', 'éternuement', 'étouffement', 'froissement', 'gonflement', 'grognement', 'grondement', 'halètement', 'hochement', 'isolement', 'mugissement', 'picotement', 'pincement', 'plissement', 'raclement', 'renoncement', 'rougissement', 'rugissement', 'signalement', 'soulèvement', 'tintement', 'vieillissement', 'vrombissement', 'frémissement', 'gémissement', 'élément', 'supplément', 'complément', 'seulement', 'tellement', 'autrement', 'enchantement', 'attachement', 'avertissement', 'établissement', 'investissement', 'divertissement', 'applaudissement', 'évanouissement', 'éblouissement', 'épuisement', 'bouleversement', 'accompagnement', 'campement', 'chuchotement', 'pansement', 'placement', 'lancement', 'tournement', 'fondement', 'rendement', 'armement', 'aménagement', 'déménagement', 'emménagement', 'encadrement', 'environnement', 'consentement', 'pressentiment', 'ressentiment', 'châtiment', 'sentiment', 'bâtiment'];
+
+function estAdverbe(string $w): bool {
+    if (in_array($w, ADVERBES_I_U, true)) return true;
+    return mb_strlen($w) >= 6 && preg_match('/(?:[eé]|amm|emm)ment$/u', $w) && !in_array($w, NOMS_EN_EMENT, true) && !preg_match('/^(?:en|gr|s|cl)?[eé]ment$/u', $w);
+}
 const TICS_MOTS = ['soudain', 'soudainement', 'alors', 'puis', 'vraiment', 'très', 'juste', 'sembla', 'semblait', 'commença', 'commençait', 'se mit à', 'un peu', 'presque', 'tout à coup', 'en fait', 'bien sûr', 'littéralement'];
 
 function romanSens(PDO $db): array {
     $chapitres = [];
+    // Ce que dit chaque mot, cherché une seule fois : un roman en répète quelques milliers
+    $sensDuMot = $estAdverbe = [];
     foreach (episodesAvecScript($db) as $e) {
-        $texte = mb_strtolower(str_replace("\u{2019}", "'", (string)$e['texte_episode']));
+        $texte = mb_strtolower(str_replace("\u{2019}", "'", sansCote((string)$e['texte_episode'])));
         preg_match_all('/[\p{L}]+(?:\'[\p{L}]+)?/u', $texte, $m);
         $mots = $m[0];
         $n = max(1, count($mots));
-        $sens = [];
-        foreach (SENS_MOTS as $s => $racines) {
-            $c = 0;
-            foreach ($mots as $w) foreach ($racines as $r) if (str_starts_with($w, $r) && mb_strlen($w) <= mb_strlen($r) + 4) { $c++; break; }
-            $sens[$s] = round($c * 1000 / $n, 1);
+        $sens = array_fill_keys(array_keys(SENS_MOTS), 0);
+        $adverbes = 0;
+        foreach (array_count_values($mots) as $w => $fois) {
+            if (!isset($sensDuMot[$w])) {
+                $sensDuMot[$w] = [];
+                foreach (SENS_MOTS as $s => $racines) foreach ($racines as $r) if (str_ends_with($r, '*') ? str_starts_with($w, substr($r, 0, -1)) && mb_strlen($w) <= mb_strlen($r) + 5 : $w === $r || $w === $r . 's') { $sensDuMot[$w][] = $s; break; }
+                $estAdverbe[$w] = estAdverbe($w);
+            }
+            foreach ($sensDuMot[$w] as $s) $sens[$s] += $fois;
+            if ($estAdverbe[$w]) $adverbes += $fois;
         }
-        $adverbes = count(array_filter($mots, fn($w) => mb_strlen($w) >= 6 && str_ends_with($w, 'ment') && !in_array($w, ['moment', 'comment', 'vêtement', 'appartement', 'gouvernement', 'sentiment', 'mouvement', 'instrument', 'élément', 'monument', 'événement', 'évènement', 'bâtiment', 'commencement', 'traitement', 'jugement', 'logement', 'département', 'argument', 'segment', 'ciment', 'aliment', 'serment', 'tourment', 'testament', 'document', 'paiement', 'changement', 'seulement'], true)));
+        $sens = array_map(fn($c) => round($c * 1000 / $n, 1), $sens);
         $tics = [];
         foreach (TICS_MOTS as $t) { $k = preg_match_all('/(?<![\p{L}])' . preg_quote($t, '/') . '(?![\p{L}])/u', $texte); if ($k) $tics[$t] = $k; }
         arsort($tics);
@@ -227,7 +282,7 @@ function filmLisibilite(PDO $db): array {
         $bloc = [];
         $sequence = null;
         $lignes = lignesClassees((string)$e['texte_episode']);
-        $lignes[] = ['type' => 'fin', 'texte' => '', 'qui' => null];
+        $lignes[] = ['type' => 'fin', 'texte' => '', 'qui' => null, 'vide' => true];
         $ajouter = function () use (&$bloc, &$sequence, $largeur) {
             if (!$bloc || !$sequence) { $bloc = []; return; }
             $n = 0;
@@ -237,7 +292,8 @@ function filmLisibilite(PDO $db): array {
             $bloc = [];
         };
         foreach ($lignes as $l) {
-            if ($l['type'] === 'action') { $bloc[] = $l['texte']; continue; }
+            // Deux paragraphes d'action séparés par une ligne vide ne font pas un pavé
+            if ($l['type'] === 'action') { if ($l['vide']) $ajouter(); $bloc[] = $l['texte']; continue; }
             $ajouter();
             if ($l['type'] === 'scene' || $l['type'] === 'fin') {
                 if ($sequence) $sortie[] = $sequence;
@@ -266,14 +322,14 @@ function portraitsRoman(PDO $db): array {
     $personnages = $db->query('SELECT id, prenom, nom FROM personnages ORDER BY est_principal DESC, prenom')->fetchAll();
     // Tous les prénoms dans une seule recherche (les plus longs d'abord) : une phrase n'est lue qu'une fois
     $parPrenom = [];
-    foreach ($personnages as $p) { $k = mb_strtolower(trim((string)$p['prenom'])); if (mb_strlen($k) >= 2 && !isset($parPrenom[$k])) $parPrenom[$k] = $p; }
+    foreach ($personnages as $p) { $k = mb_strtolower(trim(typoSimple($p['prenom']))); if (mb_strlen($k) >= 2 && !isset($parPrenom[$k])) $parPrenom[$k] = $p; }
     $cles = array_keys($parPrenom);
     usort($cles, fn($a, $b) => mb_strlen($b) <=> mb_strlen($a));
     $tousLesPrenoms = $cles ? '/(?<![\p{L}])(' . implode('|', array_map(fn($k) => preg_quote($k, '/'), $cles)) . ')(?![\p{L}])/iu' : null;
     $traits = [];
     foreach (episodesAvecScript($db) as $e) {
         $code = sprintf('S%dE%02d', $e['saison'], $e['numero_episode']);
-        $phrases = preg_split('/(?<=[.!?…])\s+|\n+/u', str_replace("\u{2019}", "'", (string)$e['texte_episode']));
+        $phrases = preg_split('/(?<=[.!?…])\s+|\n+/u', str_replace("\u{2019}", "'", sansCote((string)$e['texte_episode']))) ?: [];
         $dernier = null;
         foreach ($phrases as $ph) {
             $ph = trim($ph);
@@ -285,13 +341,21 @@ function portraitsRoman(PDO $db): array {
             if ($qui) $dernier = $qui;
             if (!$qui) continue;
             foreach (PORTRAIT_TRAITS as $trait => $motif) {
-                $motif = str_replace('PRENOM', preg_quote(mb_strtolower(trim((string)$qui['prenom'])), '/'), $motif);
+                $motif = str_replace('PRENOM', preg_quote(mb_strtolower(trim(typoSimple($qui['prenom']))), '/'), $motif);
                 if (!preg_match($motif, $ph, $m)) continue;
+                // « Paul se perdit dans les yeux bleus de Marie » : ce sont ceux de Marie. Deux prénoms sans ce « de » : on ne sait pas
+                $a = $qui;
+                if (in_array($trait, ['Yeux', 'Cheveux'], true) && $tousLesPrenoms) {
+                    $suite = mb_strcut($ph, strpos($ph, $m[0]) + strlen($m[0]), 60);
+                    if (preg_match('/^\s+(?:de\s+|d\')(\p{L}[\p{L}\'-]*)/u', $suite, $d)) $a = $parPrenom[mb_strtolower($d[1])] ?? null;
+                    elseif (preg_match_all($tousLesPrenoms, $ph, $tous) && count(array_unique(array_map('mb_strtolower', $tous[1]))) > 1) $a = null;
+                    if (!$a) continue;
+                }
                 $m[1] = ($m[1] ?? '') !== '' ? $m[1] : ($m[2] ?? '');
                 $valeur = mb_strtolower(rtrim($m[1], 's'));
                 $valeur = preg_replace('/e$/u', '', $valeur) ?: $valeur;
-                $traits[(int)$qui['id']]['nom'] = trim($qui['prenom'] . ' ' . ($qui['nom'] ?? ''));
-                $traits[(int)$qui['id']]['traits'][$trait][] = ['valeur' => $valeur, 'brut' => mb_strtolower($m[1]), 'ep' => (int)$e['id'], 'code' => $code, 'phrase' => mb_substr($ph, 0, 200)];
+                $traits[(int)$a['id']]['nom'] = trim($a['prenom'] . ' ' . ($a['nom'] ?? ''));
+                $traits[(int)$a['id']]['traits'][$trait][] = ['valeur' => $valeur, 'brut' => mb_strtolower($m[1]), 'ep' => (int)$e['id'], 'code' => $code, 'phrase' => mb_substr($ph, 0, 200)];
             }
         }
     }
@@ -299,10 +363,14 @@ function portraitsRoman(PDO $db): array {
     foreach ($traits as $id => $t) {
         $contradictions = [];
         foreach ($t['traits'] as $trait => $vus) {
-            // Couleur et longueur des cheveux sont deux choses : on ne les oppose pas entre elles
-            $groupes = $trait === 'Cheveux'
-                ? ['couleur' => array_filter($vus, fn($v) => !preg_match('/^(court|long|bouclé|frisé|raide|rasé)/u', $v['valeur'])), 'coupe' => array_filter($vus, fn($v) => preg_match('/^(court|long|bouclé|frisé|raide|rasé)/u', $v['valeur']))]
-                : ['' => $vus];
+            // Couleur, longueur et forme des cheveux sont trois choses, et des yeux clairs peuvent être bleus : on n'oppose que ce qui s'exclut
+            $genres = $trait === 'Cheveux' ? ['/^(court|long|rasé)/u', '/^(bouclé|frisé|raide)/u'] : ($trait === 'Yeux' ? ['/^(clair|sombre)/u', '/^vairon/u'] : []);
+            $groupes = [];
+            foreach ($vus as $v) {
+                $g = 'autre';
+                foreach ($genres as $k => $motif) if (preg_match($motif, $v['valeur'])) $g = $k;
+                $groupes[$g][] = $v;
+            }
             foreach ($groupes as $g) {
                 $valeurs = array_values(array_unique(array_column($g, 'valeur')));
                 if (count($valeurs) > 1 && !in_array($trait, ['Lunettes', 'Barbe'], true)) $contradictions[] = ['trait' => $trait, 'valeurs' => array_values($g)];
@@ -351,10 +419,11 @@ function accrochesSerie(PDO $db): array {
         if (!$total) continue;
         // Jusqu'au générique s'il est écrit, sinon la première scène
         $fin = null;
-        foreach ($lignes as $i => $l) if (preg_match('/\b(générique|generique|titre de la série|credits)\b/iu', $l['texte']) && $l['type'] !== 'dialogue') { $fin = $i; break; }
         $debut = null;
         foreach ($lignes as $i => $l) if ($l['type'] === 'scene') { $debut = $i; break; }
         if ($debut === null) continue;
+        // Le générique du début : ni celui de fin, ni celui qui passe avant la première scène
+        foreach ($lignes as $i => $l) if ($i > $debut && $l['type'] !== 'dialogue' && preg_match('/\b(générique|generique|titre de la série|credits)\b(?!\s+(?:de\s+)?fin)/iu', $l['texte'])) { $fin = $i; break; }
         if ($fin === null) { foreach ($lignes as $i => $l) if ($i > $debut && $l['type'] === 'scene') { $fin = $i; break; } }
         $fin ??= count($lignes);
         $bloc = array_slice($lignes, $debut, max(0, $fin - $debut));
@@ -403,7 +472,8 @@ function premieresPages(PDO $db): array {
     $action = $dialogue = 0;
     foreach (episodesAvecScript($db) as $e) {
         foreach (lignesClassees((string)$e['texte_episode']) as $l) {
-            $h = $l['type'] === 'action' ? max(1, (int)ceil(mb_strlen($l['texte']) / 61)) + 1 : ($l['type'] === 'dialogue' ? max(1, (int)ceil(mb_strlen($l['texte']) / 35)) : ($l['type'] === 'scene' ? 3 : 1));
+            // La ligne vide d'avant prend sa place aussi, et un en-tête en a deux
+            $h = ($l['type'] === 'action' ? max(1, (int)ceil(mb_strlen($l['texte']) / 61)) : ($l['type'] === 'dialogue' ? max(1, (int)ceil(mb_strlen($l['texte']) / 35)) : 1)) + ($l['type'] === 'scene' ? 2 : ($l['vide'] ? 1 : 0));
             $lignesPage += $h;
             while ($lignesPage > 55) { $lignesPage -= 55; $page++; }
             if ($l['type'] === 'perso' && $l['qui']) {
@@ -431,8 +501,10 @@ function premieresPages(PDO $db): array {
 function scenesDe(string $texte): array {
     $scenes = [];
     $cour = null;
-    foreach (explode("\n", str_replace("\r", '', $texte)) as $ligne) {
-        if (preg_match('/^\s*(INT|EXT)\b/iu', $ligne)) { if ($cour) $scenes[] = $cour; $cour = ['slug' => trim($ligne), 'texte' => $ligne . "\n"]; continue; }
+    $texte = sansBeat(str_replace("\r", '', $texte));
+    $dehors = lignesHorsCote($texte);
+    foreach (explode("\n", $texte) as $n => $ligne) {
+        if (estSlugline(trim($dehors[$n]))) { if ($cour) $scenes[] = $cour; $cour = ['slug' => trim($ligne), 'texte' => $ligne . "\n"]; continue; }
         if ($cour) $cour['texte'] .= $ligne . "\n";
     }
     if ($cour) $scenes[] = $cour;
@@ -441,7 +513,7 @@ function scenesDe(string $texte): array {
 
 function chutier(PDO $db): array {
     $db->exec("CREATE TABLE IF NOT EXISTS brouillon_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL, texte TEXT NOT NULL, motif TEXT NOT NULL, mots INTEGER NOT NULL, cree_le TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))");
-    $norme = fn($t) => md5(mb_strtolower(preg_replace('/\s+/u', ' ', trim($t))));
+    $norme = fn($t) => md5(mb_strtolower(preg_replace('/\s+/u', ' ', trim($t)) ?? $t));
     $episodes = $db->query('SELECT e.id, e.numero_episode, e.titre, e.texte_episode, s.numero AS saison FROM episodes e JOIN saisons s ON s.id = e.saison_id ORDER BY s.numero, e.numero_episode')->fetchAll();
     $brouillon = $db->prepare('SELECT valeur FROM analyse_notes WHERE cle = ?');
     $versions = $db->prepare('SELECT id, texte, motif, cree_le FROM brouillon_versions WHERE episode_id = ? ORDER BY id DESC');
@@ -461,7 +533,7 @@ function chutier(PDO $db): array {
                 // Coupée : ni ce texte, ni une scène du même en-tête dans la version actuelle
                 if (isset($presents[$h]) || isset($titres[mb_strtolower($sc['slug'])]) || isset($vus[$h])) continue;
                 $vus[$h] = true;
-                $mots = preg_match_all('/[\p{L}\p{N}]+/u', $sc['texte']);
+                $mots = preg_match_all('/[\p{L}\p{N}]+/u', sansCote($sc['texte']));
                 if ($mots < 8) continue;
                 $sortie[] = ['ep' => (int)$e['id'], 'code' => sprintf('S%dE%02d', $e['saison'], $e['numero_episode']), 'titre' => (string)$e['titre'],
                     'slug' => $sc['slug'], 'texte' => mb_substr($sc['texte'], 0, 20000), 'mots' => $mots, 'version' => (string)$v['cree_le'], 'motif' => (string)$v['motif']];
@@ -490,7 +562,7 @@ function registresVoix(PDO $db): array {
             preg_match_all('/[\p{L}]+/u', $t, $m);
             $c = &$parQui[$nom];
             $c['mots'] = ($c['mots'] ?? 0) + count($m[0]);
-            $c['tu'] = ($c['tu'] ?? 0) + preg_match_all("/(?<![\p{L}])(tu|t'|toi|te|ton|ta|tes)(?![\p{L}])/u", $t);
+            $c['tu'] = ($c['tu'] ?? 0) + preg_match_all("/(?<![\p{L}])(?:t'|(?:tu|toi|te|ton|ta|tes)(?![\p{L}]))/u", $t);
             $c['vous'] = ($c['vous'] ?? 0) + preg_match_all('/(?<![\p{L}])(vous|votre|vos)(?![\p{L}])/u', $t);
             $argot = count(array_intersect($m[0], REGISTRE_ARGOT));
             $soutenu = 0;

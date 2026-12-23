@@ -23,11 +23,18 @@ const Themes = {
       DataStore.get('saisons'),
       api.get('promesses').catch(() => [])
     ]);
+    // Le thème ouvert reprend ses valeurs à jour
+    if (this.activeTheme) this.activeTheme = this.data.find(t => t.id == this.activeTheme.id) || null;
     this.ensureRelationDefaults();
     this.render();
   },
 
+  // Chaque puce redessine la vue : le curseur du clavier et ce qui est commencé restent en place
   render() {
+    Saisie.garder(() => this._dessiner());
+  },
+
+  _dessiner() {
     const tab = document.getElementById('tab-themes');
 
     tab.innerHTML = `
@@ -41,17 +48,17 @@ const Themes = {
       <div class="themes-layout">
         <div class="themes-sidebar">
           <div class="js-style-d067c980">
-            ${this.data.length} thèmes
+            ${accorder(this.data.length, 'thèmes')}
           </div>
           ${this.data.length === 0 ? `
             <div class="empty-state js-style-8cddc29a">
               <div class="empty-icon js-style-2778029a">◈</div>
               <div class="empty-title js-style-9e6595fb">Aucun thème</div>
-              <div class="empty-sub">Créez des thèmes récurrents pour les visualiser dans vos épisodes</div>
+              <div class="empty-sub">Crée des thèmes récurrents pour les visualiser dans tes épisodes</div>
             </div>
           ` : this.data.map(t => `
             <div class="theme-item ${this.activeTheme?.id === t.id ? 'active' : ''}"
-              onclick="Themes.selectTheme(${t.id})">
+              tabindex="0" data-clavier onclick="Themes.selectTheme(${t.id})">
               <div class="theme-color-dot" style="background:${t.couleur}"></div>
               <span class="theme-name">${this.escape(t.nom)}</span>
               <span class="theme-count">${t.nb_episodes || 0}</span>
@@ -105,7 +112,7 @@ const Themes = {
         <div class="empty-state">
           <div class="empty-icon">◈</div>
           <div class="empty-title">Matrice thèmes × épisodes</div>
-          <div class="empty-sub">Créez des thèmes et assignez-les aux épisodes pour voir la visualisation ici</div>
+          <div class="empty-sub">Crée des thèmes et assigne-les aux épisodes pour voir la visualisation ici</div>
         </div>
       `;
     }
@@ -131,8 +138,8 @@ const Themes = {
               <th>Thème</th>
               ${saisonGroups.map(g =>
                 g.episodes.map(ep =>
-                  `<th style="writing-mode:vertical-lr;transform:rotate(180deg);height:60px;min-width:28px;font-size:9px;color:${g.saison.couleur}">
-                    E${ep.numero_episode}
+                  `<th style="writing-mode:vertical-lr;transform:rotate(180deg);height:60px;min-width:28px;font-size:9px">
+                    <span style="color:${Analyse._encre(g.saison.couleur)}">E${ep.numero_episode}</span>
                   </th>`
                 ).join('')
               ).join('')}
@@ -180,18 +187,13 @@ const Themes = {
     `;
   },
 
+  // Tout est choisi au départ ; ensuite « Vider » et « Aucun thème » restent vides
   ensureRelationDefaults() {
     if (!this.saisons.length || !this.episodes.length) return;
-    if (this.relationSaisonFilter === null) {
-      this.relationSaisonFilter = this.saisons[0]?.id ?? null;
-    }
-    const scopeIds = new Set(this.getRelationScopeEpisodes().map(ep => ep.id));
-    const hasValidSelection = [...this.relationSelectedIds].some(id => scopeIds.has(id));
-    if (!hasValidSelection) {
-      this.relationSelectedIds = new Set(scopeIds);
-    }
-    if (!this.relationThemeIds.size && this.relationIncludeThemes) {
-      this.relationThemeIds = new Set(this.data.map(t => t.id));
+    const perdue = this.relationSaisonFilter !== 'all' && !this.saisons.some(s => s.id == this.relationSaisonFilter);
+    if (this.relationSaisonFilter === null || perdue) {
+      this.relationSaisonFilter = this.saisons[0].id;
+      this.relationSelectedIds = new Set(this.getRelationScopeEpisodes().map(ep => ep.id));
     }
   },
 
@@ -268,7 +270,7 @@ const Themes = {
       flashback:    { label: 'Flashback',    color: '#67cbac' },
       flashforward: { label: 'Flashforward', color: '#ffb86b' },
       reference:    { label: 'Référence',    color: '#87a5ff' },
-      mention:      { label: niveau ? `Mention ${niveau}` : 'Mention', color: '#e277ff' },
+      mention:      { label: niveau ? `Mention ${niveau === 'tres-mineure' ? 'très mineure' : niveau}` : 'Mention', color: '#e277ff' },
       theme:        { label: niveau ? `Thème · ${niveau}` : 'Thème partagé', color: '#ffe082' },
     };
     return map[type] || { label: type || 'Lien', color: '#888' };
@@ -408,7 +410,7 @@ const Themes = {
             ${this.data.map(t => `
               <button class="theme-rel-theme-chip ${this.relationThemeIds.has(t.id) ? 'selected' : ''}"
                 onclick="Themes.toggleRelationTheme(${t.id})"
-                style="border-color:${t.couleur};${this.relationThemeIds.has(t.id) ? `color:${t.couleur}` : ''}">
+                style="border-color:${t.couleur};${this.relationThemeIds.has(t.id) ? `color:${Analyse._encre(t.couleur)}` : ''}">
                 ${this.escape(t.nom)}
               </button>
             `).join('')}
@@ -425,7 +427,7 @@ const Themes = {
               <button class="theme-rel-ep-chip ${selected ? 'selected' : ''} ${hasLink ? 'has-link' : ''}"
                 onclick="Themes.toggleRelationEpisode(${ep.id})"
                 title="${this.escape(ep.titre || '')}"
-                style="border-color:${saisonColor};${selected ? `color:${saisonColor}` : ''}">
+                style="--couleur:${saisonColor}">
                 ${this.episodeCode(ep)}
               </button>
             `;
@@ -443,7 +445,7 @@ const Themes = {
       return `<div class="empty-state js-style-91079974">
         <div class="empty-icon">⊶</div>
         <div class="empty-title">Aucun épisode sélectionné</div>
-        <div class="empty-sub">Choisissez une saison ou cochez quelques épisodes pour afficher leurs liens.</div>
+        <div class="empty-sub">Choisis une saison ou coche quelques épisodes pour afficher leurs liens.</div>
       </div>`;
     }
 
@@ -488,7 +490,7 @@ const Themes = {
             ${paths}
           </svg>
           ${episodes.map(ep => `
-            <div class="theme-rel-node" style="left:${byId.get(ep.id)}px" onclick="Episodes.openDetail(${ep.id})" title="${this.escape(ep.titre || '')}">
+            <div class="theme-rel-node" style="left:${byId.get(ep.id)}px" tabindex="0" data-clavier onclick="Episodes.openDetail(${ep.id})" title="${this.escape(ep.titre || '')}">
               <div class="theme-rel-node-dot" style="background:${this.saisons.find(s => s.id == ep.saison_id)?.couleur || 'var(--accent)'}"></div>
               <div class="theme-rel-node-label">${this.episodeCode(ep)}</div>
             </div>
@@ -618,7 +620,7 @@ const Themes = {
         <div class="theme-promise-stats">
           ${statuses.map(status => {
             const meta = this.promiseStatusMeta(status);
-            return `<span class="theme-promise-stat" style="border-color:${meta.color};color:${meta.color}">${meta.label} · ${stats[status] || 0}</span>`;
+            return `<span class="theme-promise-stat" style="--couleur:${meta.color}">${meta.label} · ${stats[status] || 0}</span>`;
           }).join('')}
         </div>
 
@@ -668,7 +670,7 @@ const Themes = {
           <span class="theme-promise-badge" style="background:${type.color}">${this.escape(type.label)}</span>
           <span class="theme-promise-badge" style="background:${status.color}">${this.escape(status.label)}</span>
           ${themeLink ? `
-            <span class="theme-promise-theme-link" style="border-color:${p.theme_couleur || 'var(--border2)'};color:${p.theme_couleur || 'var(--text2)'}">
+            <span class="theme-promise-theme-link" style="border-color:${p.theme_couleur || 'var(--border2)'};color:${Analyse._encre(p.theme_couleur || 'var(--text2)')}">
               ${this.escape(themeLink.short)} · ${this.escape(p.theme_nom || 'Thème')}
             </span>
           ` : ''}
@@ -681,10 +683,10 @@ const Themes = {
         ${p.description ? `<div class="theme-promise-desc">${this.escape(p.description)}</div>` : ''}
         <div class="theme-promise-route">
           <span>Lancée</span>
-          <span class="theme-promise-ep" onclick="Episodes.openDetail(${Number(p.episode_source_id)})">${this.escape(sourceCode)}</span>
+          <span class="theme-promise-ep" tabindex="0" data-clavier onclick="Episodes.openDetail(${Number(p.episode_source_id)})">${this.escape(sourceCode)}</span>
           ${p.episode_resolution_id ? `
             <span>→ payée</span>
-            <span class="theme-promise-ep" onclick="Episodes.openDetail(${Number(p.episode_resolution_id)})">${this.escape(resolutionCode)}</span>
+            <span class="theme-promise-ep" tabindex="0" data-clavier onclick="Episodes.openDetail(${Number(p.episode_resolution_id)})">${this.escape(resolutionCode)}</span>
           ` : `
             <span>→ pas encore payée</span>
           `}
@@ -743,7 +745,7 @@ const Themes = {
           <input class="promise-jalon-decisif" type="checkbox" ${decisif ? 'checked' : ''}>
           Épisode décisif
         </label>
-        <textarea class="promise-jalon-explication" placeholder="Pourquoi cet épisode est là ? Qu'est-ce qu'il fait avancer ?">${this.escape(explication || '')}</textarea>
+        <textarea class="promise-jalon-explication" placeholder="Pourquoi cet épisode est là ? Qu'est-ce qui avance ?">${this.escape(explication || '')}</textarea>
         <button class="btn btn-ghost btn-sm btn-icon" onclick="Themes.removePromiseJalonRow('${rowId}')" title="Retirer">✕</button>
       </div>
     `;
@@ -859,7 +861,7 @@ const Themes = {
     const titre = document.getElementById('promise-title').value.trim();
     if (!titre) { toast('La promesse est requise', 'error'); return; }
     const sourceId = parseInt(document.getElementById('promise-source').value, 10);
-    if (!sourceId) { toast("L'épisode source est requis", 'error'); return; }
+    if (!sourceId) { toast("Choisis l'épisode qui lance la promesse", 'error'); return; }
     const resolutionId = document.getElementById('promise-resolution-episode').value;
     const data = {
       episode_source_id: sourceId,
@@ -875,6 +877,10 @@ const Themes = {
     };
 
     if (id) {
+      await Saisie.garderAilleurs('promesses', id, data, {
+        episode_source_id: 'promise-source', episode_resolution_id: 'promise-resolution-episode', theme_id: 'promise-theme-id', theme_lien_type: 'promise-theme-link-type',
+        titre: 'promise-title', type_promesse: 'promise-type', statut: 'promise-status', description: 'promise-description', resolution: 'promise-resolution',
+      });
       await api.put(`promesses/${id}`, data);
       toast('Promesse mise à jour', 'success');
     } else {
@@ -1006,7 +1012,7 @@ const Themes = {
       <div class="theme-timeline">
         ${saisonGroups.map(g => `
           <div class="timeline-saison">
-            <div class="timeline-saison-label" style="color:${g.saison.couleur}">${this.escape(g.saison.nom || 'Saison ' + g.saison.numero)}</div>
+            <div class="timeline-saison-label" style="color:${Analyse._encre(g.saison.couleur)}">${this.escape(g.saison.nom || 'Saison ' + g.saison.numero)}</div>
             <div class="timeline-episodes-row">
               ${g.episodes.map(ep => {
                 const theme = (ep.themes || []).find(x => x.theme_id == t.id);
@@ -1038,10 +1044,10 @@ const Themes = {
           const clickAttr = notes.length ? `onclick="Themes.toggleThemePromiseEpisode(${t.id}, ${ep.id})"` : '';
           return `
             <div class="theme-episode-detail-row ${notes.length ? 'has-promise' : ''}" ${clickAttr}>
-              <span style="font-size:11px;color:${saison?.couleur || 'var(--text3)'};min-width:50px">S${ep.saison_numero}E${String(ep.numero_episode).padStart(2,'0')}</span>
+              <span style="font-size:11px;color:${Analyse._encre(saison?.couleur || 'var(--text3)')};min-width:50px">S${ep.saison_numero}E${String(ep.numero_episode).padStart(2,'0')}</span>
               <span class="js-style-332b0810">${this.escape(ep.titre || 'Sans titre')}</span>
               ${theme ? `<span class="theme-chip" style="background:${t.couleur};font-size:10px">${this.escape(theme.intensite || '')}</span>` : ''}
-              ${notes.length ? `<span class="theme-promise-theme-link" style="border-color:${t.couleur};color:${t.couleur}">${notes.length} explication${notes.length > 1 ? 's' : ''}</span>` : ''}
+              ${notes.length ? `<span class="theme-promise-theme-link" style="border-color:${t.couleur};color:${Analyse._encre(t.couleur)}">${notes.length} explication${notes.length > 1 ? 's' : ''}</span>` : ''}
             </div>
             ${notes.length && this.expandedThemePromiseEpisodes.has(key) ? this.renderThemeEpisodePromiseBubble(notes) : ''}
           `;
@@ -1086,10 +1092,11 @@ const Themes = {
       description: document.getElementById('tf-desc').value.trim()
     };
     if (id) {
-      await api.put(`themes/${id}`, data);
+      await Saisie.garderAilleurs('themes', id, data, { nom: 'tf-nom', couleur: 'tf-couleur', description: 'tf-desc' });
+      await apiLogged.updateTheme(id, data);
       toast('Thème mis à jour', 'success');
     } else {
-      await api.post('themes', data);
+      await apiLogged.createTheme(data);
       toast('Thème créé', 'success');
     }
     modal.close();
@@ -1098,7 +1105,7 @@ const Themes = {
 
   async confirmDelete(id) {
     if (!confirm('Supprimer ce thème ? Il sera retiré de tous les épisodes.')) return;
-    await api.delete(`themes/${id}`);
+    await apiLogged.deleteTheme(id, (this.data || []).find(t => Number(t.id) === Number(id))?.nom);
     toast('Thème supprimé', 'info');
     if (this.activeTheme?.id == id) this.activeTheme = null;
     await this.init();

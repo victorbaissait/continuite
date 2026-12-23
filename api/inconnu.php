@@ -65,7 +65,7 @@ function texteZipInconnu(string $octets): string {
     arsort($noms);
     foreach ($noms as $nom => $taille) {
         if ($taille > 20 * 1024 * 1024 || !preg_match('/\.(txt|fountain|md|markdown|html?|xhtml|xml|fdx|rtf)$/i', $nom)) continue;
-        $contenu = $zip->getFromName($nom);
+        $contenu = lireDansZip($zip, $nom);
         if ($contenu === false) continue;
         $texte = trim(texteSelonContenu($contenu, 1));
         if (mb_strlen($texte) > 40) return $texte;

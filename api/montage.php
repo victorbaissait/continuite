@@ -251,7 +251,7 @@ function paragraphesSceneMontage(ArchiveCles $a, $texte): array {
 
 function typeBlocMontage(string $element, string $texte): string {
     $t = trim($texte);
-    if (preg_match('/^(INT|EXT|I\/E)[\.\/ ]/iu', $t)) return 'sequence';
+    if (estSlugline($t)) return 'sequence';
     $e = mb_strtolower($element);
     if (in_array($e, ['show/episode title', 'act', 'end of act', 'cast list', 'shot'], true)) return 'action';
     if ($e === 'act heading') return 'action';

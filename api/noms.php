@@ -32,9 +32,9 @@ function ensureNomsRegles(PDO $db): void {
     ];
 
     $insert = $db->prepare('INSERT OR IGNORE INTO noms_regles (nom, nom_normalise, regle, personnage_id) VALUES (?, ?, ?, ?)');
-    $db->beginTransaction();
+    debuterEcriture($db);
     foreach ($ignorer as $nom) $insert->execute([$nom, normaliserNomPersoPourMatch($nom), 'ignorer', null]);
-    $db->exec("INSERT INTO app_meta (key, value) VALUES ('noms_regles_seed_v1', '1')");
+    $db->exec("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('noms_regles_seed_v1', '1')");
     $db->commit();
 }
 
@@ -115,15 +115,24 @@ function handleNoms(PDO $db, string $method, ?int $id, array $body): void {
                 echo json_encode(['error' => 'Règle incomplète']);
                 return;
             }
+            $lues = presencesLues($db);
             $db->prepare('
                 INSERT INTO noms_regles (nom, nom_normalise, regle, personnage_id) VALUES (?, ?, ?, ?)
                 ON CONFLICT(nom_normalise) DO UPDATE SET nom = excluded.nom, regle = excluded.regle, personnage_id = excluded.personnage_id
             ')->execute([$nom, $nomN, $regle, $regle === 'alias' ? $personnageId : null]);
+            relirePresences($db, $lues);
+            relireScriptsCitant($db, [$nom], true);
             echo json_encode(['ok' => true]);
             break;
 
         case 'DELETE':
+            $lues = presencesLues($db);
+            $st = $db->prepare('SELECT nom FROM noms_regles WHERE id = ?');
+            $st->execute([$id]);
+            $nom = (string)$st->fetchColumn();
             $db->prepare('DELETE FROM noms_regles WHERE id = ?')->execute([$id]);
+            relirePresences($db, $lues);
+            relireScriptsCitant($db, [$nom], true);
             echo json_encode(['ok' => true]);
             break;
 
@@ -159,7 +168,9 @@ function handleRolesFiches(PDO $db, array $body): array {
 
     $completees = 0;
     $creees = 0;
-    $db->beginTransaction();
+    debuterEcriture($db);
+    $fiches = $db->query('SELECT id, prenom, nom, nom_affichage FROM personnages')->fetchAll();
+    $lues = presencesLues($db);
     $maj = $db->prepare('UPDATE personnages SET caracteristiques = ? WHERE id = ?');
     $ajout = $db->prepare('INSERT INTO personnages (prenom, nom, caracteristiques) VALUES (?, ?, ?)');
     foreach ($apercu as $r) {
@@ -179,6 +190,9 @@ function handleRolesFiches(PDO $db, array $body): array {
             $ajout->execute([$prenom, $mots ? implode(' ', $mots) : null, $r['notes'] !== '' ? "Notes de Montage :\n" . $r['notes'] : null]);
             $creees++;
         }
+    }
+    if ($creees) {
+        suivreFiches($db, $fiches, $lues);
     }
     $db->commit();
     return ['completees' => $completees, 'creees' => $creees];

@@ -271,6 +271,7 @@ const Bible = {
       contenu,
     };
     if (id) {
+      await Saisie.garderAilleurs('bible_notes', id, data, { titre: 'bible-note-title', contenu: 'bible-note-content' });
       await api.put(`bible_notes/${id}`, data);
       toast('Texte Bible mis à jour', 'success');
     } else {
@@ -299,7 +300,7 @@ const Bible = {
         <div class="bible-ep-head">
           <span class="bible-code">${this.code(ep)}</span>
           <span style="font-weight:800;color:var(--text1)">${this.escape(ep.titre || 'Sans titre')}</span>
-          <span style="margin-left:auto;font-family:var(--font-mono);font-size:10px;color:var(--text3)">${this.escape(ep.etat_episode || ep.jet || '')}</span>
+          <span style="margin-left:auto;font-family:var(--font-mono);font-size:10px;color:var(--text3)">${this.escape(etatDit(ep.etat_episode) || ep.jet || '')}</span>
         </div>
         ${ep.resume ? `<div style="font-size:12px;line-height:1.55">${this.escape(ep.resume)}</div>` : ''}
         <div class="bible-chipline">
@@ -379,7 +380,7 @@ const Bible = {
 
   formatDate(date) {
     if (!date) return '';
-    const [y, m, d] = String(date).split('-');
+    const [y, m, d] = this.escape(date).split('-');
     return `${d}/${m}/${String(y).slice(-2)}`;
   },
 

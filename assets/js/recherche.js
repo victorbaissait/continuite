@@ -26,6 +26,23 @@ const Recherche = {
   },
 
   async init() {
+    await this._charger();
+    this.render();
+    this._viser();
+  },
+
+  _viser() {
+    const champ = document.getElementById('recherche-input');
+    champ?.focus();
+    champ?.setSelectionRange(champ.value.length, champ.value.length);
+  },
+
+  relire() {
+    clearTimeout(this._relecture);
+    this._relecture = setTimeout(async () => { await this._charger(); this.render(); }, 300);
+  },
+
+  async _charger() {
     [this.episodes, this.saisons, this.themes, this.personnages, this.lieux] = await Promise.all([
       api.get('episodes&include_text=1'),
       DataStore.get('saisons'),
@@ -33,10 +50,14 @@ const Recherche = {
       DataStore.get('personnages'),
       DataStore.get('lieux'),
     ]);
-    this.render();
   },
 
+  // Le champ, ou le filtre qu'on vient d'activer au clavier, garde le curseur
   render() {
+    Saisie.garder(() => this._dessiner());
+  },
+
+  _dessiner() {
     const tab = document.getElementById('tab-recherche');
     if (!tab) return;
     const results = this.search();
@@ -68,20 +89,17 @@ const Recherche = {
             Chercher uniquement dans le texte des épisodes
           </label>
         </div>
-        <div style="font-size:11px;color:var(--text3);margin-bottom:12px">${this.query.trim() ? `${results.length} résultat(s)` : 'Tapez au moins 2 caractères pour lancer la recherche.'}</div>
+        <div style="font-size:11px;color:var(--text3);margin-bottom:12px">${this.query.trim() ? `${results.length} résultat(s)` : 'Tape au moins 2 caractères pour lancer la recherche.'}</div>
         ${this.query.trim().length >= 2 ? `
           <div class="recherche-results">
-            ${results.map(r => this.renderResult(r)).join('') || `<div class="empty-state"><div class="empty-icon">⌕</div><div class="empty-title">Aucun résultat</div></div>`}
+            ${results.map(r => this.renderResult(r)).join('') || `<div class="empty-state"><div class="empty-icon">⌕</div><div class="empty-title">Aucun résultat</div>${this.activeTypes.has('texte') ? '' : `
+              <p class="an-note">Le texte des épisodes n'est pas coché.</p>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="Recherche.toggleType('texte')">Chercher aussi dans le texte des épisodes</button>`}</div>`}
           </div>
         ` : ''}
       </div>
     `;
     if (typeof RemplacementSerie !== 'undefined') RemplacementSerie.monter(tab);
-    const input = document.getElementById('recherche-input');
-    if (input) {
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
-    }
   },
 
   setQuery(value) {
@@ -92,6 +110,7 @@ const Recherche = {
   clear() {
     this.query = '';
     this.render();
+    this._viser();
   },
 
   toggleType(type) {
@@ -129,7 +148,7 @@ const Recherche = {
     if (this.activeTypes.has('episodes')) {
       for (const ep of this.episodes) {
         this.addIfMatch(rows, 'episodes', this.code(ep), ep.titre || 'Sans titre', [
-          ep.titre, ep.titre_fr, ep.resume, ep.intrigue_a, ep.intrigue_b, ep.intrigue_c, ...Object.values(ep.intrigues_sup || {}), ep.commentaires, ep.code, ep.etat_episode,
+          ep.titre, ep.titre_fr, ep.resume, ep.intrigue_a, ep.intrigue_b, ep.intrigue_c, ...Object.values(ep.intrigues_sup || {}), ep.commentaires, ep.code, etatDit(ep.etat_episode),
           ...(ep.themes || []).map(t => `${t.theme_nom || t.nom} ${t.intensite || ''}`),
           ...(ep.lieux || []).map(l => `${l.lieu_nom || l.nom} ${l.statut || ''}`),
           ...(ep.personnages_principaux || ep.personnages || []).map(p => p.prenom || p.nom),
@@ -140,7 +159,7 @@ const Recherche = {
     if (this.activeTypes.has('texte')) {
       for (const ep of this.episodes) {
         this.addIfMatch(rows, 'texte', this.code(ep), ep.titre || 'Sans titre', [
-          ep.texte_episode,
+          sansBeat(ep.texte_episode),
         ], parsedQuery, () => Episodes.openDetail(ep.id), { fieldsOnly: true, textMode: true, episode: ep });
       }
     }
@@ -158,7 +177,7 @@ const Recherche = {
     if (this.activeTypes.has('personnages')) {
       for (const p of this.personnages) {
         this.addIfMatch(rows, 'personnages', 'Personnage', [p.prenom, p.nom].filter(Boolean).join(' '), [
-          p.prenom, p.nom, p.nom_affichage, p.profession, p.caracteristiques, p.sexe,
+          p.prenom, p.nom, p.nom_affichage, p.profession, p.caracteristiques, p.sexe && Personnages.sexeLabel(p.sexe),
         ], parsedQuery, () => Personnages.openDetail(p.id));
       }
     }
@@ -180,19 +199,30 @@ const Recherche = {
         const eps = this.episodes.filter(e => e.arc_nom === ep.arc_nom);
         this.addIfMatch(rows, 'arcs', 'Arc narratif', ep.arc_nom, [
           ep.arc_nom,
-          ...eps.map(e => `${this.code(e)} ${e.titre || ''} ${e.resume || ''}`),
+          ...eps.map(e => `${Roman.traduire(this.code(e))} ${e.titre || ''} ${e.resume || ''}`),
         ], parsedQuery, () => Episodes.openDetail(ep.id));
       }
     }
 
     if (this.activeTypes.has('continuite')) {
       for (const ep of this.episodes) {
+        const vers = x => `${Roman.traduire(this.code({ saison_numero: x.ep_saison, numero_episode: x.ep_num }))} ${x.ep_titre || ''}`.trim();
+        const plages = (ep.plages_temporelles || []).filter(p => p.date || p.est_flashback);
         const liens = [
-          ...(ep.liens || []).map(l => `${l.type_lien} ${l.ep_titre || ''} S${l.ep_saison || ''}E${l.ep_num || ''}`),
-          ...(ep.mentions || []).map(m => `mention ${m.niveau || ''} ${m.ep_titre || ''} S${m.ep_saison || ''}E${m.ep_num || ''}`),
-          ...(ep.plages_temporelles || []).map(p => `${p.date || ''} ${p.moment || ''} ${p.importance || ''} ${p.est_flashback ? 'flashback' : ''}`),
+          ...(ep.liens || []).map(l => `${Themes.relationTypeMeta(l.type_lien).label} : ${vers(l)}`),
+          ...(ep.mentions || []).map(m => `${Themes.relationTypeMeta('mention', m.niveau || 'mineure').label} : ${vers(m)}`),
+          ...plages.map(p => [
+            p.date ? fmtDate(p.date, true) : 'sans date',
+            p.moment && p.moment !== 'inconnu' && Frise._momentLabel(p.moment).toLowerCase(),
+            p.importance === 'secondaire' && 'secondaire', p.importance === 'non_applicable' && 'non applicable', p.est_flashback && 'flashback',
+          ].filter(Boolean).join(', ')),
         ];
-        this.addIfMatch(rows, 'continuite', this.code(ep), ep.titre || 'Continuité', liens, parsedQuery, () => Episodes.openDetail(ep.id));
+        // Une date se tape de plusieurs façons, un code aussi : on les trouve toutes, l'écran n'en montre qu'une
+        const aussi = [
+          ...plages.filter(p => p.date).flatMap(p => [p.date, fmtDate(p.date), dateLocale(p.date).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' })]),
+          ...[...(ep.liens || []), ...(ep.mentions || [])].flatMap(x => [this.code({ saison_numero: x.ep_saison, numero_episode: x.ep_num }), `S${x.ep_saison}E${x.ep_num}`]),
+        ];
+        this.addIfMatch(rows, 'continuite', this.code(ep), ep.titre || 'Continuité', liens, parsedQuery, () => Episodes.openDetail(ep.id), { aussi });
       }
     }
 
@@ -201,7 +231,7 @@ const Recherche = {
 
   addIfMatch(rows, type, label, title, fields, parsedQuery, action, options = {}) {
     const hay = fields.filter(Boolean).join(' · ');
-    const normalized = this.normalize(options.fieldsOnly ? hay : `${label} ${title} ${hay}`);
+    const normalized = this.normalize(options.fieldsOnly ? hay : [label, title, hay, ...(options.aussi || [])].join(' '));
     const match = this.matchParsedQuery(normalized, parsedQuery);
     if (!match.ok) return;
     const exactTitle = parsedQuery.terms.some(term => this.normalize(title).includes(term.value));
@@ -232,10 +262,10 @@ const Recherche = {
       ? `<span class="recherche-count">${r.occurrenceCount} occurrence${r.occurrenceCount > 1 ? 's' : ''}</span>`
       : '';
     return `
-      <div class="recherche-card" onclick="Recherche.runResult(${this.resultsIndex(r)})">
+      <div class="recherche-card" tabindex="0" data-clavier onclick="Recherche.runResult(${this.resultsIndex(r)})">
         <div class="recherche-type">${this.escape(this.TYPES[r.type] || r.type)} · ${this.escape(r.label)}${occurrenceBadge}</div>
         <div class="recherche-title">${this.escape(r.title || 'Sans titre')}</div>
-        <div class="recherche-snippet">${r.snippet}</div>
+        <div class="recherche-snippet vo-brut">${r.snippet}</div>
       </div>
     `;
   },
@@ -268,7 +298,7 @@ const Recherche = {
       <div class="recherche-occurrence-list">
         ${items.map((item, i) => `
           <div class="recherche-occurrence">
-            <span class="recherche-occurrence-num">#${i + 1}</span>${item.snippet}
+            <span class="recherche-occurrence-num">#${i + 1}</span><span class="vo-brut">${item.snippet}</span>
           </div>
         `).join('') || `
           <div class="empty-state">
@@ -334,17 +364,34 @@ const Recherche = {
     const raw = String(text || '');
     const normalized = this.normalize(raw);
     const term = preferredTerm || parsedQuery.terms[0];
-    const idx = term ? normalized.indexOf(term.value) : -1;
+    const idx = term ? this._places(raw, normalized)(normalized.indexOf(term.value)) : -1;
     const start = Math.max(0, idx - 60);
     const part = raw.slice(start, start + 170);
-    const safe = this.escape((start > 0 ? '…' : '') + part + (start + 170 < raw.length ? '…' : ''));
-    const highlightTerms = parsedQuery.terms
-      .map(t => t.raw)
-      .filter(Boolean)
-      .sort((a, b) => b.length - a.length)
-      .map(w => this.escapeRegex(this.escape(w)));
-    if (!highlightTerms.length) return safe;
-    return safe.replace(new RegExp(`(${highlightTerms.join('|')})`, 'gi'), '<span class="recherche-hit">$1</span>');
+    return this._surligner((start > 0 ? '…' : '') + part + (start + 170 < raw.length ? '…' : ''), parsedQuery);
+  },
+
+  // Du texte simplifié au texte d'origine : « œ » y compte pour deux lettres, un accent séparé pour aucune
+  _places(brut, simple) {
+    if (simple.length === brut.length && !/[œæ\u0300-\u036f]/i.test(brut)) return i => i;
+    const places = [];
+    for (let i = 0; i < brut.length; i++) for (let k = this.normalize(brut[i]).length; k > 0; k--) places.push(i);
+    return i => (i < 0 ? i : places[i] ?? brut.length);
+  },
+
+  // « foret » trouve « forêt » : il la surligne aussi
+  _surligner(texte, parsedQuery) {
+    const accents = { a: 'aàâäáãå', c: 'cç', e: 'eéèêë', i: 'iîïíì', n: 'nñ', o: 'oôöóòõ', u: 'uùûüú', y: 'yÿ', "'": "'’", ' ': ' \\u00a0\\u202f' };
+    const lettre = l => (accents[l] ? `[${accents[l]}][\\u0300-\\u036f]*` : this.escapeRegex(l));
+    const morceau = m => ({ oe: `(?:œ|${lettre('o')}${lettre('e')})`, ae: `(?:æ|${lettre('a')}${lettre('e')})` }[m] || lettre(m));
+    const motifs = parsedQuery.terms.map(t => t.value).filter(Boolean).sort((a, b) => b.length - a.length)
+      .map(w => w.match(/oe|ae|[^]/gu).map(morceau).join(''));
+    if (!motifs.length) return this.escape(texte);
+    let html = '', i = 0;
+    for (const m of texte.matchAll(new RegExp(motifs.join('|'), 'gi'))) {
+      html += `${this.escape(texte.slice(i, m.index))}<span class="recherche-hit">${this.escape(m[0])}</span>`;
+      i = m.index + m[0].length;
+    }
+    return html + this.escape(texte.slice(i));
   },
 
   findOccurrences(text, parsedQuery, preferredTerm = null) {
@@ -357,6 +404,7 @@ const Recherche = {
     const limit = 200;
     let count = 0;
     let from = 0;
+    const place = this._places(raw, normalized);
     let idx = normalized.indexOf(term.value, from);
 
     while (idx !== -1) {
@@ -364,7 +412,7 @@ const Recherche = {
       if (items.length < limit) {
         items.push({
           index: idx,
-          snippet: this.occurrenceSnippet(raw, idx, term, parsedQuery),
+          snippet: this.occurrenceSnippet(raw, place(idx), term, parsedQuery),
         });
       }
       from = idx + Math.max(term.value.length, 1);
@@ -384,14 +432,7 @@ const Recherche = {
     const start = Math.max(0, normalizedIdx - RECHERCHE_OCCURRENCE_CONTEXT_BEFORE);
     const length = RECHERCHE_OCCURRENCE_CONTEXT_BEFORE + termLength + RECHERCHE_OCCURRENCE_CONTEXT_AFTER;
     const part = raw.slice(start, start + length);
-    const safe = this.escape((start > 0 ? '…' : '') + part + (start + length < raw.length ? '…' : ''));
-    const highlightTerms = parsedQuery.terms
-      .map(t => t.raw)
-      .filter(Boolean)
-      .sort((a, b) => b.length - a.length)
-      .map(w => this.escapeRegex(this.escape(w)));
-    if (!highlightTerms.length) return safe;
-    return safe.replace(new RegExp(`(${highlightTerms.join('|')})`, 'gi'), '<span class="recherche-hit">$1</span>');
+    return this._surligner((start > 0 ? '…' : '') + part + (start + length < raw.length ? '…' : ''), parsedQuery);
   },
 
   escapeRegex(value) {
@@ -399,7 +440,7 @@ const Recherche = {
   },
 
   normalize(value) {
-    return String(value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    return sansAccent(value);
   },
 
   code(ep) {
@@ -449,13 +490,13 @@ const RemplacementSerie = {
         <summary class="rs-titre">Remplacer dans toute la série</summary>
         <p class="an-note">Pour renommer un personnage ou un lieu partout d'un coup. Rien n'est remplacé sans aperçu, et chaque script modifié est d'abord gardé dans ses Versions.</p>
         <div class="rs-champs">
-          <input id="rs-chercher" type="text" maxlength="200" aria-label="Chercher" placeholder="Chercher…" value="${esc(this.chercher)}" oninput="RemplacementSerie.chercher = this.value; RemplacementSerie.apercu = null" onkeydown="if (event.key === 'Enter') RemplacementSerie.voir()">
-          <input id="rs-remplacer" type="text" maxlength="200" aria-label="Remplacer par" placeholder="Remplacer par…" value="${esc(this.remplacer)}" oninput="RemplacementSerie.remplacer = this.value; RemplacementSerie.apercu = null" onkeydown="if (event.key === 'Enter') RemplacementSerie.voir()">
-          <label class="interface-case"><input type="checkbox" ${this.mot ? 'checked' : ''} onchange="RemplacementSerie.mot = this.checked; RemplacementSerie.apercu = null"> Mot entier</label>
-          <label class="interface-case"><input type="checkbox" ${this.casse ? 'checked' : ''} onchange="RemplacementSerie.casse = this.checked; RemplacementSerie.apercu = null"> Casse exacte</label>
+          <input id="rs-chercher" type="text" maxlength="200" aria-label="Chercher" placeholder="Chercher…" value="${esc(this.chercher)}" oninput="RemplacementSerie.chercher = this.value; RemplacementSerie.perimer()" onkeydown="if (event.key === 'Enter') RemplacementSerie.voir()">
+          <input id="rs-remplacer" type="text" maxlength="200" aria-label="Remplacer par" placeholder="Remplacer par…" value="${esc(this.remplacer)}" oninput="RemplacementSerie.remplacer = this.value; RemplacementSerie.perimer()" onkeydown="if (event.key === 'Enter') RemplacementSerie.voir()">
+          <label class="interface-case"><input type="checkbox" ${this.mot ? 'checked' : ''} onchange="RemplacementSerie.mot = this.checked; RemplacementSerie.perimer()"> Mot entier</label>
+          <label class="interface-case"><input type="checkbox" ${this.casse ? 'checked' : ''} onchange="RemplacementSerie.casse = this.checked; RemplacementSerie.perimer()"> Casse exacte</label>
           <button type="button" class="btn btn-secondary btn-sm" ${this.occupe ? 'disabled' : ''} onclick="RemplacementSerie.voir()">Aperçu</button>
         </div>
-        ${a ? (a.episodes.length ? `
+        <div id="rs-apercu">${a ? (a.episodes.length ? `
           <div class="rs-entete">
             <strong>${a.total} occurrence(s) dans ${a.episodes.length} épisode(s)</strong>
             <button type="button" class="btn btn-ghost btn-sm" onclick="RemplacementSerie.tout(true)">Tout cocher</button>
@@ -466,16 +507,24 @@ const RemplacementSerie = {
             <label class="rs-ep"><input type="checkbox" ${this.coches.has(e.id) ? 'checked' : ''} onchange="RemplacementSerie.cocher(${e.id}, this.checked)">
               <strong>${esc(this._code(e))}</strong> <span>${esc(e.titre || 'Sans titre')}</span>
               <span class="an-note">${e.script ? `${e.script} dans le script` : ''}${e.script && e.brouillon ? ' · ' : ''}${e.brouillon ? `${e.brouillon} dans le brouillon` : ''}</span></label>
-            ${e.extraits.map(x => `<div class="rs-extrait">…${esc(x.avant)}<del>${esc(x.trouve)}</del><ins>${esc(x.par)}</ins>${esc(x.apres)}…</div>`).join('')}
-          </li>`).join('')}</ul>` : '<p class="an-note">Introuvable dans les scripts et les brouillons.</p>') : ''}
+            ${e.extraits.map(x => `<div class="rs-extrait vo-brut">…${esc(x.avant)}<del>${esc(x.trouve)}</del><ins>${esc(x.par)}</ins>${esc(x.apres)}…</div>`).join('')}
+          </li>`).join('')}</ul>` : '<p class="an-note">Introuvable dans les scripts et les brouillons.</p>') : ''}</div>
       </details>`;
+  },
+
+  // Les mots ont changé : l'aperçu ne correspond plus, on ne peut plus l'appliquer (sans redessiner, pour garder le curseur)
+  perimer() {
+    this.apercu = null;
+    this.coches = new Set();
+    const z = document.getElementById('rs-apercu');
+    if (z) z.innerHTML = '';
   },
 
   async voir() {
     if (!this.chercher.trim()) { document.getElementById('rs-chercher')?.focus(); return; }
     this.occupe = true;
     this.rendre();
-    const r = await api.post('remplacer_serie', { action: 'apercu', chercher: this.chercher, remplacer: this.remplacer, casse: this.casse, mot: this.mot }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
+    const r = await api.essai.post('remplacer_serie', { action: 'apercu', chercher: this.chercher, remplacer: this.remplacer, casse: this.casse, mot: this.mot }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
     this.occupe = false;
     if (r.error) { toast(r.error, 'error'); this.apercu = null; this.rendre(); return; }
     this.apercu = r;
@@ -489,7 +538,7 @@ const RemplacementSerie = {
   },
 
   tout(oui) {
-    this.coches = new Set(oui ? this.apercu.episodes.map(e => e.id) : []);
+    this.coches = new Set(oui && this.apercu ? this.apercu.episodes.map(e => e.id) : []);
     this.rendre();
   },
 
@@ -499,7 +548,7 @@ const RemplacementSerie = {
     this.occupe = true;
     this.rendre();
     toast('Remplacement et nouvelle analyse des scripts…', 'info');
-    const r = await api.post('remplacer_serie', { action: 'appliquer', chercher: this.chercher, remplacer: this.remplacer, casse: this.casse, mot: this.mot, ids: [...this.coches] }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
+    const r = await api.essai.post('remplacer_serie', { action: 'appliquer', chercher: this.chercher, remplacer: this.remplacer, casse: this.casse, mot: this.mot, ids: [...this.coches] }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
     this.occupe = false;
     if (r.error) { toast(r.error, 'error'); this.rendre(); return; }
     toast(`${r.total} remplacement(s) dans ${r.episodes.length} épisode(s). Les anciens textes sont dans les Versions.`);

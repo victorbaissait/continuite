@@ -117,10 +117,10 @@ const Decors = {
         <div class="empty-state">
           <div class="empty-icon">⬡</div>
           <div class="empty-title">Aucun décor</div>
-          <div class="empty-sub">Ajoutez vos décors récurrents (appartement, bureau…)</div>
+          <div class="empty-sub">Ajoute tes décors récurrents (appartement, bureau…)</div>
         </div>
       ` : `
-        ${renderSection('Décors principaux', principaux, 'Aucun décor principal — marquez-en un comme principal dans sa fiche')}
+        ${renderSection('Décors principaux', principaux, 'Aucun décor principal — marque-en un comme principal dans sa fiche')}
         ${(principaux.length && autres.length) ? `<hr class="js-style-5a4229da">` : ''}
         ${autres.length ? renderSection('Autres décors', autres, '') : ''}
         <hr class="js-style-5a4229da">
@@ -137,7 +137,7 @@ const Decors = {
       return h > 0 ? `${h}h${String(m).padStart(2,'0')}` : `${min} min`;
     };
     return `
-      <div class="personnage-card" onclick="Decors.openDetail(${l.id})">
+      <div class="personnage-card" tabindex="0" data-clavier onclick="Decors.openDetail(${l.id})">
         ${l.est_principal == 1 ? '<div class="principal-badge">Principal</div>' : ''}
         <div class="personnage-card-top">
           <div class="personnage-avatar js-style-2e1be6c7">
@@ -181,8 +181,8 @@ const Decors = {
     const nextId = idx < sameGroup.length - 1 ? sameGroup[idx + 1].id : null;
     const navHtml = `
       <div>
-        <button class="btn btn-ghost btn-sm js-style-88e411f8" onclick="modal.close();Decors.openDetail(${prevId})" ${!prevId ? 'disabled' : ''} title="Décor précédent (←)">◀</button>
-        <button class="btn btn-ghost btn-sm js-style-88e411f8" onclick="modal.close();Decors.openDetail(${nextId})" ${!nextId ? 'disabled' : ''} title="Décor suivant (→)">▶</button>
+        <button class="btn btn-ghost btn-sm" onclick="modal.close();Decors.openDetail(${prevId})" ${!prevId ? 'disabled style="opacity:0.3"' : ''} title="Décor précédent (←)">◀</button>
+        <button class="btn btn-ghost btn-sm" onclick="modal.close();Decors.openDetail(${nextId})" ${!nextId ? 'disabled style="opacity:0.3"' : ''} title="Décor suivant (→)">▶</button>
       </div>
     `;
     modal.setNav(
@@ -266,7 +266,7 @@ const Decors = {
         .map(([lieu_id, v]) => ({ lieu_id, ...v }))
         .sort((a,b) => b.nb_scenes - a.nb_scenes);
 
-      repliquesParLieuAll = { totalRepliques: totalReplLieu, totalScenes, totalDuree: totalDureeLieu, perso: persoSorted, maxR, lieuxCo: lieuxCoSorted };
+      repliquesParLieuAll = { totalRepliques: totalReplLieu, totalScenes, totalDuree: totalDureeLieu > 0 ? Math.max(1, Math.round(totalDureeLieu)) : 0, perso: persoSorted, maxR, lieuxCo: lieuxCoSorted };
     } catch(e) { console.error(e); }
 
     const displayNbEpisodes = l.nb_episodes ?? episodesPresent.length;
@@ -344,13 +344,13 @@ const Decors = {
 
           if (!hasSome) return `
             <div class="js-style-099531ab">
-              <span style="font-family:var(--font-display);font-size:10px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:${color};flex-shrink:0;min-width:24px">S${sNum}</span>
+              <span style="font-family:var(--font-display);font-size:10px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:${Analyse._encre(color)};flex-shrink:0;min-width:24px">S${sNum}</span>
               <span class="js-style-765974c5">—</span>
             </div>`;
 
           return `
             <div class="js-style-33700396">
-              <span style="font-family:var(--font-display);font-size:10px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:${color};flex-shrink:0;min-width:24px">S${sNum}</span>
+              <span style="font-family:var(--font-display);font-size:10px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:${Analyse._encre(color)};flex-shrink:0;min-width:24px">S${sNum}</span>
               <div class="js-style-4168b3fa">
                 ${(tousEpsSaison.length ? tousEpsSaison : [...presentSet].sort((a,b)=>a-b)).map(num => `
                   <span style="font-family:var(--font-display);font-size:11px;font-weight:600;color:var(--text1);cursor:default;${!presentSet.has(num) ? 'opacity:0.2' : ''}">${num}</span>
@@ -380,7 +380,7 @@ const Decors = {
             </select>
             <button class="js-style-4bef6b49" id="decor-chart-${metric}-spacing-btn"
               onclick="Decors._toggleChartSpacing()"
-              title="Afficher/masquer les épisodes uploadés où le décor est absent"
+              title="Afficher/masquer les épisodes dont le texte est importé et où le décor est absent"
              >
               ⬜ Espacé
             </button>
@@ -477,10 +477,10 @@ const Decors = {
                 const ld = this._decorStats(ep, l.id);
                 const replDansDecor = ld?.nb_repliques || 0;
                 const scenesDansDecor = ld?.nb_scenes || 0;
-                const dureeDansDecor = ld?.duree_min || 0;
+                const dureeDansDecor = ld?.duree_min > 0 ? Math.max(1, Math.round(ld.duree_min)) : 0;
                 return `
                 <div class="js-style-3d77909d">
-                  <span style="font-size:11px;color:${sColor};min-width:50px">S${sNum}E${String(ep.numero_episode).padStart(2,'0')}</span>
+                  <span style="font-size:11px;color:${Analyse._encre(sColor)};min-width:50px">S${sNum}E${String(ep.numero_episode).padStart(2,'0')}</span>
                   <span class="js-style-ca0f3320">${this._escape(ep.titre || 'Sans titre')}</span>
                   <span class="js-style-d947302c">
                     <span class="js-style-765974c5">${ld ? scenesDansDecor : 'à détecter'}${ld ? ` scène${scenesDansDecor > 1 ? 's' : ''}` : ''}</span>
@@ -724,13 +724,7 @@ const Decors = {
     const PAD_B = 20;
     const totalW = Math.max(600, PAD_L + slots.length * (BAR_W + GAP));
 
-    canvas.width  = totalW;
-    canvas.height = H + PAD_B;
-    canvas.style.width  = totalW + 'px';
-    canvas.style.height = (H + PAD_B) + 'px';
-
-    const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const ctx = preparerGraphe(canvas, totalW, H + PAD_B);
 
     const text3 = getComputedStyle(document.documentElement).getPropertyValue('--text3').trim() || '#666';
     const label = metric === 'scenes' ? 'scènes' : 'répl.';
@@ -744,12 +738,14 @@ const Decors = {
     }
 
     // Lignes de grille
-    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.strokeStyle = text3;
+    ctx.globalAlpha = 0.2;
     ctx.lineWidth = 1;
-    for (let i = 0; i <= 4; i++) {
-      const y = H - (i / 4) * H;
+    for (const v of graduations(maxV)) {
+      const y = H - (v / maxV) * H;
       ctx.beginPath(); ctx.moveTo(PAD_L, y); ctx.lineTo(totalW, y); ctx.stroke();
     }
+    ctx.globalAlpha = 1;
 
     // Barres
     slots.forEach((slot, i) => {
@@ -797,11 +793,7 @@ const Decors = {
     ctx.fillStyle = text3;
     ctx.font = '9px monospace';
     ctx.textAlign = 'right';
-    for (let i = 0; i <= 4; i++) {
-      const val = Math.round((i / 4) * maxV);
-      const y   = H - (i / 4) * H;
-      ctx.fillText(val, PAD_L - 3, y + 3);
-    }
+    for (const v of graduations(maxV)) ctx.fillText(v, PAD_L - 3, Math.max(8, H - (v / maxV) * H + 3));
     ctx.textAlign = 'left';
     ctx.globalAlpha = 0.7;
     ctx.fillText(label, PAD_L, 10);
@@ -811,7 +803,8 @@ const Decors = {
   async togglePrincipal(id, isPrincipal) {
     const l = this.data.find(x => x.id == id);
     if (!l) return;
-    await api.put(`lieux/${id}`, { ...l, est_principal: isPrincipal ? 1 : 0 });
+    // Rien que la case : le nom ou la description ont pu changer dans une autre fenêtre depuis l'ouverture de la page
+    await apiLogged.updateLieu(id, { est_principal: isPrincipal ? 1 : 0 });
     toast(isPrincipal ? 'Décor marqué principal' : 'Décor retiré des principaux', 'success');
     await this.init();
   },
@@ -820,10 +813,7 @@ const Decors = {
     const l = this.data.find(x => x.id == id);
     if (!l) return;
 
-    await api.put(`lieux/${id}`, {
-      ...l,
-      premiere_apparition_episode_id: episodeId ? parseInt(episodeId, 10) : null
-    });
+    await apiLogged.updateLieu(id, { premiere_apparition_episode_id: episodeId ? parseInt(episodeId, 10) : null });
 
     toast(episodeId
       ? 'Première apparition enregistrée, épisodes précédents marqués “Pas encore”'
@@ -838,7 +828,7 @@ const Decors = {
   },
 
   async autoDetect() {
-    if (!confirm("Auto-remplir les décors depuis les textes uploadés ? Les présences détectées seront ajoutées aux épisodes, les anciennes fausses détections auto seront nettoyées, et les statuts “Pas encore” seront respectés.")) return;
+    if (!confirm("Auto-remplir les décors depuis les textes importés ? Les présences détectées seront ajoutées aux épisodes, les anciennes fausses détections auto seront nettoyées, et les statuts “Pas encore” seront respectés.")) return;
     toast('Détection des décors en cours…', 'info');
     try {
       const res = await api.post('decors_auto', {});
@@ -890,7 +880,7 @@ const Decors = {
             ${premiereOptions}
           </select>
           <div class="js-style-d4780964">
-            Les épisodes avant cette date seront marqués “Pas encore” et ignorés par l’auto-détection.
+            L'app marque “Pas encore” les épisodes d'avant cette date, et l’auto-détection n'y touche pas.
           </div>
         </div>
         <div class="form-group">
@@ -923,10 +913,11 @@ const Decors = {
       premiere_apparition_episode_id: document.getElementById('df-premiere-app')?.value || null
     };
     if (id) {
-      await api.put(`lieux/${id}`, data);
+      await Saisie.garderAilleurs('lieux', id, data, { nom: 'df-nom', nom_affichage: 'df-affichage', description: 'df-desc', est_principal: 'df-principal', premiere_apparition_episode_id: 'df-premiere-app' });
+      await apiLogged.updateLieu(id, data);
       toast('Décor mis à jour', 'success');
     } else {
-      await api.post('lieux', data);
+      await apiLogged.createLieu(data);
       toast('Décor créé', 'success');
     }
     modal.close();
@@ -937,7 +928,7 @@ const Decors = {
 
   async confirmDelete(id) {
     if (!confirm('Supprimer ce décor ?')) return;
-    await api.delete(`lieux/${id}`);
+    await apiLogged.deleteLieu(id, this.data.find(l => Number(l.id) === Number(id))?.nom);
     toast('Décor supprimé', 'info');
     await this.init();
   }

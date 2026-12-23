@@ -28,11 +28,26 @@ const ETAT_COLORS = {
   "idée peu inspirante pour le moment": "#ffff80",
 };
 const ETAT_OPTIONS = Object.keys(ETAT_COLORS);
+// Les projets gardent la valeur telle qu'elle a toujours été enregistrée ; l'écran l'écrit sans faute
+const ETAT_DITS = {
+  "version finalisé": "version finalisée",
+  "a revoir totalement": "à revoir totalement",
+  "a mettre ailleurs (1 des histoires)": "à mettre ailleurs (1 des histoires)",
+  "a mettre ailleurs (episode entier)": "à mettre ailleurs (épisode entier)",
+  "non écrit, potentiellement intréssant": "non écrit, potentiellement intéressant",
+  "non écrit, idée intéresante": "non écrit, idée intéressante",
+};
+const etatDit = etat => ETAT_DITS[etat] || etat || '';
+const JETS = ['1er jet', '2ème jet', '3ème jet', '4ème jet', '5ème jet', '6ème jet', 'Terminé'];
+// « Final » : le dernier jet, tel que l'édition groupée l'a longtemps noté (comme JETS_FINIS, api/db.php)
+const jetFini = jet => jet === 'Terminé' || jet === 'Final';
+// Une valeur venue d'ailleurs (un import, une version plus ancienne) reste proposée : enregistrer la fiche ne la change pas
+const choixAvec = (liste, valeur) => (!valeur || liste.includes(valeur) ? liste : [valeur, ...liste]);
 
 /* ── helpers dates d'écriture ── */
 function formatDateJJMMYY(dateStr) {
   if (!dateStr) return '—';
-  const d = new Date(dateStr);
+  const d = dateLocale(dateStr);
   if (isNaN(d)) return dateStr;
   const jj = String(d.getDate()).padStart(2, '0');
   const mm = String(d.getMonth() + 1).padStart(2, '0');
@@ -82,6 +97,8 @@ const Episodes = {
       DataStore.get('themes'),
       DataStore.get('personnages')
     ]);
+    // La saison choisie a été supprimée : la liste paraîtrait vide
+    if (this.currentFilter !== 'all' && !this.saisons.some(s => s.id == this.currentFilter)) this.currentFilter = 'all';
   },
 
   render() {
@@ -125,11 +142,11 @@ const Episodes = {
 
       <div class="saison-filter-bar">
         <button class="saison-filter-btn ${this.currentFilter === 'all' ? 'active' : ''}"
-          style="${this.currentFilter === 'all' ? 'background:#e0e0e0' : ''}"
-          onclick="Episodes.setFilter('all')">Toutes</button>
+          style="${this.currentFilter === 'all' ? 'background:#e0e0e0;color:#111' : ''}"
+          onclick="Episodes.setFilter('all')">${Roman.toutes}</button>
         ${this.saisons.map(s => `
           <button class="saison-filter-btn ${this.currentFilter == s.id ? 'active' : ''}"
-            style="${this.currentFilter == s.id ? `background:${s.couleur};border-color:${s.couleur}` : `border-color:${s.couleur}33;color:${s.couleur}`}"
+            style="${this.currentFilter == s.id ? `background:${s.couleur};border-color:${s.couleur};color:${Interface.texteSur(s.couleur)}` : `--couleur:${Analyse._encre(s.couleur)}`}"
             onclick="Episodes.setFilter(${s.id})">
             ${esc(s.nom || 'Saison ' + s.numero)}
           </button>
@@ -229,10 +246,10 @@ const Episodes = {
         const nonUploade = present && (nbRepl === null || nbRepl === undefined);
         const zeroRepl = present && nbRepl === 0;
         const dotOpacity = (nonUploade || zeroRepl) ? '0.35' : '1';
-        const titleSuffix = nonUploade ? ' — non uploadé' : zeroRepl ? ' — 0 répl.' : nbRepl ? ' — ' + nbRepl + ' répl.' : '';
+        const titleSuffix = nonUploade ? ' — texte non importé' : zeroRepl ? ' — 0 répl.' : nbRepl ? ' — ' + nbRepl + ' répl.' : '';
         return `<td class="${pi===0?'episodes-border-left':''}">
           <span class="presence-dot ${present ? 'present' : 'absent'}"
-            style="background:${present ? p.couleur_identite : 'transparent'};border-color:${p.couleur_identite};color:${present ? '#000' : p.couleur_identite};opacity:${dotOpacity}"
+            style="background:${present ? p.couleur_identite : 'transparent'};border-color:${p.couleur_identite};color:${present ? Interface.lettreSur(p.couleur_identite) : p.couleur_identite};opacity:${dotOpacity}"
             title="${esc(p.prenom)}${titleSuffix}">
             ${esc(p.prenom[0])}
           </span>
@@ -271,9 +288,9 @@ const Episodes = {
           const nonUploade = nbRepl === null || nbRepl === undefined;
           const zeroRepl = nbRepl === 0;
           const dotOpacity = (nonUploade || zeroRepl) ? '0.35' : '1';
-          const titleSuffix = nonUploade ? ' — non uploadé' : zeroRepl ? ' — 0 répl.' : nbRepl ? ' — ' + nbRepl + ' répl.' : '';
+          const titleSuffix = nonUploade ? ' — texte non importé' : zeroRepl ? ' — 0 répl.' : nbRepl ? ' — ' + nbRepl + ' répl.' : '';
           cellContent = `<span class="presence-dot present"
-            style="background:${p.couleur_identite};border-color:${p.couleur_identite};color:#000;opacity:${dotOpacity}"
+            style="background:${p.couleur_identite};border-color:${p.couleur_identite};color:${Interface.lettreSur(p.couleur_identite)};opacity:${dotOpacity}"
             title="${esc(p.prenom)}${titleSuffix}">
             ${esc(p.prenom[0])}
           </span>`;
@@ -314,7 +331,7 @@ const Episodes = {
       const decorsAutresCells = `<td class="episodes-other-decor-cell">${decorsAutresTxt || '—'}</td>`;
 
       const themes = (ep.themes || []).map(t =>
-        `<span class="theme-chip" style="background:${t.couleur}">${esc(t.theme_nom)}</span>`
+        `<span class="theme-chip" style="background:${t.couleur};color:${Interface.lettreSur(t.couleur)}">${esc(t.theme_nom)}</span>`
       ).join('');
 
       const jetBg = this.jetColor(ep.jet);
@@ -323,15 +340,15 @@ const Episodes = {
       const cellules = {
         index: `<td class="episodes-row-index">${idx + 1}</td>`,
         titre: `<td class="episodes-title-cell">${esc(ep.titre || '—')}</td>`,
-        saison: `<td class="episodes-season-cell" style="--season-color:${sColor}">
+        saison: `<td class="episodes-season-cell" style="--season-color:${sColor};color:${Interface.texteSur(sColor)}">
             ${'S' + ep.saison_numero}
           </td>`,
-        numero: `<td class="episodes-number-cell" style="--season-color-soft:${sColor}cc">
+        numero: `<td class="episodes-number-cell" style="--season-color-soft:color-mix(in srgb, ${sColor} 80%, ${Interface.texteSur(sColor) === '#ffffff' ? '#000' : 'var(--bg)'});color:${Interface.texteSur(sColor)}">
             ${ep.numero_episode}
           </td>`,
         date: `<td class="episodes-muted-cell">${fmtDate(ep.date_diege)}</td>`,
         jet: `<td class="${jetBg ? 'episodes-jet-cell-active' : ''}" style="${jetBg ? `--jet-bg:${jetBg}` : ''}">
-            <span class="jet-badge ${ep.jet === 'Terminé' ? 'final' : ''} ${jetBg ? 'episodes-jet-badge-flat' : ''}">${esc(ep.jet || '—')}</span>
+            <span class="jet-badge ${jetFini(ep.jet) ? 'final' : ''} ${jetBg ? 'episodes-jet-badge-flat' : ''}">${esc(ep.jet || '—')}</span>
           </td>`,
         avancement: `<td>
             <div class="progress-cell">
@@ -356,10 +373,10 @@ const Episodes = {
               return `<select
                 class="episodes-state-select"
                 style="--state-bg:${bg};--state-color:${tc}"
-                title="${esc(ep.etat_episode || 'État…')}"
+                title="${esc(etatDit(ep.etat_episode) || 'État…')}"
                 onchange="Episodes.setEtat(${ep.id}, this.value, this)">
                 <option value="">—</option>
-                ${ETAT_OPTIONS.map(o => `<option value="${o}" ${ep.etat_episode === o ? 'selected' : ''}>${o}</option>`).join('')}
+                ${choixAvec(ETAT_OPTIONS, ep.etat_episode).map(o => `<option value="${esc(o)}" ${ep.etat_episode === o ? 'selected' : ''}>${esc(etatDit(o))}</option>`).join('')}
               </select>`;
             })()}
           </td>`,
@@ -385,7 +402,7 @@ const Episodes = {
       });
 
       return `
-        <tr class="clickable" onclick="Episodes.openDetail(${ep.id})">
+        <tr class="clickable" tabindex="0" data-clavier onclick="Episodes.openDetail(${ep.id})">
           ${this.colonnesVisibles().map(c => this._marquer(c.k, cellules[c.k])).join('')}
         </tr>
       `;
@@ -402,6 +419,7 @@ const Episodes = {
       '5ème jet': '#c3bd9b',
       '6ème jet': '#f8d786',
       'Terminé':  '#fceca6',
+      'Final':    '#fceca6',
     };
     return map[jet] || null;
   },
@@ -453,7 +471,7 @@ const Episodes = {
         <div class="detail-card">
           <div class="detail-card-header">
             📊 Statistiques du texte
-            <span style="color:var(--text3);font-size:10px">Analysé le ${new Date(stats.analysed_at).toLocaleDateString('fr-FR')}</span>
+            <span style="color:var(--text3);font-size:10px">Analysé le ${dateLocale(stats.analysed_at).toLocaleDateString('fr-FR')}</span>
           </div>
           <div class="detail-card-body">
             <div class="episode-text-stats-row">
@@ -512,15 +530,15 @@ const Episodes = {
 
       <div class="episode-detail">
         <div class="episode-detail-main">
-          ${ep.intrigue_a ? `
+          ${[ep.intrigue_a, ep.intrigue_b, ep.intrigue_c, ep.resume, ...Object.values(ep.intrigues_sup || {})].some(Boolean) ? `
           <div class="detail-card">
             <div class="detail-card-header">Intrigues</div>
             <div class="detail-card-body">
-              ${ep.intrigue_a ? `<div class="stat-row"><span class="stat-label">Intrigue A</span><span>${esc(ep.intrigue_a)}</span></div>` : ''}
-              ${ep.intrigue_b ? `<div class="stat-row"><span class="stat-label">Intrigue B</span><span>${esc(ep.intrigue_b)}</span></div>` : ''}
-              ${ep.intrigue_c ? `<div class="stat-row"><span class="stat-label">Intrigue C</span><span>${esc(ep.intrigue_c)}</span></div>` : ''}
-              ${Object.entries(ep.intrigues_sup || {}).map(([l, t]) => `<div class="stat-row"><span class="stat-label">Intrigue ${esc(l)}</span><span>${esc(t)}</span></div>`).join('')}
-              ${ep.resume ? `<div class="stat-row" style="margin-top:8px;border-top:1px solid var(--border);padding-top:8px"><span class="stat-label">Résumé</span><span style="font-size:12px;color:var(--text2);line-height:1.5">${esc(ep.resume)}</span></div>` : ''}
+              ${ep.intrigue_a ? `<div class="stat-row"><span class="stat-label">Intrigue A</span><span class="vo-brut">${esc(ep.intrigue_a)}</span></div>` : ''}
+              ${ep.intrigue_b ? `<div class="stat-row"><span class="stat-label">Intrigue B</span><span class="vo-brut">${esc(ep.intrigue_b)}</span></div>` : ''}
+              ${ep.intrigue_c ? `<div class="stat-row"><span class="stat-label">Intrigue C</span><span class="vo-brut">${esc(ep.intrigue_c)}</span></div>` : ''}
+              ${Object.entries(ep.intrigues_sup || {}).map(([l, t]) => `<div class="stat-row"><span class="stat-label">Intrigue ${esc(l)}</span><span class="vo-brut">${esc(t)}</span></div>`).join('')}
+              ${ep.resume ? `<div class="stat-row" style="margin-top:8px;border-top:1px solid var(--border);padding-top:8px"><span class="stat-label">Résumé</span><span class="vo-brut" style="font-size:12px;color:var(--text2);line-height:1.5">${esc(ep.resume)}</span></div>` : ''}
             </div>
           </div>` : ''}
 
@@ -530,12 +548,12 @@ const Episodes = {
 
           <div class="detail-card">
             <div class="detail-card-header">
-              📁 Uploader le texte de l'épisode
+              📁 Importer le texte de l'épisode
               <span style="font-size:10px;color:var(--text3)">.txt recommandé</span>
             </div>
             <div class="detail-card-body">
               <div class="upload-zone" id="upload-zone-${ep.id}"
-                onclick="document.getElementById('file-input-${ep.id}').click()"
+                tabindex="0" data-clavier onclick="document.getElementById('file-input-${ep.id}').click()"
                 ondragover="event.preventDefault();this.classList.add('dragover')"
                 ondragleave="this.classList.remove('dragover')"
                 ondrop="Episodes.handleDrop(event, ${ep.id})">
@@ -560,7 +578,7 @@ const Episodes = {
           <div class="detail-card">
             <div class="detail-card-header">Infos</div>
             <div class="detail-card-body">
-              <div class="stat-row"><span class="stat-label">Jet</span><span class="jet-badge ${ep.jet === 'Final' ? 'final' : ''}">${esc(ep.jet)}</span></div>
+              <div class="stat-row"><span class="stat-label">Jet</span><span class="jet-badge ${jetFini(ep.jet) ? 'final' : ''}">${esc(ep.jet)}</span></div>
               <div class="stat-row">
                 <span class="stat-label">Avan.</span>
                 <div class="progress-cell">
@@ -574,7 +592,7 @@ const Episodes = {
                 <div class="stat-row">
                   <span class="stat-label">État</span>
                   <span class="episode-state-badge" style="--episode-state-bg:${etatBg};--episode-state-color:${etatTc}">
-                    ${esc(ep.etat_episode)}
+                    ${esc(etatDit(ep.etat_episode))}
                   </span>
                 </div>
               ` : ''}
@@ -607,12 +625,12 @@ const Episodes = {
                       : 0;
                     const dureeStr = fmtDuree(dureePerso);
                     replHtml = `<span style="margin-left:auto;font-size:11px;color:var(--text3)">
-                      ${p.nb_repliques} répl.${dureeStr ? ` <span style="color:var(--accent3);opacity:0.8">(${dureeStr})</span>` : ''}
+                      ${p.nb_repliques} répl.${dureeStr ? ` <span style="color:var(--accent3)">(${dureeStr})</span>` : ''}
                     </span>`;
                   }
                   return `
                   <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
-                    <div style="width:28px;height:28px;border-radius:50%;background:${p.couleur_identite};display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#000;opacity:${p.present ? 1 : 0.2}">
+                    <div style="width:28px;height:28px;border-radius:50%;background:${p.couleur_identite};display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:${Interface.lettreSur(p.couleur_identite)};opacity:${p.present ? 1 : 0.2}">
                       ${esc(p.prenom[0])}
                     </div>
                     <span style="opacity:${p.present ? 1 : 0.4}">${esc(p.prenom)}</span>
@@ -648,7 +666,7 @@ const Episodes = {
             </div>
           </div>
 
-          ${lieux_presents.length ? `
+          ${lieux_presents.length || lieux_pas_encore.length || (ep.lieux_autres || []).length ? `
           <div class="detail-card">
             <div class="detail-card-header">Lieux</div>
             <div class="detail-card-body">
@@ -673,7 +691,7 @@ const Episodes = {
             <div class="detail-card-header">Thèmes</div>
             <div class="detail-card-body">
               ${ep.themes.map(t => `
-                <span class="theme-chip" style="background:${t.couleur};display:inline-block;margin:3px;font-size:11px;padding:3px 8px">
+                <span class="theme-chip" style="background:${t.couleur};color:${Interface.lettreSur(t.couleur)};display:inline-block;margin:3px;font-size:11px;padding:3px 8px">
                   ${esc(t.theme_nom)}
                   <span style="opacity:0.6;font-size:9px;margin-left:4px">${esc(t.intensite)}</span>
                 </span>
@@ -695,7 +713,7 @@ const Episodes = {
             const momentLabel = MOMENTS_LABELS[ep.moment_journee] || '';
             const roleLabel = { principal: 'Principal', secondaire: 'Secondaire', non_applicable: 'N/A' };
             const roleStyle = {
-              principal: 'background:var(--accent);color:#000;border-color:var(--accent)',
+              principal: 'background:var(--accent);color:var(--sur-accent);border-color:var(--accent)',
               secondaire: 'background:var(--bg4);color:var(--text2);border-color:var(--border2)',
               non_applicable: 'background:transparent;color:var(--text3);border-color:var(--border)',
             };
@@ -728,7 +746,7 @@ const Episodes = {
                   <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.08em;color:var(--text3);font-family:var(--font-display);margin-bottom:6px">Épisodes liés</div>
                   ${ep.liens.map(l => `
                     <div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)">
-                      <span style="font-size:13px">${TYPE_ICONS[l.type_lien] || '🔗'}</span>
+                      <span style="font-size:13px" title="${esc(Themes.relationTypeMeta(l.type_lien).label)}">${TYPE_ICONS[l.type_lien] || '🔗'}</span>
                       <span style="font-size:11px;color:var(--accent);font-family:var(--font-display)">S${l.ep_saison}E${String(l.ep_num).padStart(2,'0')}</span>
                       ${l.ep_titre ? `<span style="font-size:11px;color:var(--text2)">${esc(l.ep_titre)}</span>` : ''}
                     </div>
@@ -794,16 +812,11 @@ const Episodes = {
   },
 
   _normalizeWord(value) {
-    return String(value || '')
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[’]/g, "'")
-      .trim();
+    return sansAccent(value).trim();
   },
 
   _buildEpisodeTopWordsData(ep) {
-    const texteBrut = ep.texte_episode || '';
+    const texteBrut = sansCote(ep.texte_episode);
     if (!texteBrut.trim()) return null;
 
     const stopwords = new Set([
@@ -909,12 +922,12 @@ const Episodes = {
       const pct = m.nb / max;
       const fs = Math.round(11 + pct * 17);
       const col = palette[i % palette.length];
-      const op = (0.55 + pct * 0.45).toFixed(2);
-      return `<span style="font-size:${fs}px;color:${col};opacity:${op};
+      const op = (0.8 + pct * 0.2).toFixed(2);
+      return `<span style="font-size:${fs}px;color:${Analyse._encre(col)};opacity:${op};
           font-weight:${fs > 20 ? 800 : fs > 15 ? 600 : 400};
           font-family:${fs > 18 ? 'var(--font-display)' : 'inherit'};
-          line-height:1.6;cursor:default;white-space:nowrap"
-          title="${m.nb} occurrence${m.nb > 1 ? 's' : ''}">${m.mot}</span>`;
+          line-height:1.6;cursor:default;white-space:nowrap" class="vo-brut"
+          title="${m.nb} occurrence${m.nb > 1 ? 's' : ''}">${esc(m.mot)}</span>`;
     }).join(' ');
 
     const top50 = mots.slice(0, 50).map((m, i) => {
@@ -922,7 +935,7 @@ const Episodes = {
       const col = palette[i % palette.length];
       return `
         <div class="js-style-86058287">
-          <span class="js-style-62b34d58">${m.mot}</span>
+          <span class="js-style-62b34d58 vo-brut">${esc(m.mot)}</span>
           <div class="js-style-e178b9d7">
             <div style="height:100%;width:${barPct}%;background:${col};border-radius:3px"></div>
           </div>
@@ -939,7 +952,7 @@ const Episodes = {
           Mots les plus utilisés
           <label class="js-style-36ee0810">
             <span style="color:${avecVerbes ? 'var(--accent)' : 'var(--text3)'}">Inclure les verbes conjugués</span>
-            <div onclick="Episodes._toggleEpisodeVerbes(${epId})" style="position:relative;width:36px;height:20px;
+            <div tabindex="0" data-clavier onclick="Episodes._toggleEpisodeVerbes(${epId})" style="position:relative;width:36px;height:20px;
                 background:${toggleBg};border-radius:10px;cursor:pointer;
                 transition:background 0.2s;flex-shrink:0">
               <div style="position:absolute;top:2px;left:${togglePos};width:16px;height:16px;
@@ -965,7 +978,7 @@ const Episodes = {
             </div>
           </div>
           <div class="js-style-823d9abe">
-            Stopwords français exclus · mots &lt; 3 caractères exclus · noms propres exclus
+            Sans les mots courants (le, de, et…), les mots de moins de 3 lettres ni les noms propres
             ${avecVerbes ? '· <span class="js-style-6ddb9c03">verbes conjugués inclus</span>' : ''}
           </div>
         </div>
@@ -1119,7 +1132,7 @@ const Episodes = {
             return `
               <div
                 style="flex:${flexVal(sc)};background:${person.color};opacity:${present ? 0.9 : 0.08}"
-                title="Scène ${index + 1}${present ? ` — ${sc.repliques?.[person.label] || ''} rép. ${sc.mots || 0} mots` : ' — absent'}">
+                title="Scène ${index + 1}${present ? ` — ${sc.repliques?.[person.label] || ''} rép. ${accorder(sc.mots || 0, 'mots')}` : ' — absent'}">
               </div>
             `;
           }).join('')}
@@ -1142,6 +1155,7 @@ const Episodes = {
 
   async handleDrop(event, epId) {
     event.preventDefault();
+    event.currentTarget.classList.remove('dragover');
     const file = event.dataTransfer.files[0];
     if (file) await this._deposer(file, epId);
   },
@@ -1156,13 +1170,16 @@ const Episodes = {
   // puis le texte est posé dans la zone pour qu'on le relise avant de cliquer « Analyser »
   async _deposer(file, epId) {
     if (/\.(txt|fountain)$/i.test(file.name)) {
+      if (!this._accordRemplacer(epId)) return;
       const fd = new FormData();
       fd.append('fichier', file);
       fd.append('episode_id', epId);
       toast('Upload en cours…', 'info');
       const res = await api.upload(fd);
-      toast(`Analysé ! ${res.nb_repliques_total} répliques, ~${res.nb_mots ? Math.round(res.nb_mots / Settings.motsParMinute) : res.duree_estimee_min} min`, 'success');
+      toast(`Analysé ! ${accorder(res.nb_repliques_total, 'répliques')}, ~${res.nb_mots ? Math.round(res.nb_mots / Settings.motsParMinute) : res.duree_estimee_min} min`, 'success');
       modal.close();
+      await this.loadAll();
+      this.render();
       this.openDetail(epId);
       return;
     }
@@ -1180,25 +1197,36 @@ const Episodes = {
     if (Projets.rolesTrouves.size) await Projets.proposerRoles(`roles-${epId}`);
   },
 
+  // Déposer un fichier sur le mauvais épisode ne doit pas remplacer son script sans rien dire
+  _accordRemplacer(epId) {
+    const ep = this.data.find(e => Number(e.id) === Number(epId));
+    if (!ep?.has_texte) return true;
+    return confirm(`« ${ep.titre || `Épisode ${ep.numero_episode}`} » a déjà un script. Le remplacer ? L'ancien reste dans ses Versions (Écriture, vue Brouillon).`);
+  },
+
   async analyseTexte(epId) {
     const texte = document.getElementById(`texte-direct-${epId}`).value.trim();
-    if (!texte) return;
+    if (!texte || !this._accordRemplacer(epId)) return;
     const fd = new FormData();
     fd.append('texte', texte);
     fd.append('episode_id', epId);
     toast('Analyse en cours…', 'info');
     const res = await api.upload(fd);
-    toast(`Analysé ! ${res.nb_repliques_total} répliques, ~${res.nb_mots ? Math.round(res.nb_mots / Settings.motsParMinute) : res.duree_estimee_min} min`, 'success');
+    toast(`Analysé ! ${accorder(res.nb_repliques_total, 'répliques')}, ~${res.nb_mots ? Math.round(res.nb_mots / Settings.motsParMinute) : res.duree_estimee_min} min`, 'success');
     modal.close();
+    await this.loadAll();
+    this.render();
     this.openDetail(epId);
   },
 
+  // Les listes d'abord : un personnage, un décor ou un thème ajouté depuis (ailleurs dans l'app) doit être dans le formulaire
   async openNewEpisode() {
+    await this.loadAll();
     this.openEpisodeForm(null);
   },
 
   async openEdit(id) {
-    const ep = await api.get(`episodes/${id}`);
+    const [ep] = await Promise.all([api.get(`episodes/${id}`), this.loadAll()]);
     this.openEpisodeForm(ep);
   },
 
@@ -1214,8 +1242,8 @@ const Episodes = {
       const present = pp?.present == 1;
       return `
         <div class="presence-toggle ${present ? 'is-present' : ''}" id="toggle-${p.id}"
-          onclick="Episodes.togglePresence(${p.id},'${p.couleur_identite}')">
-          <div class="toggle-dot" style="border-color:${p.couleur_identite};background:${present ? p.couleur_identite : 'transparent'};color:${present ? '#000' : p.couleur_identite}">
+          tabindex="0" data-clavier onclick="Episodes.togglePresence(${p.id},'${p.couleur_identite}')">
+          <div class="toggle-dot" style="border-color:${p.couleur_identite};background:${present ? p.couleur_identite : 'transparent'};color:${present ? Interface.lettreSur(p.couleur_identite) : Analyse._encre(p.couleur_identite)}">
             ${esc(p.prenom[0])}
           </div>
           <span style="font-size:12px;color:${present ? 'var(--text)' : 'var(--text3)'}">${esc(p.prenom)}</span>
@@ -1226,7 +1254,7 @@ const Episodes = {
 
     modal.open(`
       <div class="modal-title">${isNew ? '+ Nouvel épisode' : '✎ Modifier l\'épisode'}</div>
-      <form id="episode-form" onsubmit="return false">
+      <form id="episode-form" novalidate onsubmit="Episodes.saveEpisode(${ep?.id || 'null'}); return false">
         <div class="form-grid">
           <div class="form-group">
             <label>Saison</label>
@@ -1252,7 +1280,7 @@ const Episodes = {
               ${this._renderDateAfficheeOptions(ep)}
             </select>
             <div style="font-size:10px;color:var(--text3);margin-top:4px;line-height:1.35">
-              Choisie parmi les plages marquées "Principal".
+              Choisie parmi les plages marquées « Principal ».
             </div>
           </div>
           <div class="form-group">
@@ -1262,17 +1290,17 @@ const Episodes = {
           <div class="form-group">
             <label>Jet</label>
             <select name="jet">
-              ${['1er jet','2ème jet','3ème jet','4ème jet','5ème jet','6ème jet','Terminé'].map(j => `<option ${ep?.jet === j ? 'selected' : ''}>${j}</option>`).join('')}
+              ${choixAvec(JETS, ep?.jet).map(j => `<option ${ep?.jet === j ? 'selected' : ''}>${esc(j)}</option>`).join('')}
             </select>
           </div>
           <div class="form-group">
             <label>État</label>
             <select name="etat_episode">
               <option value="">— Aucun état —</option>
-              ${ETAT_OPTIONS.map(o => {
+              ${choixAvec(ETAT_OPTIONS, ep?.etat_episode).map(o => {
                 const bg = etatColor(o);
                 const tc = etatTextColor(bg);
-                return `<option value="${o}" ${ep?.etat_episode === o ? 'selected' : ''} style="background:${bg};color:${tc}">${o}</option>`;
+                return `<option value="${esc(o)}" ${ep?.etat_episode === o ? 'selected' : ''} style="background:${bg};color:${tc}">${esc(etatDit(o))}</option>`;
               }).join('')}
             </select>
           </div>
@@ -1329,7 +1357,7 @@ const Episodes = {
                   <option value="avant"  ${ep?.date_debut_qual === 'avant' ? 'selected' : ''}>Avant cette date</option>
                   <option value="apres"  ${ep?.date_debut_qual === 'apres' ? 'selected' : ''}>Après cette date</option>
                 </select>
-                <input type="date" name="date_debut_ecriture" value="${ep?.date_debut_ecriture || ''}" style="flex:1">
+                <input type="date" name="date_debut_ecriture" value="${esc(ep?.date_debut_ecriture || '')}" style="flex:1">
               </div>
               <div style="display:flex;align-items:center;gap:10px">
                 <label style="min-width:40px;font-size:10px;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:0.1em">Fin</label>
@@ -1338,7 +1366,7 @@ const Episodes = {
                   <option value="avant"  ${ep?.date_fin_qual === 'avant' ? 'selected' : ''}>Avant cette date</option>
                   <option value="apres"  ${ep?.date_fin_qual === 'apres' ? 'selected' : ''}>Après cette date</option>
                 </select>
-                <input type="date" name="date_fin_ecriture" value="${ep?.date_fin_ecriture || ''}" style="flex:1">
+                <input type="date" name="date_fin_ecriture" value="${esc(ep?.date_fin_ecriture || '')}" style="flex:1">
               </div>
             </fieldset>
           </div>
@@ -1445,7 +1473,7 @@ const Episodes = {
             `;
           }).join('')}
         </div>
-        ${this.themes.length === 0 ? `<div style="font-size:12px;color:var(--text3)">Aucun thème défini — allez dans l'onglet Thèmes pour en créer.</div>` : ''}
+        ${this.themes.length === 0 ? `<div style="font-size:12px;color:var(--text3)">Aucun thème défini : va dans l'onglet Thèmes pour en créer.</div>` : ''}
 
         <hr class="divider">
         <!-- ══ CHRONOLOGIE & STRUCTURE NARRATIVE ══ -->
@@ -1457,7 +1485,7 @@ const Episodes = {
         <fieldset style="border:1px solid var(--border2);border-radius:6px;padding:14px 16px;margin-bottom:16px">
           <legend style="font-family:var(--font-display);font-size:10px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;padding:0 6px;color:var(--text3)">Quand se passe l'épisode</legend>
           <div style="font-size:11px;color:var(--text3);margin-bottom:10px;line-height:1.5">
-            Ajoutez autant de plages que nécessaire (matin + soir d'un même jour, plusieurs jours…). Cochez "Flashback" si cette partie est un retour en arrière.
+            Ajoute autant de plages que nécessaire (matin + soir d'un même jour, plusieurs jours…). Coche « Flashback » si cette partie est un retour en arrière.
           </div>
           <div id="chron-plages-list" style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px">
             ${(() => {
@@ -1467,7 +1495,7 @@ const Episodes = {
                 <div class="chron-plage-row" style="display:grid;grid-template-columns:1fr 1fr 150px auto auto;gap:8px;align-items:center;background:var(--bg3);border:1px solid var(--border);border-radius:6px;padding:8px 10px">
                   <div>
                     <label style="font-size:10px;color:var(--text3);display:block;margin-bottom:3px">Date fiction</label>
-                    <input type="date" name="plage_date_${pi}" value="${pl.date || ''}"
+                    <input type="date" name="plage_date_${pi}" value="${esc(pl.date || '')}"
                       oninput="Episodes._refreshDateAfficheeOptions()" onchange="Episodes._refreshDateAfficheeOptions()"
                       style="width:100%;background:var(--bg);border:1px solid var(--border);color:var(--text1);padding:5px 8px;border-radius:5px;font-size:12px">
                   </div>
@@ -1496,13 +1524,13 @@ const Episodes = {
                     <label style="font-size:10px;color:var(--text3);white-space:nowrap">⏮ Flashback</label>
                     <input type="checkbox" name="plage_flashback_${pi}" value="1"
                       ${parseInt(pl.est_flashback)===1 ? 'checked' : ''}
-                      onchange="Episodes._togglePlageFlashDate(this, ${pi})"
+                      onchange="Episodes._togglePlageFlashDate(this, '${pi}')"
                       style="width:15px;height:15px;accent-color:var(--accent);cursor:pointer">
                   </div>
                   <button type="button" class="btn btn-ghost btn-icon" onclick="this.closest('.chron-plage-row').remove();Episodes._refreshDateAfficheeOptions()" style="font-size:13px;padding:4px 7px;align-self:flex-end">✕</button>
                   <div id="plage-flash-date-${pi}" style="grid-column:1/-1;display:${parseInt(pl.est_flashback)===1 ? 'block' : 'none'};margin-top:4px">
                     <label style="font-size:10px;color:var(--text3);display:block;margin-bottom:3px">Date d'origine du flashback</label>
-                    <input type="date" name="plage_flashback_date_${pi}" value="${pl.date_flashback_origine || ''}"
+                    <input type="date" name="plage_flashback_date_${pi}" value="${esc(pl.date_flashback_origine || '')}"
                       style="width:200px;background:var(--bg);border:1px solid var(--border);color:var(--text1);padding:5px 8px;border-radius:5px;font-size:12px">
                   </div>
                 </div>
@@ -1516,7 +1544,7 @@ const Episodes = {
         <fieldset style="border:1px solid var(--border2);border-radius:6px;padding:14px 16px;margin-bottom:16px" id="chron-flash-fieldset">
           <legend style="font-family:var(--font-display);font-size:10px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;padding:0 6px;color:var(--text3)">Épisodes liés aux flashbacks / flashforwards</legend>
           <div style="font-size:11px;color:var(--text3);margin-bottom:10px;line-height:1.5">
-            Si une plage cochée "Flashback" ci-dessus renvoie à un autre épisode, indiquez-le ici.
+            Si une plage cochée « Flashback » ci-dessus renvoie à un autre épisode, indique-le ici.
           </div>
           <div id="chron-liens-list" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">
             ${(ep?.liens || []).map((lien, li) => `
@@ -1544,7 +1572,7 @@ const Episodes = {
           <legend style="font-family:var(--font-display);font-size:10px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;padding:0 6px;color:var(--text3)">Arc narratif multi-épisodes</legend>
 
           <div style="font-size:12px;color:var(--text3);margin-bottom:12px;line-height:1.5">
-            Si cet épisode fait partie d'une histoire qui s'étale sur plusieurs épisodes (ex : 3 épisodes), indiquez le nom de l'arc et la position de cet épisode (1/3, 2/3, 3/3…)
+            Si cet épisode fait partie d'une histoire qui s'étale sur plusieurs épisodes (ex : 3 épisodes), indique le nom de l'arc et la position de cet épisode (1/3, 2/3, 3/3…)
           </div>
 
           <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px;align-items:end">
@@ -1588,7 +1616,7 @@ const Episodes = {
         <fieldset style="border:1px solid var(--border2);border-radius:6px;padding:14px 16px;margin-bottom:16px">
           <legend style="font-family:var(--font-display);font-size:10px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;padding:0 6px;color:var(--text3)">Épisodes mentionnés dans cet épisode</legend>
           <div style="font-size:11px;color:var(--text3);margin-bottom:10px;line-height:1.5">
-            Si un autre épisode est évoqué, cité ou référencé dans celui-ci, indiquez-le et son niveau d'importance dans la narration.
+            Si un autre épisode est évoqué, cité ou référencé dans celui-ci, indique-le et son niveau d'importance dans la narration.
           </div>
           <div id="mentions-list" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">
             ${(ep?.mentions || []).map((m, mi) => `
@@ -1613,13 +1641,14 @@ const Episodes = {
         </fieldset>
 
         <div style="display:flex;gap:8px;justify-content:flex-end">
-          <button class="btn btn-ghost" onclick="modal.close()">Annuler</button>
-          <button class="btn btn-primary" onclick="Episodes.saveEpisode(${ep?.id || 'null'})">
+          <button type="button" class="btn btn-ghost" onclick="modal.close()">Annuler</button>
+          <button type="submit" class="btn btn-primary">
             ${isNew ? 'Créer l\'épisode' : 'Enregistrer'}
           </button>
         </div>
       </form>
     `);
+    this._depart = this._lireFiche();
   },
 
   togglePresence(id, color) {
@@ -1632,13 +1661,13 @@ const Episodes = {
       input.value = '0';
       toggle.classList.remove('is-present');
       dot.style.background = 'transparent';
-      dot.style.color = color;
+      dot.style.color = Analyse._encre(color);
       label.style.color = 'var(--text3)';
     } else {
       input.value = '1';
       toggle.classList.add('is-present');
       dot.style.background = color;
-      dot.style.color = '#000';
+      dot.style.color = Interface.lettreSur(color);
       label.style.color = 'var(--text)';
     }
   },
@@ -1727,7 +1756,7 @@ const Episodes = {
     }
     return options.map(date => {
       const extra = dates.includes(date) ? '' : ' · hors plages principales';
-      return `<option value="${date}" ${date === current ? 'selected' : ''}>${this._dateOptionLabel(date)}${extra}</option>`;
+      return `<option value="${esc(date)}" ${date === current ? 'selected' : ''}>${esc(this._dateOptionLabel(date))}${extra}</option>`;
     }).join('');
   },
 
@@ -1753,7 +1782,7 @@ const Episodes = {
     const selected = dates.includes(previous) ? previous : (dates[0] || '');
 
     select.innerHTML = dates.length
-      ? dates.map(date => `<option value="${date}" ${date === selected ? 'selected' : ''}>${this._dateOptionLabel(date)}</option>`).join('')
+      ? dates.map(date => `<option value="${esc(date)}" ${date === selected ? 'selected' : ''}>${esc(this._dateOptionLabel(date))}</option>`).join('')
       : '<option value="">Aucune date principale</option>';
     select.value = selected;
     select.dataset.current = selected;
@@ -1773,8 +1802,9 @@ const Episodes = {
   _addPlageRow() {
     const list = document.getElementById('chron-plages-list');
     if (!list) return;
-    const pi = list.children.length;
-    const importance = pi === 0 ? 'principal' : 'secondaire';
+    // Un numéro jamais repris : retirer une plage puis en ajouter une donnait deux fois le même
+    const pi = `n${Date.now()}${list.children.length}`;
+    const importance = list.children.length === 0 ? 'principal' : 'secondaire';
     const div = document.createElement('div');
     div.className = 'chron-plage-row';
     div.style.cssText = 'display:grid;grid-template-columns:1fr 1fr 150px auto auto;gap:8px;align-items:center;background:var(--bg3);border:1px solid var(--border);border-radius:6px;padding:8px 10px';
@@ -1809,7 +1839,7 @@ const Episodes = {
       <div style="display:flex;flex-direction:column;align-items:center;gap:4px">
         <label style="font-size:10px;color:var(--text3);white-space:nowrap">\u23EE Flashback</label>
         <input type="checkbox" name="plage_flashback_${pi}" value="1"
-          onchange="Episodes._togglePlageFlashDate(this, ${pi})"
+          onchange="Episodes._togglePlageFlashDate(this, '${pi}')"
           style="width:15px;height:15px;accent-color:var(--accent);cursor:pointer">
       </div>
       <button type="button" class="btn btn-ghost btn-icon" onclick="this.closest('.chron-plage-row').remove();Episodes._refreshDateAfficheeOptions()" style="font-size:13px;padding:4px 7px;align-self:flex-end">\u2715</button>
@@ -1826,7 +1856,7 @@ const Episodes = {
   _addMentionRow() {
     const list = document.getElementById('mentions-list');
     if (!list) return;
-    const mi = list.children.length;
+    const mi = `n${Date.now()}`;
     const epOptions = this.data.map(e =>
       `<option value="${e.id}">S${e.saison_numero}E${String(e.numero_episode).padStart(2,'0')}${e.titre ? ' \u2014 '+esc(e.titre) : ''}</option>`
     ).join('');
@@ -1852,7 +1882,7 @@ const Episodes = {
   _addLienRow() {
     const list = document.getElementById('chron-liens-list');
     if (!list) return;
-    const idx = list.children.length;
+    const idx = `n${Date.now()}`;
     const epOptions = this.data.map(e =>
       `<option value="${e.id}">S${e.saison_numero}E${String(e.numero_episode).padStart(2,'0')}${e.titre ? ' \u2014 '+esc(e.titre) : ''}</option>`
     ).join('');
@@ -1894,7 +1924,7 @@ const Episodes = {
 
   addExtra() {
     const list = document.getElementById('extras-list');
-    const i = list.children.length;
+    const i = `n${Date.now()}`;
     const div = document.createElement('div');
     div.className = 'extra-row';
     div.innerHTML = `
@@ -1905,7 +1935,8 @@ const Episodes = {
     list.appendChild(div);
   },
 
-  async saveEpisode(id) {
+  // La fiche telle qu'elle est à l'écran
+  _lireFiche() {
     const form = document.getElementById('episode-form');
     const fd = new FormData(form);
     // Tous les personnages trackés (principaux + récurrents + autres)
@@ -1940,13 +1971,12 @@ const Episodes = {
       date_debut_qual:     fd.get('date_debut_qual') || 'exacte',
       date_fin_ecriture:   fd.get('date_fin_ecriture') || null,
       date_fin_qual:       fd.get('date_fin_qual') || 'exacte',
-      personnages: allTracked.map(p => ({
+      personnages: allTracked.filter(p => fd.has(`perso_present_${p.id}`)).map(p => ({
         personnage_id: p.id,
-        present: parseInt(fd.get(`perso_present_${p.id}`) || 0),
-        nb_repliques: 0
+        present: parseInt(fd.get(`perso_present_${p.id}`) || 0)
       })),
       extras: [],
-      lieux: this.lieux.map(l => ({ lieu_id: l.id, statut: fd.get(`lieu_${l.id}`) || 'absent' })),
+      lieux: this.lieux.filter(l => fd.has(`lieu_${l.id}`)).map(l => ({ lieu_id: l.id, statut: fd.get(`lieu_${l.id}`) || 'absent' })),
       lieux_autres: fd.get('lieux_autres'),
       themes: this.themes.map(t => {
         const intensite = fd.get(`theme_${t.id}`);
@@ -1961,49 +1991,65 @@ const Episodes = {
       arc_total:              fd.get('chron_arc_total')  ? parseInt(fd.get('chron_arc_total'))  : null,
       plages_temporelles: plagesTemporelles,
       liens: (() => {
-        const liens = [];
-        let li = 0;
-        while (fd.get(`chron_lien_ep_${li}`) !== null) {
-          const epLieId = parseInt(fd.get(`chron_lien_ep_${li}`));
-          const typeLien = fd.get(`chron_lien_type_${li}`) || 'flashback';
-          if (epLieId) liens.push({ episode_lie_id: epLieId, type_lien: typeLien });
-          li++;
-        }
-        return liens;
+        // Ligne par ligne, et non par numéro : retirer la première ne doit pas emporter les suivantes
+        return [...form.querySelectorAll('.chron-lien-row')].map(r => ({
+          episode_lie_id: parseInt(r.querySelector('select[name^="chron_lien_ep_"]')?.value),
+          type_lien: r.querySelector('select[name^="chron_lien_type_"]')?.value || 'flashback',
+        })).filter(l => l.episode_lie_id);
       })(),
       mentions: (() => {
-        const mentions = [];
-        let mi = 0;
-        while (fd.get(`mention_ep_${mi}`) !== null) {
-          const epId = parseInt(fd.get(`mention_ep_${mi}`));
-          const niveau = fd.get(`mention_niveau_${mi}`) || 'mineure';
-          if (epId) mentions.push({ episode_mentionne_id: epId, niveau });
-          mi++;
-        }
-        return mentions;
+        return [...form.querySelectorAll('.mention-row')].map(r => ({
+          episode_mentionne_id: parseInt(r.querySelector('select[name^="mention_ep_"]')?.value),
+          niveau: r.querySelector('select[name^="mention_niveau_"]')?.value || 'mineure',
+        })).filter(m => m.episode_mentionne_id);
       })(),
     };
 
     // Extras
-    let i = 0;
-    while (fd.get(`extra_nom_${i}`) !== null) {
-      const nom = fd.get(`extra_nom_${i}`);
-      if (nom.trim()) data.extras.push({ nom, nb_repliques: parseInt(fd.get(`extra_repliques_${i}`) || 0) });
-      i++;
+    form.querySelectorAll('.extra-row').forEach(r => {
+      const nom = r.querySelector('input[name^="extra_nom_"]')?.value.trim();
+      if (nom) data.extras.push({ nom, nb_repliques: parseInt(r.querySelector('input[name^="extra_repliques_"]')?.value) || 0 });
+    });
+
+    const premieres = Object.fromEntries(this.lieux.map(l => [l.id, fd.get(`lieu_first_${l.id}`) === '1']));
+    return { data, premieres };
+  },
+
+  // Seulement ce qui a changé dans la fiche. Le reste est repris tel qu'il est maintenant : un import, une autre vue
+  // ou une autre fenêtre ont pu le changer depuis l'ouverture
+  _changements(data, depart, frais) {
+    const pareil = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const envoi = {};
+    for (const [cle, v] of Object.entries(data)) {
+      if (['personnages', 'lieux', 'themes'].includes(cle)) envoi[cle] = v.filter(x => !depart[cle].some(y => pareil(x, y)));
+      else envoi[cle] = pareil(v, depart[cle]) ? frais[cle] ?? null : v;
     }
+    for (const t of depart.themes) if (!data.themes.some(x => x.theme_id === t.theme_id)) envoi.themes.push({ theme_id: t.theme_id, intensite: null });
+    envoi.intrigues_sup = Object.fromEntries(Object.entries(data.intrigues_sup).filter(([l, v]) => v !== depart.intrigues_sup[l]));
+    // La date affichée, le moment et le retour en arrière viennent des plages : ils vont ensemble
+    if (!pareil(data.plages_temporelles, depart.plages_temporelles) || data.date_diege !== depart.date_diege) {
+      for (const cle of ['date_diege', 'moment_journee', 'est_flashback', 'date_flashback_origine', 'plages_temporelles']) envoi[cle] = data[cle];
+    }
+    if (Array.isArray(envoi.lieux_autres)) envoi.lieux_autres = envoi.lieux_autres.map(x => x.description).join(', ');
+    return envoi;
+  },
+
+  async saveEpisode(id) {
+    if (this._enregistre) return;
+    const { data, premieres } = this._lireFiche();
+    if (!data.saison_id) { toast(`Crée d'abord ${typeof Projets !== 'undefined' && Projets.mots ? 'une saison ou un livre' : 'une saison'} pour y ranger cet épisode.`, 'error'); return; }
+    if (!Number.isFinite(data.numero_episode)) { toast('Donne un numéro à cet épisode.', 'error'); document.querySelector('#episode-form [name="numero_episode"]')?.focus(); return; }
 
     const premiereApparitionUpdates = this.lieux
-      .filter(l => fd.get(`lieu_first_${l.id}`) === '1' || (id && l.premiere_apparition_episode_id == id))
-      .map(l => ({
-        lieu: l,
-        enabled: fd.get(`lieu_first_${l.id}`) === '1'
-      }));
+      .filter(l => premieres[l.id] !== this._depart.premieres[l.id])
+      .map(l => ({ lieu: l, enabled: premieres[l.id] }));
 
+    this._enregistre = true;
     try {
       let savedId = id;
       if (id) {
-        const avant = this.data.find(e => e.id === id) || null;
-        await apiLogged.updateEpisode(id, data, avant);
+        const frais = await api.get(`episodes/${id}`);
+        await apiLogged.updateEpisode(id, this._changements(data, this._depart.data, frais), frais);
         toast('Épisode mis à jour', 'success');
       } else {
         const res = await apiLogged.createEpisode(data);
@@ -2017,16 +2063,18 @@ const Episodes = {
       await this.loadAll();
       this.render();
     } catch (e) {
-      toast('Erreur lors de la sauvegarde', 'error');
+      toast(e.message || 'Erreur lors de la sauvegarde', 'error');
+    } finally {
+      this._enregistre = false;
     }
   },
 
   async _syncPremieresApparitions(episodeId, updates) {
+    const lieux = await api.get('lieux');
     for (const update of updates) {
-      await api.put(`lieux/${update.lieu.id}`, {
-        ...update.lieu,
-        premiere_apparition_episode_id: update.enabled ? episodeId : null
-      });
+      const lieu = lieux.find(l => l.id == update.lieu.id);
+      if (!lieu) continue;
+      await apiLogged.updateLieu(lieu.id, { premiere_apparition_episode_id: update.enabled ? episodeId : null });
     }
   },
 
@@ -2036,80 +2084,23 @@ const Episodes = {
     const tc = etatTextColor(bg);
     selectEl.style.background = bg;
     selectEl.style.color = tc;
-    selectEl.title = valeur || 'État…';
+    selectEl.title = etatDit(valeur) || 'État…';
     // Sauvegarder
     const ep = this.data.find(e => e.id === id);
     if (!ep) return;
-    // personnages_principaux est un tableau d'objets enrichis — on remet en format attendu par le PHP
-    const personnages = (ep.personnages_principaux || []).map(p => ({
-      personnage_id: p.personnage_id || p.id,
-      present:       p.present ?? 1,
-      nb_repliques:  p.nb_repliques || 0
-    }));
-    const lieux = (ep.lieux || []).map(l => ({
-      lieu_id: l.lieu_id || l.id,
-      statut:  l.statut || 'absent'
-    }));
-    const themes = (ep.themes || []).map(t => ({
-      theme_id:  t.theme_id || t.id,
-      intensite: t.intensite
-    }));
-    const data = {
-      saison_id:      ep.saison_id,
-      numero_episode: ep.numero_episode,
-      titre:          ep.titre,
-      titre_fr:       ep.titre_fr || null,
-      date_diege:     ep.date_diege || null,
-      code:           ep.code || null,
-      jet:            ep.jet || '1er jet',
-      avancement:     ep.avancement || 0,
-      nb_pages:       ep.nb_pages || 0,
-      intrigue_a:     ep.intrigue_a || null,
-      intrigue_b:     ep.intrigue_b || null,
-      intrigue_c:     ep.intrigue_c || null,
-      resume:         ep.resume || null,
-      faux_site_web:  ep.faux_site_web || null,
-      commentaires:   ep.commentaires || null,
-      lieux_autres:   ep.lieux_autres || null,
-      etat_episode:   valeur || null,
-      date_debut_ecriture: ep.date_debut_ecriture || null,
-      date_debut_qual:     ep.date_debut_qual || 'exacte',
-      date_fin_ecriture:   ep.date_fin_ecriture || null,
-      date_fin_qual:       ep.date_fin_qual || 'exacte',
-      moment_journee:          ep.moment_journee || 'inconnu',
-      est_flashback:           parseInt(ep.est_flashback || 0),
-      date_flashback_origine:  ep.date_flashback_origine || null,
-      arc_nom:                 ep.arc_nom || null,
-      arc_partie:              ep.arc_partie || null,
-      arc_total:               ep.arc_total || null,
-      plages_temporelles: (ep.plages_temporelles || []).map(pl => ({
-        date: pl.date || pl.date_plage || null,
-        moment: pl.moment || 'inconnu',
-        importance: pl.importance || 'principal',
-        est_flashback: parseInt(pl.est_flashback || 0),
-        date_flashback_origine: pl.date_flashback_origine || null,
-      })),
-      liens: (ep.liens || []).map(l => ({
-        episode_lie_id: l.episode_lie_id,
-        type_lien: l.type_lien || 'flashback',
-      })).filter(l => l.episode_lie_id),
-      mentions: (ep.mentions || []).map(m => ({
-        episode_mentionne_id: m.episode_mentionne_id,
-        niveau: m.niveau || 'mineure',
-      })).filter(m => m.episode_mentionne_id),
-      personnages, extras: ep.extras || [], lieux, themes,
-    };
     try {
-      await api.put(`episodes/${id}`, data);
+      // Rien que l'état : le reste de la fiche a pu changer ailleurs depuis que la liste est affichée
+      await apiLogged.updateEpisode(id, { etat_episode: valeur || null }, ep);
       ep.etat_episode = valeur || null;
     } catch(e) {
-      toast('Erreur sauvegarde état', 'error');
+      toast(e.message || 'Erreur sauvegarde état', 'error');
+      this.render();
     }
   },
 
   async confirmDelete(id) {
-    if (!confirm('Supprimer cet épisode ? Cette action est irréversible.')) return;
     const ep = this.data.find(e => e.id === id);
+    if (!confirm(ep?.has_texte ? 'Supprimer cet épisode et son script ? Une copie de tout le projet est gardée juste avant, dans Config → Sauvegardes.' : 'Supprimer cet épisode ? Cette action est irréversible.')) return;
     const label = ep ? (ep.titre || `E${String(ep.numero_episode).padStart(2,'0')}`) : `Épisode #${id}`;
     await apiLogged.deleteEpisode(id, label);
     toast('Épisode supprimé', 'info');
@@ -2127,7 +2118,7 @@ const Episodes = {
               style="width:32px;height:32px;border:none;padding:2px;cursor:pointer;border-radius:50%">
             <input type="text" value="${esc(s.nom || 'Saison ' + s.numero)}" style="flex:1"
               onblur="Episodes.updateSaisonNom(${s.id},this.value)">
-            <span style="font-size:11px;color:var(--text3)">${s.nb_episodes} épisodes</span>
+            <span style="font-size:11px;color:var(--text3)">${accorder(s.nb_episodes, 'épisodes')}</span>
             <button class="btn btn-danger btn-sm" onclick="Episodes.deleteSaison(${s.id})">✕</button>
           </div>
         `).join('')}
@@ -2137,7 +2128,7 @@ const Episodes = {
   },
 
   async addSaison() {
-    const num = this.saisons.length + 1;
+    const num = Math.max(0, ...this.saisons.map(s => Number(s.numero) || 0)) + 1;
     const colors = ['#e74c3c','#3498db','#2ecc71','#f39c12','#9b59b6','#1abc9c'];
     await apiLogged.createSaison({ numero: num, nom: `Saison ${num}`, couleur: colors[(num-1) % colors.length] });
     await this.loadAll();
@@ -2145,26 +2136,31 @@ const Episodes = {
     this.render();
   },
 
-  async updateSaisonColor(id, couleur) {
-    const s = this.saisons.find(x => x.id == id);
-    if (s) await apiLogged.updateSaison(id, { ...s, couleur });
-    await this.loadAll();
-    this.render();
+  updateSaisonColor(id, couleur) {
+    return this._changerSaison(id, { couleur });
   },
 
-  async updateSaisonNom(id, nom) {
-    const s = this.saisons.find(x => x.id == id);
-    if (s && nom !== s.nom) {
-      await apiLogged.updateSaison(id, { ...s, nom });
+  updateSaisonNom(id, nom) {
+    return this._changerSaison(id, { nom });
+  },
+
+  // L'un après l'autre, et seulement ce qui change : la couleur puis le nom, tout de suite après, ne s'effacent pas
+  _changerSaison(id, champs) {
+    this._filesaison = (this._filesaison || Promise.resolve()).then(async () => {
+      const s = this.saisons.find(x => x.id == id);
+      const [cle, v] = Object.entries(champs)[0];
+      if (!s || v === (s[cle] ?? '') || (cle === 'nom' && !s.nom && v === `Saison ${s.numero}`)) return;
+      await apiLogged.updateSaison(id, champs, s.nom || `Saison ${s.numero}`);
       await this.loadAll();
       this.render();
-    }
+    }).catch(e => toast(e.message || 'Impossible d\'enregistrer.', 'error'));
+    return this._filesaison;
   },
 
   async deleteSaison(id) {
-    if (!confirm('Supprimer cette saison et TOUS ses épisodes ?')) return;
+    if (!confirm('Supprimer cette saison et tous ses épisodes ? S\'il y a des scripts, une copie de tout le projet est gardée juste avant, dans Config → Sauvegardes.')) return;
     const s = this.saisons.find(x => x.id == id);
-    await apiLogged.deleteSaison(id, s?.nom || `Saison #${id}`);
+    await apiLogged.deleteSaison(id, s?.nom || (s ? `Saison ${s.numero}` : ''));
     await this.loadAll();
     this.openSaisonManager();
     this.render();

@@ -7,7 +7,7 @@ const CARTE_MONDE_MAX = 4 * 1024 * 1024;
 
 function dossierCartes(): string {
     $dossier = dirname(DB_PATH) . '/cartes';
-    if (!is_dir($dossier)) mkdir($dossier, 0775, true);
+    if (!is_dir($dossier)) @mkdir($dossier, 0775, true);
     return $dossier;
 }
 
@@ -69,17 +69,15 @@ function placesCartes(PDO $db): array {
     return $places;
 }
 
-// Les noms des répliques sont en capitales : on retrouve la fiche pour le prénom et la couleur
-function fichesParNom(PDO $db): array {
-    $fiches = [];
-    $plat = 'cleNomCarte';
-    foreach ($db->query('SELECT prenom, nom, nom_affichage, couleur_identite, est_principal FROM personnages')->fetchAll() as $p) {
-        $fiche = ['nom' => trim((string)($p['prenom'] ?: $p['nom_affichage'])), 'couleur' => (string)$p['couleur_identite'], 'principal' => (int)$p['est_principal'] === 1];
-        foreach ([trim($p['prenom'] . ' ' . $p['nom']), $p['prenom'], $p['nom_affichage']] as $alias) {
-            if ($plat($alias) !== '' && !isset($fiches[$plat($alias)])) $fiches[$plat($alias)] = $fiche;
-        }
-    }
-    return $fiches;
+// Les noms des répliques sont en capitales : on retrouve la fiche comme le fait l'Analyse (accents, alias, règles de Config → Noms détectés)
+final class FichesSerie {
+    public array $lus = [];
+    public array $courts;
+    public function __construct(public array $personnages) { $this->courts = nomsCourts($personnages); }
+}
+
+function fichesParNom(PDO $db): FichesSerie {
+    return new FichesSerie($db->query('SELECT id, prenom, nom, nom_affichage, couleur_identite, est_principal FROM personnages ORDER BY id')->fetchAll());
 }
 
 // Les espaces fines ou insécables collées aux noms ne doivent pas créer un second personnage
@@ -87,10 +85,19 @@ function cleNomCarte($s): string {
     return mb_strtoupper(trim((string)preg_replace('/[\s\x{00A0}\x{2000}-\x{200B}\x{202F}\x{FEFF}]+/u', ' ', (string)$s)));
 }
 
-function nomAffiche(array $fiches, string $brut): array {
+function nomAffiche(FichesSerie $fiches, string $brut): array {
     $cle = cleNomCarte($brut);
-    if (isset($fiches[$cle])) return $fiches[$cle];
-    return ['nom' => mb_convert_case(mb_strtolower($cle), MB_CASE_TITLE), 'couleur' => '', 'principal' => false];
+    if (isset($fiches->lus[$cle])) return $fiches->lus[$cle];
+    $p = matcherPersonnageDepuisNom($cle, $fiches->personnages);
+    return $fiches->lus[$cle] = $p
+        ? ['nom' => $fiches->courts[(int)$p['id']], 'couleur' => (string)$p['couleur_identite'], 'principal' => (int)$p['est_principal'] === 2]
+        : ['nom' => mb_convert_case(mb_strtolower($cle), MB_CASE_TITLE), 'couleur' => '', 'principal' => false];
+}
+
+// Un nom gardé dans une note (état, secret) : celui de la fiche s'il y en a une, sinon tel qu'il a été écrit
+function nomDeNote(FichesSerie $fiches, string $nom): string {
+    $p = matcherPersonnageDepuisNom($nom, $fiches->personnages);
+    return $p ? $fiches->courts[(int)$p['id']] : $nom;
 }
 
 // Pour une saison (0 : toutes), les scènes jouées dans chaque lieu, qui y va, et le trajet de chacun
@@ -326,9 +333,9 @@ function ecrireCarteAction(PDO $db, array $body, callable $erreur): void {
             if ($ext === false || $octets === false || $octets === '') { $erreur('Image illisible : PNG, JPEG ou WebP seulement.', 422); return; }
             if (strlen($octets) > CARTE_IMAGE_MAX) { $erreur('Image trop lourde (12 Mo au plus).', 422); return; }
             if (@getimagesizefromstring($octets) === false) { $erreur('Ce fichier n\'est pas une image.', 422); return; }
-            if ($carte['fichier']) @unlink(dossierCartes() . '/' . $carte['fichier']);
+            $ancienFichier = $carte['fichier'];
             $carte['fichier'] = 'carte-' . substr($id, 1) . '-' . bin2hex(random_bytes(4)) . ".$ext";
-            file_put_contents(dossierCartes() . '/' . $carte['fichier'], $octets);
+            ecrireMedia(dossierCartes() . '/' . $carte['fichier'], $octets);
             break;
         case 'epingler':
             $cle = texteCorps($body['cle'] ?? '');
@@ -391,5 +398,7 @@ function ecrireCarteAction(PDO $db, array $body, callable $erreur): void {
     }
     unset($carte);
     ecrireCartes($db, $cartes);
+    // L'ancienne image ne part qu'une fois la nouvelle en place
+    if (!empty($ancienFichier)) @unlink(dossierCartes() . '/' . basename((string)$ancienFichier));
     echo json_encode(['ok' => true, 'cartes' => lireCartes($db)], JSON_UNESCAPED_UNICODE);
 }

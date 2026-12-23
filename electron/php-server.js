@@ -17,8 +17,11 @@ const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
+const { pipeline } = require('node:stream/promises');
 
 const SECRET_HEADER = 'x-app-secret';
+const DEPOT_HEADER = 'x-app-depot';
+const DEPOT_MAX = 2 ** 31 - 1; // comme PORTABLE_MAX dans api/portable.php
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
 function isFile(p) {
@@ -81,6 +84,9 @@ function findPhp(bundledCandidates = []) {
   return null;
 }
 
+/** Une valeur lue par PHP comme une ligne de php.ini : sans guillemets, « Program Files (x86) » ou « d'Artagnan » la casseraient. */
+const valeurIni = v => '"' + v.replace(/[\\"$]/g, '\\$&') + '"';
+
 /**
  * Options de lancement propres au PHP embarqué (repéré par le runtime.json posé à côté par fetch-php.js) :
  *  -n : ignorer tout php.ini présent sur l'ordinateur, pour ne dépendre d'aucun réglage extérieur ;
@@ -94,7 +100,7 @@ function phpRuntimeArgs(phpPath) {
   const args = ['-n'];
   const exts = Array.isArray(info.extensions) ? info.extensions : [];
   if (exts.length) {
-    args.push('-d', 'extension_dir=' + path.join(dir, 'ext'));
+    args.push('-d', 'extension_dir=' + valeurIni(path.join(dir, 'ext')));
     for (const e of exts) args.push('-d', 'extension=' + e);
   }
   return args;
@@ -240,11 +246,12 @@ class PhpServer extends EventEmitter {
     this._logLine(`démarrage de PHP${tag} : ${o.phpPath} (port ${b.port})`);
     const child = spawn(o.phpPath, args, { cwd: o.appRoot, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     b.child = child;
+    b.erreur = null;
     b.ready = false;
     b.active = 0;
     child.stdout.pipe(this._log, { end: false });
     child.stderr.pipe(this._log, { end: false });
-    child.once('error', (err) => { this._logLine('erreur de lancement : ' + err.message); this.emit('error', err); });
+    child.once('error', (err) => { b.erreur = err; this._logLine('erreur de lancement : ' + err.message); if (this.listenerCount('error')) this.emit('error', err); });
     child.once('exit', (code, signal) => {
       b.ready = false;
       this._logLine(`PHP${tag} s'est arrêté (code ${code}, signal ${signal})`);
@@ -254,25 +261,40 @@ class PhpServer extends EventEmitter {
     });
   }
 
-  _scheduleRestart(b) {
+  // Tant qu'un autre PHP répond, l'app continue : celui qui manque est relancé plus tard, sans rien fermer
+  _autrePret(b) { return this.backends.some((x) => x !== b && x.ready); }
+
+  _scheduleRestart(b, delai = 400) {
+    if (b.relance) return; // déjà prévu
     const now = Date.now();
     this._restarts = this._restarts.filter((t) => now - t < 60000);
     if (this._restarts.length >= 5) {
-      this.emit('fatal', new Error('PHP s’arrête en boucle (5 arrêts en moins d’une minute).'));
-      return;
-    }
-    this._restarts.push(now);
+      if (!this._autrePret(b)) {
+        this.emit('fatal', new Error('PHP s’arrête en boucle (5 arrêts en moins d’une minute).'));
+        return;
+      }
+      delai = 60000;
+    } else this._restarts.push(now);
     const timer = setTimeout(async () => {
       this._restartTimers.delete(timer);
+      b.relance = null;
       if (this._stopping) return;
       try {
+        // Le port a pu être pris par un autre programme ; derrière le relais, il peut changer sans que la page le voie
+        if (this.poolSize > 1) b.port = await randomFreePort();
         this._spawn(b);
         await this._waitReady(b, 20000);
         this.emit('restarted', { id: b.id });
       } catch (err) {
-        if (!this._stopping) this.emit('fatal', err);
+        if (this._stopping) return;
+        this._logLine(`PHP n°${b.id} ne redémarre pas : ${err.message}`);
+        if (!this._autrePret(b)) { this.emit('fatal', err); return; }
+        const child = b.child;
+        if (child && child.exitCode === null && !child.signalCode) { try { child.kill('SIGKILL'); } catch { /* déjà arrêté */ } }
+        this._scheduleRestart(b, 15000);
       }
-    }, 400);
+    }, delai);
+    b.relance = timer;
     this._restartTimers.add(timer);
   }
 
@@ -291,6 +313,7 @@ class PhpServer extends EventEmitter {
     const child = b.child;
     const t0 = Date.now();
     while (Date.now() - t0 < timeoutMs) {
+      if (b.child === child && b.erreur) throw b.erreur;
       if (child.exitCode !== null || child.signalCode) throw new Error('PHP s’est arrêté pendant le démarrage (voir le journal).');
       if (await this._probe(b.port)) { if (b.child === child) b.ready = true; return; }
       await new Promise((r) => setTimeout(r, 150));
@@ -333,6 +356,17 @@ class PhpServer extends EventEmitter {
       res.end('Accès refusé');
       return;
     }
+    const headers = { ...req.headers };
+    delete headers[DEPOT_HEADER];
+    // Un projet reçu peut peser 1 Go : il va droit sur le disque. Le serveur intégré de PHP le garderait en mémoire, de plus en plus lentement
+    const depose = req.method === 'POST' && /[?&]path=projets(\/|%2F)apercu_import(&|$)/i.test(req.url);
+    if (depose) {
+      const jeton = await this._deposer(req, res);
+      if (!jeton) return;
+      headers[DEPOT_HEADER] = jeton;
+      headers['content-length'] = '0';
+      delete headers['transfer-encoding'];
+    }
     const b = await this._pick();
     if (!b) {
       res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '1' });
@@ -343,7 +377,7 @@ class PhpServer extends EventEmitter {
     let done = false;
     const finish = () => { if (!done) { done = true; b.active--; } };
     const upstream = http.request({
-      host: '127.0.0.1', port: b.port, method: req.method, path: req.url, headers: req.headers, agent: false,
+      host: '127.0.0.1', port: b.port, method: req.method, path: req.url, headers, agent: false,
     }, (up) => {
       res.writeHead(up.statusCode, up.statusMessage, up.rawHeaders);
       up.pipe(res);
@@ -362,7 +396,33 @@ class PhpServer extends EventEmitter {
     });
     // La fenêtre abandonne la requête (navigation, annulation) : on libère PHP.
     res.on('close', () => { if (!res.writableFinished) upstream.destroy(); finish(); });
-    req.pipe(upstream);
+    if (depose) upstream.end();
+    else req.pipe(upstream);
+  }
+
+  /** Range un envoi dans imports/ ; rend son jeton, ou null après avoir répondu l'erreur (rien ne reste sur le disque). */
+  async _deposer(req, res) {
+    const jeton = crypto.randomBytes(12).toString('hex');
+    const fichier = path.join(this.o.dataDir, 'imports', `${jeton}.lemenu`);
+    let recu = 0;
+    try {
+      fs.mkdirSync(path.dirname(fichier), { recursive: true });
+      await pipeline(req, async function* (source) {
+        for await (const bout of source) {
+          recu += bout.length;
+          if (recu > DEPOT_MAX) throw new Error('Le fichier dépasse 2 Go.');
+          yield bout;
+        }
+      }, fs.createWriteStream(fichier));
+      return jeton;
+    } catch (e) {
+      try { fs.unlinkSync(fichier); } catch { /* jamais créé */ }
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', Connection: 'close' });
+        res.end(JSON.stringify({ error: e.code === 'ENOSPC' ? 'Le disque est plein.' : /2 Go/.test(e.message) ? e.message : 'Le fichier n\'est pas arrivé en entier.' }));
+      }
+      return null;
+    }
   }
 
   /** Requête avec ou sans secret (tests, préparation de la base). timeout 0 = attendre sans limite. */
@@ -406,4 +466,4 @@ class PhpServer extends EventEmitter {
   }
 }
 
-module.exports = { PhpServer, findPhp, checkPhp, phpRuntimeArgs, runtimeKey, phpRuntimeKey, devBundledPhp, SECRET_HEADER };
+module.exports = { PhpServer, findPhp, checkPhp, phpRuntimeArgs, valeurIni, runtimeKey, phpRuntimeKey, devBundledPhp, SECRET_HEADER };

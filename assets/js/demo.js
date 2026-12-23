@@ -23,7 +23,7 @@ const DEMO = {
   personnages: [['Odile', 'Marceau', 2, 'Gardienne de la mémoire du port', '1990-05-12', ''], ['Basile', 'Ferrand', 2, 'Pêcheur', '1992-05-12', 'Il a les yeux verts et parle peu.'], ['Capucine', 'Morel', 2, 'Postière', '1993-05-12', ''], ['Firmin', 'Lacaze', 1, 'Patron du café du port', '1958-05-12', '']],
 
   async creer() {
-    const p = await api.post('projets/creer', { nom: 'Démonstration', type: 'serie', source: null });
+    const p = await api.essai.post('projets/creer', { nom: 'Démonstration', type: 'serie', source: null });
     if (p.error) throw new Error(p.error);
     const appel = (chemin, corps, methode = 'POST') => fetch(`api/index.php?projet=${encodeURIComponent(p.slug)}&path=${chemin}`, { method: methode, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(corps) }).then(r => r.json());
     const saison = await appel('saisons', { numero: 1, nom: 'Saison 1', couleur: '#3498db' });
@@ -36,12 +36,12 @@ const DEMO = {
       if (!i) await appel('ecriture_versions', { episode_id: ep.id, texte: `${e.texte}\n\nINT. CHAMBRE D'ODILE - NUIT\n\nODILE\nJe n'arrive pas à dormir, le phare me regarde.\n`, motif: 'Première version' });
       await appel('upload', { episode_id: ep.id, texte: e.texte });
     }
-    await appel('promesses', { episode_source_id: premier, titre: 'Qui a caché la clé ?', type_promesse: 'mystere', statut: 'ouverte', description: 'La clé du dernier gardien, trouvée sous la lentille.' });
+    await appel('promesses', { episode_source_id: premier, titre: 'Qui a caché la clé ?', type_promesse: 'info', statut: 'ouverte', description: 'La clé du dernier gardien, trouvée sous la lentille.' });
     return p;
   },
 
   async proposer() {
-    if (!confirm('Créer un projet « Démonstration » : une petite série inventée de trois épisodes, pour découvrir chaque vue en situation ? Tes projets ne sont pas touchés.')) return;
+    if (!confirm('Créer un projet « Démonstration », avec une petite histoire inventée, pour découvrir chaque vue en situation ? Tes projets ne sont pas touchés.')) return;
     toast('Création de la démonstration…', 'info');
     try {
       const p = await this.creer();

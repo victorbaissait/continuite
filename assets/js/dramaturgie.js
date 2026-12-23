@@ -143,7 +143,7 @@ const Etats = {
       <p class="an-note">${esc(ETATS_TYPES[s.type].aide)} L'épisode où l'état cesse n'en fait plus partie.</p>
       ${s.type === 'situation' ? '' : alertes.length ? `
         <h3 class="an-label ec-orange">À vérifier · ${alertes.length} épisode${alertes.length > 1 ? 's' : ''}</h3>
-        <ul class="ec-liste">${alertes.map(a => `<li><span>${esc(this._ep(a.ep)?.code || '?')} · sc. ${a.i} · ${esc(a.slug)}</span><span class="an-note">${a.n > 1 ? `${a.n} scènes` : '1 scène'}</span></li>`).join('')}</ul>
+        <ul class="ec-liste">${alertes.map(a => `<li><span>${esc(this._ep(a.ep)?.code || '?')} · sc. ${a.i}${lieuScene(a.slug) ? ` · ${esc(lieuScene(a.slug))}` : ''}</span><span class="an-note">${a.n > 1 ? `${accorder(a.n, 'scènes')}` : '1 scène'}</span></li>`).join('')}</ul>
         <p class="an-note">${esc(quoi)}. Si c'est voulu (un appel, une réconciliation), raccourcis l'état.</p>`
         : '<p class="an-note">Rien ne le contredit dans les scripts.</p>'}`;
   },
@@ -154,7 +154,7 @@ const Etats = {
   },
 
   async _envoyer(corps) {
-    const res = await api.post('etats', corps).catch(() => ({ error: 'Le serveur ne répond pas.' }));
+    const res = await api.essai.post('etats', corps).catch(() => ({ error: 'Le serveur ne répond pas.' }));
     if (res?.error) { toast(res.error, 'error'); this.rendre(); return null; }
     this.d = res;
     // La Mémoire de l'écriture relira les états à sa prochaine ouverture
@@ -180,7 +180,7 @@ const Etats = {
     if (!s) return;
     // Passer à « brouillé » demande un partenaire : le premier autre personnage, à changer ensuite
     if (champs.type === 'brouille' && !s.avec) champs.avec = this.d.personnages.find(p => p.nom !== s.nom)?.nom || '';
-    if (await this._envoyer({ action: 'modifier', id: s.id, ...champs })) this.rendre();
+    if (await this._envoyer({ action: 'modifier', id: s.id, ...champs })) Saisie.apres(this);
   },
 
   async retirer() {

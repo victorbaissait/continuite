@@ -17,14 +17,15 @@ const Personnages = {
   photos: {},
 
   _avatar(p, taille = '') {
-    const src = this.photos?.[p.id];
-    return src && /^data:image\/(jpeg|png|webp);base64,/.test(src) ? `<img class="perso-photo ${taille}" src="${src}" alt="">` : '';
+    const src = imageSure(this.photos?.[p.id]);
+    return src ? `<img class="perso-photo ${taille}" src="${src}" alt="">` : '';
   },
 
   async choisirPhoto(id, fichier) {
     if (!fichier || !/^image\/(png|jpeg|webp)$/.test(fichier.type)) return;
     const img = await createImageBitmap(fichier).catch(() => null);
     if (!img) { toast('Image illisible.', 'error'); return; }
+    await this._relirePhotos();
     // Réduite à 240 px : assez pour la reconnaître, assez léger pour le projet
     const r = Math.min(1, 240 / Math.max(img.width, img.height));
     const c = document.createElement('canvas');
@@ -37,7 +38,13 @@ const Personnages = {
     await this.openDetail(id);
   },
 
+  // Toutes les photos sont dans une seule note : on part toujours de la dernière, sinon on effacerait celles ajoutées ailleurs
+  async _relirePhotos() {
+    this.photos = objetNote((await api.get('analyse_notes&cle=photos-persos'))?.valeur);
+  },
+
   async retirerPhoto(id) {
+    await this._relirePhotos();
     const { [id]: _, ...reste } = this.photos;
     this.photos = reste;
     await api.put('analyse_notes', { cle: 'photos-persos', valeur: Object.keys(reste).length ? JSON.stringify(reste) : '' });
@@ -93,7 +100,7 @@ const Personnages = {
         <div style="padding:0 24px 16px;color:var(--text3);font-size:12px">${emptyMsg}</div>
       `;
       return `
-        <div style="padding:8px 24px 0;font-family:var(--font-display);font-size:11px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:var(--text3)">${titre} <span style="opacity:0.5">(${liste.length})</span></div>
+        <div style="padding:8px 24px 0;font-family:var(--font-display);font-size:11px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:var(--text3)">${titre} <span style="font-weight:400">(${liste.length})</span></div>
         <div class="personnages-grid">
           ${liste.map(p => this.renderCard(p)).join('')}
         </div>
@@ -113,7 +120,7 @@ const Personnages = {
         <div class="empty-state">
           <div class="empty-icon">◎</div>
           <div class="empty-title">Aucun personnage</div>
-          <div class="empty-sub">Ajoutez vos personnages pour commencer</div>
+          <div class="empty-sub">Ajoute tes personnages pour commencer</div>
         </div>
       ` : `
         ${renderSection('Personnages principaux', principaux, 'Aucun personnage principal')}
@@ -135,10 +142,10 @@ const Personnages = {
     const typeBadgeColor = p.est_principal == 2 ? 'var(--accent)' : p.est_principal == 1 ? 'var(--accent3)' : 'var(--bg4)';
     const typeBadgeText = p.est_principal == 2 ? '#000' : p.est_principal == 1 ? '#000' : 'var(--text3)';
     return `
-      <div class="personnage-card" onclick="Personnages.openDetail(${p.id})">
-        ${p.est_principal == 2 ? '<div class="principal-badge">Principal</div>' : p.est_principal == 1 ? `<div class="principal-badge" style="background:var(--accent3);color:#000">Récurrent</div>` : ''}
+      <div class="personnage-card" tabindex="0" data-clavier onclick="Personnages.openDetail(${p.id})">
+        ${p.est_principal == 2 ? '<div class="principal-badge">Principal</div>' : p.est_principal == 1 ? `<div class="principal-badge" style="background:var(--accent3);color:var(--sur-accent)">Récurrent</div>` : ''}
         <div class="personnage-card-top">
-          <div class="personnage-avatar" style="background:${p.couleur_identite};border-color:${p.couleur_identite}">
+          <div class="personnage-avatar" style="background:${p.couleur_identite};border-color:${p.couleur_identite};color:${Interface.lettreSur(p.couleur_identite)}">
             ${this._avatar(p) || this._escape(p.prenom[0].toUpperCase())}
           </div>
           <div class="personnage-card-info">
@@ -222,14 +229,14 @@ const Personnages = {
                 <div style="flex:1;min-width:0">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                     <span style="font-family:var(--font-display);font-size:10px;font-weight:800;letter-spacing:0.08em;text-transform:uppercase;color:var(--accent3)">${this._escape(m.type_moment || 'Moment')}</span>
-                    ${m.episode_id ? `<span style="font-size:10px;color:${m.saison_couleur || 'var(--text3)'}">S${m.saison_numero}E${String(m.numero_episode).padStart(2, '0')}</span>` : ''}
+                    ${m.episode_id ? `<span style="font-size:10px;color:${Analyse._encre(m.saison_couleur || 'var(--text3)')}">S${m.saison_numero}E${String(m.numero_episode).padStart(2, '0')}</span>` : ''}
                   </div>
                   <div style="font-size:13px;font-weight:700;margin-top:4px">${this._escape(m.titre || 'Moment décisif')}</div>
                   ${m.description ? `<div style="font-size:12px;color:var(--text2);line-height:1.5;margin-top:4px">${this._escape(m.description)}</div>` : ''}
                 </div>
                 <div style="display:flex;gap:4px;flex-shrink:0">
                   <button class="btn btn-ghost btn-sm" onclick="Personnages.openMomentForm(${m.id})">✎</button>
-                  <button class="btn btn-ghost btn-sm" style="color:var(--danger)" onclick="Personnages.deleteMoment(${m.id})">×</button>
+                  <button class="btn btn-ghost btn-sm" style="color:var(--accent2)" onclick="Personnages.deleteMoment(${m.id})">×</button>
                 </div>
               </div>
             </div>
@@ -254,13 +261,13 @@ const Personnages = {
                 <div style="flex:1;min-width:0">
                   <div style="font-size:14px;font-weight:800;color:var(--accent)">“${this._escape(sig.expression || '')}”</div>
                   <div style="display:flex;gap:8px;align-items:center;margin-top:4px;flex-wrap:wrap">
-                    ${sig.episode_id ? `<span style="font-size:10px;color:${sig.saison_couleur || 'var(--text3)'}">S${sig.saison_numero}E${String(sig.numero_episode).padStart(2, '0')}</span>` : ''}
+                    ${sig.episode_id ? `<span style="font-size:10px;color:${Analyse._encre(sig.saison_couleur || 'var(--text3)')}">S${sig.saison_numero}E${String(sig.numero_episode).padStart(2, '0')}</span>` : ''}
                     ${sig.note ? `<span style="font-size:12px;color:var(--text2)">${this._escape(sig.note)}</span>` : ''}
                   </div>
                 </div>
                 <div style="display:flex;gap:4px;flex-shrink:0">
                   <button class="btn btn-ghost btn-sm" onclick="Personnages.openSignatureForm(${sig.id})">✎</button>
-                  <button class="btn btn-ghost btn-sm" style="color:var(--danger)" onclick="Personnages.deleteSignature(${sig.id})">×</button>
+                  <button class="btn btn-ghost btn-sm" style="color:var(--accent2)" onclick="Personnages.deleteSignature(${sig.id})">×</button>
                 </div>
               </div>
             </div>
@@ -292,7 +299,7 @@ const Personnages = {
 
     modal.open(`
       <div style="display:flex;align-items:center;gap:20px;margin-bottom:24px;padding-bottom:20px;border-bottom:1px solid var(--border)">
-        <div style="width:72px;height:72px;border-radius:50%;background:${p.couleur_identite};display:flex;align-items:center;justify-content:center;font-family:var(--font-display);font-size:28px;font-weight:800;color:#000;border:3px solid ${p.couleur_identite};flex-shrink:0">
+        <div style="width:72px;height:72px;border-radius:50%;background:${p.couleur_identite};display:flex;align-items:center;justify-content:center;font-family:var(--font-display);font-size:28px;font-weight:800;color:${Interface.lettreSur(p.couleur_identite)};border:3px solid ${p.couleur_identite};flex-shrink:0">
           ${this._avatar(p, 'grande') || this._escape(p.prenom[0].toUpperCase())}
         </div>
         <div class="perso-photo-actions"><label class="ec-lien sb-fichier">${this.photos?.[p.id] ? 'changer la photo' : 'photo de casting'}<input type="file" accept="image/png,image/jpeg,image/webp" onchange="Personnages.choisirPhoto(${p.id}, this.files[0])"></label>${this.photos?.[p.id] ? `<button type="button" class="ec-lien" onclick="Personnages.retirerPhoto(${p.id})">retirer</button>` : ''}</div>
@@ -302,7 +309,7 @@ const Personnages = {
             ${p.est_principal == 2
               ? '<span style="background:#FFEE8C;color:#000;font-size:9px;padding:2px 6px;border-radius:10px;font-weight:700">PRINCIPAL</span> '
               : p.est_principal == 1
-              ? '<span style="background:var(--accent3);color:#000;font-size:9px;padding:2px 6px;border-radius:10px;font-weight:700">RÉCURRENT</span> '
+              ? '<span style="background:var(--accent3);color:var(--sur-accent);font-size:9px;padding:2px 6px;border-radius:10px;font-weight:700">RÉCURRENT</span> '
               : '<span style="background:var(--bg4);color:var(--text3);font-size:9px;padding:2px 6px;border-radius:10px;font-weight:700">AUTRE</span> '}
             ${this._escape(p.profession || '')} ${p.age ? '· ' + p.age + ' ans' : ''}
           </div>
@@ -321,7 +328,7 @@ const Personnages = {
             <div class="detail-card-body">
               ${p.sexe ? `<div class="stat-row"><span class="stat-label">Sexe</span><span>${this._escape(this.sexeLabel(p.sexe))}</span></div>` : ''}
               ${p.age ? `<div class="stat-row"><span class="stat-label">Âge</span><span>${p.age} ans</span></div>` : ''}
-              ${p.date_naissance ? `<div class="stat-row"><span class="stat-label">Né(e) le</span><span>${fmtDate(p.date_naissance)}</span></div>` : ''}
+              ${p.date_naissance ? `<div class="stat-row"><span class="stat-label">Né(e) le</span><span>${fmtDate(p.date_naissance, true)}</span></div>` : ''}
               ${p.profession ? `<div class="stat-row"><span class="stat-label">Profession</span><span>${this._escape(p.profession)}</span></div>` : ''}
               ${p.caracteristiques ? `<div style="margin-top:10px;font-size:12px;color:var(--text2);line-height:1.6">${this._escape(p.caracteristiques)}</div>` : ''}
             </div>
@@ -418,7 +425,7 @@ const Personnages = {
                           <span style="
                             font-family:var(--font-display);font-size:10px;font-weight:700;
                             letter-spacing:0.06em;text-transform:uppercase;
-                            color:${color};flex-shrink:0;min-width:24px;
+                            color:${Analyse._encre(color)};flex-shrink:0;min-width:24px;
                           ">S${sNum}</span>
                           <div style="display:flex;flex-wrap:wrap;gap:1px 5px;line-height:1.7">
                             ${present
@@ -607,12 +614,12 @@ const Personnages = {
       .sort((a, b) => (b.nb_repliques_ensemble || 0) - (a.nb_repliques_ensemble || 0))
       .slice(0, 10);
 
-    const maxR = rows[0].nb_repliques_ensemble || 1;
+    const maxR = rows[0]?.nb_repliques_ensemble || 1;
     const coPresenceHtml = rows.length ? rows.map(c => {
       const pct = Math.round(((c.nb_repliques_ensemble || 0) / maxR) * 100);
       return `
         <div style="display:flex;align-items:center;gap:10px;padding:5px 0;border-bottom:1px solid var(--border)">
-          <div style="width:24px;height:24px;border-radius:50%;background:${c.couleur||'var(--bg4)'};display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:#000;flex-shrink:0">${this._escape((c.prenom||'?')[0])}</div>
+          <div style="width:24px;height:24px;border-radius:50%;background:${c.couleur||'var(--bg4)'};display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:${c.couleur ? Interface.lettreSur(c.couleur) : 'var(--text)'};flex-shrink:0">${this._escape((c.prenom||'?')[0])}</div>
           <div style="flex:1;min-width:0">
             <div style="font-size:12px;font-weight:600">${this._escape(c.prenom)} ${this._escape(c.nom||'')}</div>
             <div style="height:4px;background:var(--bg4);border-radius:2px;margin-top:3px">
@@ -717,8 +724,6 @@ const Personnages = {
         : persoEpisodes.filter(e => String(e.saison_numero) === filter);
     }
 
-    if (!sourceTimeline.length) return;
-
     // Enrichir chaque slot : données du perso si présent, sinon null
     const slots = sourceTimeline.map(e => {
       const key = `${e.saison_numero}-${e.numero_episode}`;
@@ -737,23 +742,26 @@ const Personnages = {
     const PAD_B = 20;
     const totalW = Math.max(600, PAD_L + slots.length * (BAR_W + GAP));
 
-    canvas.width  = totalW;
-    canvas.height = H + PAD_B;
-    canvas.style.width  = totalW + 'px';
-    canvas.style.height = (H + PAD_B) + 'px';
-
-    const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const ctx = preparerGraphe(canvas, totalW, H + PAD_B);
 
     const text3 = getComputedStyle(document.documentElement).getPropertyValue('--text3').trim() || '#666';
 
+    if (!slots.length) {
+      ctx.fillStyle = text3;
+      ctx.font = '11px monospace';
+      ctx.fillText('Aucun épisode à afficher pour ce filtre', PAD_L, 44);
+      return;
+    }
+
     // Grid lines
-    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.strokeStyle = text3;
+    ctx.globalAlpha = 0.2;
     ctx.lineWidth = 1;
-    for (let i = 0; i <= 4; i++) {
-      const y = H - (i / 4) * H;
+    for (const v of graduations(maxR)) {
+      const y = H - (v / maxR) * H;
       ctx.beginPath(); ctx.moveTo(PAD_L, y); ctx.lineTo(totalW, y); ctx.stroke();
     }
+    ctx.globalAlpha = 1;
 
     // Bars
     slots.forEach((slot, i) => {
@@ -794,11 +802,7 @@ const Personnages = {
     ctx.fillStyle = text3;
     ctx.font = '9px monospace';
     ctx.textAlign = 'right';
-    for (let i = 0; i <= 4; i++) {
-      const val = Math.round((i / 4) * maxR);
-      const y = H - (i / 4) * H;
-      ctx.fillText(val, PAD_L - 3, y + 3);
-    }
+    for (const v of graduations(maxR)) ctx.fillText(v, PAD_L - 3, Math.max(8, H - (v / maxR) * H + 3));
   },
 
   openMomentForm(id) {
@@ -923,7 +927,7 @@ const Personnages = {
       <div class="modal-title">${isNew ? '+ Nouveau personnage' : '✎ Modifier ' + this._escape(p.prenom)}</div>
       <div class="form-grid">
         <div class="form-group">
-          <label>Nom d'affichage <span style="font-weight:400;opacity:0.6">(abréviation dans la grille)</span></label>
+          <label>Nom d'affichage <span style="font-weight:400">(abréviation dans la grille)</span></label>
           <input type="text" id="pf-affichage" value="${this._attr(p.nom_affichage || '')}" placeholder="Ex: M, Jean-P…" maxlength="6">
         </div>
         <div class="form-group">
@@ -962,7 +966,7 @@ const Personnages = {
         </div>
         <div class="form-group">
           <label>Date de naissance</label>
-          <input type="date" id="pf-ddn" value="${p.date_naissance || ''}">
+          <input type="date" id="pf-ddn" value="${esc(p.date_naissance || '')}">
         </div>
         <div class="form-group">
           <label>Profession</label>
@@ -1000,7 +1004,11 @@ const Personnages = {
     if (!data.prenom) { toast('Le prénom est requis', 'error'); return; }
 
     if (id) {
-      const avant = this.data.find(p => p.id === id) || null;
+      const avant = this.tous.find(p => Number(p.id) === Number(id)) || null;
+      await Saisie.garderAilleurs('personnages', id, data, {
+        nom_affichage: 'pf-affichage', prenom: 'pf-prenom', nom: 'pf-nom', couleur_identite: 'pf-couleur', est_principal: 'pf-principal',
+        sexe: 'pf-sexe', age: 'pf-age', date_naissance: 'pf-ddn', profession: 'pf-profession', caracteristiques: 'pf-carac',
+      });
       await apiLogged.updatePersonnage(id, data, avant);
       toast('Personnage mis à jour', 'success');
     } else {
@@ -1013,7 +1021,7 @@ const Personnages = {
 
   async confirmDelete(id) {
     if (!confirm('Supprimer ce personnage ?')) return;
-    const p = this.data.find(x => x.id === id);
+    const p = this.tous.find(x => Number(x.id) === Number(id));
     const label = p ? [p.prenom, p.nom].filter(Boolean).join(' ') : `Personnage #${id}`;
     await apiLogged.deletePersonnage(id, label);
     toast('Personnage supprimé', 'info');
@@ -1040,7 +1048,10 @@ const Parcours = {
 
   async choisir(id) {
     this.id = Number(id);
-    this.d = await api.get(`parcours&id=${this.id}`);
+    const d = await api.get(`parcours&id=${this.id}`);
+    // Un autre personnage choisi entre-temps : sa réponse est la bonne
+    if (this.id !== Number(id)) return;
+    this.d = d;
     this.rendre();
   },
 
@@ -1065,11 +1076,11 @@ const Parcours = {
       ])}
       ${(d.absents || []).length ? `<section class="an-carte"><div class="an-entete"><h2 class="an-titre">Absent des grandes scènes</h2><span class="an-note">${d.absents.length} scène(s)</span></div>
         <p class="an-note">Un repas, une fête, une réunion, ou au moins quatre personnages qui parlent, sans ${esc(p.nom)}, et sans que le texte dise qu'il manque. Souvent voulu ; parfois un oubli que le spectateur remarquera.</p>
-        <ul class="ec-liste">${d.absents.map(a => `<li><span><strong>${esc(a.code)}</strong> · <span class="vo-brut">${esc(a.slug)}</span></span><span class="an-note">${a.parlent} personnages${a.groupe ? ' · scène de groupe' : ''}</span></li>`).join('')}</ul></section>` : ''}
+        <ul class="ec-liste">${d.absents.map(a => `<li><span><strong>${esc(a.code)}</strong>${lieuScene(a.slug) ? ` · <span class="vo-brut">${esc(lieuScene(a.slug))}</span>` : ''}</span><span class="an-note">${a.parlent} personnages${a.groupe ? ' · scène de groupe' : ''}</span></li>`).join('')}</ul></section>` : ''}
       ${d.alertes.length ? `<section class="an-carte"><h2 class="an-titre">À vérifier</h2><ul class="ec-liste">${d.alertes.map(a => `<li class="ec-orange"><span><strong>${esc(a.code)}</strong> · ${esc(a.texte)}</span></li>`).join('')}</ul></section>` : ''}
       <section class="an-carte">
         <h2 class="an-titre">Épisode par épisode</h2>
-        <p class="an-note">Ses répliques, ses moments décisifs (fiche), ses états (Personnages → États) et l'âge qu'il dit avoir ou qu'on lui donne dans les dialogues${p.naissance ? ', comparé à sa date de naissance et à la date de l\'épisode' : ''}.${this.tout ? '' : ' Seuls les épisodes où il se passe quelque chose sont montrés.'}</p>
+        <p class="an-note">Ses répliques, ses moments décisifs (fiche), ses états (Personnages → États) et l'âge qu'il dit avoir ou qu'on lui donne dans les dialogues${p.naissance ? ', comparé à sa date de naissance et à la date de l\'épisode' : ''}.${this.tout ? '' : ' Ici, seulement les épisodes où il se passe quelque chose.'}</p>
         ${liste.length ? `<ol class="parcours-liste">${liste.map(e => `<li class="${alertesParEp.has(e.id) ? 'alerte' : ''}">
           <span class="parcours-code">${esc(e.code)}</span>
           <div><strong>${esc(e.titre || 'Sans titre')}</strong>${e.date ? ` <span class="an-note">${esc(new Date(e.date + 'T12:00:00').toLocaleDateString('fr-FR'))}</span>` : ''}
@@ -1131,11 +1142,11 @@ const Aveugle = {
     this.rendre();
   },
 
-  _garder() {
+  async _garder() {
     const bon = this.reponses.filter(r => r.bon).length;
     try {
-      const avant = JSON.parse(Ecriture.notes?.aveugle || '[]');
-      const liste = [...(Array.isArray(avant) ? avant : []), { date: new Date().toISOString().slice(0, 10), score: bon, sur: this.reponses.length }].slice(-30);
+      const avant = JSON.parse((await api.get('analyse_notes&cle=aveugle'))?.valeur || '[]');
+      const liste = [...(Array.isArray(avant) ? avant : []), { date: jourLocal(), score: bon, sur: this.reponses.length }].slice(-30);
       api.put('analyse_notes', { cle: 'aveugle', valeur: JSON.stringify(liste) }).catch(() => {});
       if (Ecriture.notes) Ecriture.notes.aveugle = JSON.stringify(liste);
     } catch (e) { /* l'historique n'est qu'un plus */ }
@@ -1148,6 +1159,7 @@ const Aveugle = {
     const liste = [...confusions.entries()].sort((a, b) => b[1] - a[1]);
     let historique = [];
     try { historique = JSON.parse(Ecriture.notes?.aveugle || '[]'); } catch (e) { /* rien */ }
+    historique = (Array.isArray(historique) ? historique : []).filter(h => Number.isFinite(h?.score) && Number.isFinite(h?.sur));
     return `<section class="an-carte">
       <h2 class="an-titre">${bon} sur ${this.reponses.length}</h2>
       <p class="an-note">${bon === this.reponses.length ? 'Tu reconnais chaque voix : elles sont bien distinctes.' : bon >= this.reponses.length * 0.7 ? 'Les voix se reconnaissent bien, avec quelques hésitations.' : 'Plusieurs voix se ressemblent : relis ces personnages côte à côte (Analyse → Voix).'}</p>
@@ -1159,7 +1171,7 @@ const Aveugle = {
 };
 
 document.addEventListener('keydown', e => {
-  if (!document.querySelector('.aveugle') || e.metaKey || e.ctrlKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
+  if (!document.querySelector('.tab.active .aveugle') || modal.ouverte() || e.metaKey || e.ctrlKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
   const n = Number(e.key);
   if (n >= 1 && n <= (Aveugle.d?.personnages.length || 0)) { e.preventDefault(); Aveugle.repondre(Aveugle.d.personnages[n - 1].id); }
 });

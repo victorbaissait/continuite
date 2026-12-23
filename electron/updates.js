@@ -90,7 +90,7 @@ function parseSums(text) {
 }
 
 /** Une adresse de téléchargement du dépôt (pas d'ailleurs) */
-const okDownload = (url, prefix = DOWNLOAD_PREFIX) => typeof url === 'string' && url.startsWith(prefix) && !/[\s#?]|\.\.\//.test(url.slice(prefix.length));
+const okDownload = (url, prefix = DOWNLOAD_PREFIX) => typeof url === 'string' && url.startsWith(prefix) && !/[\s#?\\]|\.\.\/|%2e|%2f|%5c/i.test(url.slice(prefix.length));
 const okPage = (url, prefix = PAGE_PREFIX) => typeof url === 'string' && url.startsWith(prefix) && /^[\w./%-]*$/.test(url.slice(prefix.length));
 
 /** Ce qu'on garde de la réponse de GitHub (petit, sans le texte des nouveautés en entier) */
@@ -213,20 +213,22 @@ async function download({ fetchImpl = globalThis.fetch, release, sys = {}, dir, 
   const part = target + '.part';
   const hash = crypto.createHash('sha256');
   let received = 0;
+  let out = null;
   try {
     const r = await fetchImpl(asset.url, { redirect: 'follow', credentials: 'omit', signal });
     if (!r.ok || !r.body) throw new Error(`le serveur répond ${r.status}`);
     const total = Number(r.headers.get('content-length')) || asset.size || 0;
     if (total > MAX_SIZE) throw new Error('fichier trop gros');
-    const out = fs.createWriteStream(part);
+    out = fs.createWriteStream(part);
     const done = new Promise((resolve, reject) => { out.on('finish', resolve); out.on('error', reject); });
+    done.catch(() => {}); // lu plus bas
     let last = 0;
     for await (const chunk of r.body) {
       const buf = Buffer.from(chunk);
       received += buf.length;
       if (received > MAX_SIZE) throw new Error('fichier trop gros');
       hash.update(buf);
-      if (!out.write(buf)) await new Promise((res) => out.once('drain', res));
+      if (!out.write(buf)) await Promise.race([new Promise((res) => out.once('drain', res)), done]); // disque plein : « drain » ne viendrait jamais
       const t = Date.now();
       if (t - last > 120) { last = t; onProgress(received, total); }
     }
@@ -234,7 +236,9 @@ async function download({ fetchImpl = globalThis.fetch, release, sys = {}, dir, 
     await done;
     onProgress(received, total || received);
   } catch (err) {
+    if (out) out.destroy();
     try { fs.unlinkSync(part); } catch { /* rien */ }
+    if (err && err.code === 'ENOSPC') return { ok: false, error: 'Le disque est plein : libère un peu de place, puis réessaie.' };
     if (signal && signal.aborted) return { ok: false, error: 'Téléchargement arrêté.', aborted: true };
     return { ok: false, error: 'Téléchargement impossible : ' + (err && err.message ? err.message : 'erreur') + '. Vérifie la connexion à internet.' };
   }

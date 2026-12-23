@@ -15,7 +15,10 @@ const Lecteurs = {
   },
 
   async loadDetail() {
-    this.detail = this.selectedId ? await api.get(`lecteurs/${this.selectedId}`) : null;
+    const id = this.selectedId;
+    const detail = id ? await api.get(`lecteurs/${id}`) : null;
+    // Un autre lecteur choisi entre-temps : sa fiche est la bonne
+    if (id === this.selectedId) this.detail = detail;
   },
 
   esc(value) {
@@ -64,11 +67,33 @@ const Lecteurs = {
         <tbody>${d.episodes.map(e => { const m = d.moyennes[e.id]; return `<tr><th scope="row" title="${this.esc(e.titre)}">${this.esc(e.code)}</th>${lecteurs.map(l => cellule(l, e)).join('')}<td>${m ? `<strong>${m.moyenne}</strong> <span class="lecteur-muted">(${m.n}${m.n > 1 && m.ecart >= 4 ? `, avis partagés` : ''})</span>` : '—'}</td></tr>`; }).join('')}</tbody></table></div>
       </article>
       <article class="lecteur-panel"><h2>À relancer</h2>
-        ${d.relances.length ? `<ul class="ec-liste">${d.relances.map(r => `<li><span><strong>${this.esc(nom(r.lecteur))}</strong> · ${this.esc(ep(r.episode)?.code || '')} ${this.esc(ep(r.episode)?.titre || '')}</span><span class="lecteur-muted">envoyé il y a ${r.jours} jours</span></li>`).join('')}</ul>` : '<p class="lecteur-muted">Personne à relancer : tous ont répondu, ou leur envoi a moins de deux semaines.</p>'}
+        ${d.relances.length ? `<ul class="ec-liste">${d.relances.map(r => `<li><span><strong>${this.esc(nom(r.lecteur))}</strong> · ${this.esc(ep(r.episode)?.code || '')} ${this.esc(ep(r.episode)?.titre || '')}</span><span class="lecteur-muted">envoyé il y a ${accorder(r.jours, 'jours')}</span></li>`).join('')}</ul>` : '<p class="lecteur-muted">Personne à relancer : tous ont répondu, ou leur envoi a moins de deux semaines.</p>'}
       </article>`;
   },
 
+  // Un commentaire commencé et pas encore enregistré attend son lecteur : il ne passe ni à la trappe, ni chez un autre
+  _entames: new Map(),
+  _affiche: null,
+
+  _champsEntames() {
+    return [...document.querySelectorAll('#tab-lecteurs form')].flatMap(f => {
+      const qui = f.classList.contains('lecteur-create-form') ? 'nouveau' : String(this._affiche);
+      return [...f.querySelectorAll('input:not([type=checkbox]), textarea, select')].map(c => [`${qui}|${f.getAttribute('onsubmit') || f.getAttribute('onchange')}|${c.name}`, c]);
+    });
+  },
+
   render() {
+    for (const [cle, c] of this._champsEntames()) { if (Saisie._entame(c)) this._entames.set(cle, c.value); else this._entames.delete(cle); }
+    this._dessiner();
+    this._affiche = this.detail?.id ?? null;
+    for (const [cle, c] of this._champsEntames()) if (this._entames.has(cle)) { const v = this._entames.get(cle); if (c.tagName !== 'SELECT' || [...c.options].some(o => o.value === v)) c.value = v; }
+  },
+
+  _oublierEntames(qui) {
+    for (const cle of [...this._entames.keys()]) if (cle.startsWith(`${qui}|`)) this._entames.delete(cle);
+  },
+
+  _dessiner() {
     const tab = document.getElementById('tab-lecteurs');
     if (!tab) return;
     const bascule = `<div class="an-ligne vues-onglet" role="group" aria-label="Vue"><button type="button" class="an-choix ${this.ensembleOuvert ? '' : 'actif'}" aria-pressed="${!this.ensembleOuvert}" onclick="Lecteurs.basculerEnsemble(false)">Par lecteur</button><button type="button" class="an-choix ${this.ensembleOuvert ? 'actif' : ''}" aria-pressed="${this.ensembleOuvert}" onclick="Lecteurs.basculerEnsemble(true)">Vue d'ensemble</button></div>`;
@@ -103,7 +128,7 @@ const Lecteurs = {
       <div class="lecteurs-panels">
         <article class="lecteur-panel lecteur-general"><h2>Retour général</h2><form class="lecteur-general-form" onsubmit="Lecteurs.saveGeneral(event)"><label>Note générale <input name="note_generale" type="number" min="0" max="10" step="0.5" value="${l.note_generale ?? ''}" placeholder="/10"></label><label class="full">Commentaire général<textarea name="commentaire_general" placeholder="Impression globale de la lecture…">${this.esc(l.commentaire_general)}</textarea></label><button class="btn btn-primary btn-sm">Enregistrer le retour général</button></form>${this.renderCritiques(l.critiques_generales, 'general')}</article>
         ${this.renderEnvoi(l)}
-        <article class="lecteur-panel"><h2>Épisodes envoyés <span>${l.episodes.length}</span></h2>${remaining.length ? `<form class="episode-send-form" onsubmit="Lecteurs.sendEpisode(event)"><select name="episode_id" required><option value="">Choisir un épisode…</option>${remaining.map(ep => `<option value="${ep.id}">${this.esc(this.episodeLabel(ep))}</option>`).join('')}</select><input type="date" name="envoye_le" value="${new Date().toISOString().slice(0,10)}"><button class="btn btn-secondary btn-sm">Ajouter</button></form>` : '<p class="lecteur-muted">Tous les épisodes existants ont été ajoutés.</p>'}<div class="lecture-episodes">${l.episodes.length ? l.episodes.map(ep => this.renderEpisode(ep)).join('') : '<p class="lecteur-muted">Aucun épisode n’a encore été envoyé.</p>'}</div></article>
+        <article class="lecteur-panel"><h2>Épisodes envoyés <span>${l.episodes.length}</span></h2>${remaining.length ? `<form class="episode-send-form" onsubmit="Lecteurs.sendEpisode(event)"><select name="episode_id" required><option value="">Choisir un épisode…</option>${remaining.map(ep => `<option value="${ep.id}">${this.esc(this.episodeLabel(ep))}</option>`).join('')}</select><input type="date" name="envoye_le" value="${jourLocal()}"><button class="btn btn-secondary btn-sm">Ajouter</button></form>` : '<p class="lecteur-muted">Tous les épisodes existants ont été ajoutés.</p>'}<div class="lecture-episodes">${l.episodes.length ? l.episodes.map(ep => this.renderEpisode(ep)).join('') : '<p class="lecteur-muted">Aucun épisode n’a encore été envoyé.</p>'}</div></article>
       </div>`;
   },
 
@@ -116,7 +141,7 @@ const Lecteurs = {
     return `<div class="critiques"><h3>Critiques par critère</h3>${critiques.length ? `<div class="critique-list">${critiques.map(c => `<div class="critique ${this.esc(c.tonalite)}"><span>${this.esc(c.critere)}</span><b>${this.esc(this.toneLabel(c.tonalite))}</b>${c.commentaire ? `<p>${this.esc(c.commentaire)}</p>` : ''}<button title="Supprimer" onclick="Lecteurs.deleteCritique('${scope}', ${c.id}${episodeId ? `, ${episodeId}` : ''})">×</button></div>`).join('')}</div>` : ''}<form class="critique-form" onsubmit="Lecteurs.addCritique(event, '${scope}'${episodeId ? `, ${episodeId}` : ''})"><select name="critere"><option>Personnages</option><option>Histoire</option><option>Dialogues</option><option>Rythme</option><option>Humour</option><option>Émotion</option><option>Mise en scène</option><option>Autre</option></select><select name="tonalite"><option value="positif">Positif</option><option value="neutre" selected>Neutre</option><option value="negatif">Négatif</option></select><input name="commentaire" placeholder="Précision (optionnelle)"><button class="btn btn-ghost btn-sm">+ Critère</button></form></div>`;
   },
 
-  async select(id) { this.selectedId = id; this.creating = false; await this.loadDetail(); this.render(); },
+  async select(id) { this.selectedId = id; this.creating = false; await this.loadDetail(); if (this.selectedId === id) this.render(); },
   // ─── Envoyer à ce lecteur : un seul PDF des scripts choisis, et l'envoi noté pour chacun ───
 
   envoiChoisis: new Set(),
@@ -153,9 +178,9 @@ const Lecteurs = {
     const sansScript = [];
     for (const id of ids) {
       const ep = await api.get(`episodes/${id}`);
-      const titre = this.episodeLabel(ep);
-      if (!String(ep.texte_episode || '').trim()) { sansScript.push(titre); continue; }
-      const lignes = Ecriture.classerLignes(ep.texte_episode);
+      const titre = `${Ecriture._codeDit({ sa: ep.saison_numero, n: ep.numero_episode })}${ep.titre ? ` — ${ep.titre}` : ''}`;
+      if (!String(ep.texte_episode || '').trim()) { sansScript.push(this.episodeLabel(ep)); continue; }
+      const lignes = Ecriture.lignesImprimees(ep.texte_episode);
       // Chaque envoi fige une version en couleur : on verra ensuite ce qui a changé depuis que ce lecteur l'a reçu
       await Ecriture.figerRevisionEpisode(Number(ep.id), ep.texte_episode, `Envoyé à ${this.detail.nom}`).catch(() => {});
       sections.push(Ecriture.htmlScript(titre, lignes));
@@ -163,15 +188,18 @@ const Lecteurs = {
     }
     if (!sections.length) { toast('Aucun de ces épisodes n\'a de script.', 'info'); return; }
     const nomProjet = (typeof Projets !== 'undefined' && Projets.actuel?.()?.nom) || 'Lecture';
+    const combien = Roman.traduire(accorder(sections.length, 'épisodes'));
     // Le filigrane : celui de la mise en page, et le nom du lecteur si on l'a demandé
+    // Relue dans le projet : sans ça, un PDF pouvait partir sans « Confidentiel » si l'onglet Écriture n'avait pas été ouvert
+    if (!Object.keys(Ecriture.notes || {}).length) await Ecriture.relireNotes();
     const mep = typeof MiseEnPage !== 'undefined' ? MiseEnPage.lire() : {};
     const filigrane = mep.filigrane_lecteur ? `${mep.filigrane || 'Confidentiel'} · ${this.detail.nom}` : (mep.filigrane || '');
     if (format === 'lecture') {
       // Un seul fichier, enregistré là où on veut, à envoyer par mail ou à mettre sur une liseuse
-      const html = Ecriture.documentLecture(nomProjet, lecture, `${lecture.length} épisode(s) · pour ${this.detail.nom} · ${new Date().toLocaleDateString('fr-FR', { dateStyle: 'long' })}`, filigrane);
+      const html = Ecriture.documentLecture(nomProjet, lecture, `${combien} · pour ${this.detail.nom} · ${new Date().toLocaleDateString('fr-FR', { dateStyle: 'long' })}`, filigrane);
       const lien = document.createElement('a');
       lien.href = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
-      lien.download = `${nomProjet} - ${lecture.length === 1 ? lecture[0].titre : `${lecture.length} épisodes`}.html`.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 150);
+      lien.download = `${nomProjet} - ${lecture.length === 1 ? lecture[0].titre : combien}.html`.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 150);
       document.body.appendChild(lien);
       lien.click();
       lien.remove();
@@ -179,17 +207,17 @@ const Lecteurs = {
     } else {
       const page = window.open('', '_blank');
       if (!page) { toast('Autorise les fenêtres pour imprimer.', 'info'); return; }
-      page.document.write(Ecriture.documentScript(`${this.detail.nom} - ${sections.length} épisode(s)`, sections, filigrane));
+      page.document.write(Ecriture.documentScript(`${this.detail.nom} - ${combien}`, sections, filigrane));
       page.document.close();
       page.print?.();
     }
     // L'envoi est noté pour chaque épisode qui avait un script (et pas deux fois)
     const deja = new Set(this.detail.episodes.map(e => Number(e.episode_id)));
-    const aujourdhui = new Date().toISOString().slice(0, 10);
+    const aujourdhui = jourLocal();
     for (const id of ids) {
       const ep = this.episodes.find(e => Number(e.id) === id);
       if (deja.has(id) || sansScript.includes(this.episodeLabel(ep))) continue;
-      await api.post(`lecteurs/${this.selectedId}/episodes`, { episode_id: id, envoye_le: aujourdhui });
+      await api.post(`lecteurs/${this.detail.id}/episodes`, { episode_id: id, envoye_le: aujourdhui });
     }
     this.envoiChoisis = new Set();
     await this.refresh();
@@ -197,18 +225,19 @@ const Lecteurs = {
   },
 
   async refresh() { DataStore.invalidate('lecteurs'); this.list = await api.get('lecteurs'); await this.loadDetail(); this.render(); },
-  async create(event) { event.preventDefault(); const f = event.currentTarget; const data = { nom: f.nom.value, telephone: f.telephone.value, email: f.email.value, priorite: f.priorite.value }; const r = await api.post('lecteurs', data); this.selectedId = r.id; this.creating = false; await this.refresh(); toast('Lecteur ajouté', 'success'); },
-  async saveIdentity(event) { event.preventDefault(); const f = event.currentTarget; await api.put(`lecteurs/${this.selectedId}`, { ...this.detail, nom: f.nom.value, telephone: f.telephone.value, email: f.email.value, priorite: f.priorite.value }); await this.refresh(); toast('Lecteur enregistré', 'success'); },
+
+  async create(event) { event.preventDefault(); const f = event.currentTarget; const data = { nom: f.nom.value, telephone: f.telephone.value, email: f.email.value, priorite: f.priorite.value }; const r = await api.post('lecteurs', data); f.reset(); this._oublierEntames('nouveau'); this.selectedId = r.id; this.creating = false; await this.refresh(); toast('Lecteur ajouté', 'success'); },
+  async saveIdentity(event) { event.preventDefault(); const f = event.currentTarget; await api.put(`lecteurs/${this.detail.id}`, { ...this.detail, nom: f.nom.value, telephone: f.telephone.value, email: f.email.value, priorite: f.priorite.value }); await this.refresh(); toast('Lecteur enregistré', 'success'); },
   startDrag(event, id) { this.draggedId = Number(id); event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', String(id)); event.currentTarget.classList.add('is-dragging'); },
   dragOver(event, id) { if (!this.draggedId || this.draggedId === Number(id)) return; event.preventDefault(); event.dataTransfer.dropEffect = 'move'; event.currentTarget.classList.add('is-drop-target'); },
   dragLeave(event) { event.currentTarget.classList.remove('is-drop-target'); },
   endDrag(event) { this.draggedId = null; event.currentTarget.classList.remove('is-dragging'); document.querySelectorAll('.lecteur-item.is-drop-target').forEach(el => el.classList.remove('is-drop-target')); },
   async drop(event, targetId) { event.preventDefault(); const sourceId = this.draggedId || Number(event.dataTransfer.getData('text/plain')); if (!sourceId || sourceId === Number(targetId)) return; const sourceIndex = this.list.findIndex(l => Number(l.id) === Number(sourceId)); const targetIndex = this.list.findIndex(l => Number(l.id) === Number(targetId)); if (sourceIndex < 0 || targetIndex < 0) return; const [moved] = this.list.splice(sourceIndex, 1); this.list.splice(targetIndex, 0, moved); await api.put('lecteurs/ordre', { ids: this.list.map(l => l.id) }); this.render(); },
-  async saveGeneral(event) { event.preventDefault(); const f = event.currentTarget; await api.put(`lecteurs/${this.selectedId}`, { ...this.detail, note_generale: f.note_generale.value, commentaire_general: f.commentaire_general.value }); await this.refresh(); toast('Retour général enregistré', 'success'); },
-  async deletePerson() { if (!confirm(`Supprimer ${this.detail.nom} et tous ses retours ?`)) return; await api.delete(`lecteurs/${this.selectedId}`); this.selectedId = null; await this.init(); toast('Lecteur supprimé', 'info'); },
-  async sendEpisode(event) { event.preventDefault(); const f = event.currentTarget; await api.post(`lecteurs/${this.selectedId}/episodes`, { episode_id: f.episode_id.value, envoye_le: f.envoye_le.value }); await this.refresh(); toast('Épisode ajouté', 'success'); },
-  async saveEpisode(event, episodeId) { const f = event.currentTarget; await api.put(`lecteurs/${this.selectedId}/episodes/${episodeId}`, { envoye_le: f.envoye_le.value, note: f.note.value, commentaire: f.commentaire.value }); DataStore.invalidate('lecteurs'); toast('Retour épisode enregistré', 'success'); },
-  async removeEpisode(episodeId) { if (!confirm('Retirer cet épisode de la liste envoyée ?')) return; await api.delete(`lecteurs/${this.selectedId}/episodes/${episodeId}`); await this.refresh(); },
-  async addCritique(event, scope, episodeId = null) { event.preventDefault(); const f = event.currentTarget; const path = scope === 'general' ? `lecteurs/${this.selectedId}/critiques` : `lecteurs/${this.selectedId}/episodes/${episodeId}/critiques`; await api.post(path, { critere: f.critere.value, tonalite: f.tonalite.value, commentaire: f.commentaire.value }); await this.refresh(); },
-  async deleteCritique(scope, critiqueId, episodeId = null) { const path = scope === 'general' ? `lecteurs/${this.selectedId}/critiques/${critiqueId}` : `lecteurs/${this.selectedId}/episodes/${episodeId}/critiques/${critiqueId}`; await api.delete(path); await this.refresh(); },
+  async saveGeneral(event) { event.preventDefault(); const f = event.currentTarget; await api.put(`lecteurs/${this.detail.id}`, { ...this.detail, note_generale: f.note_generale.value, commentaire_general: f.commentaire_general.value }); await this.refresh(); toast('Retour général enregistré', 'success'); },
+  async deletePerson() { if (!confirm(`Supprimer ${this.detail.nom} et tous ses retours ?`)) return; await api.delete(`lecteurs/${this.detail.id}`); this._oublierEntames(this.detail.id); this._affiche = null; this.selectedId = null; await this.init(); toast('Lecteur supprimé', 'info'); },
+  async sendEpisode(event) { event.preventDefault(); const f = event.currentTarget; await api.post(`lecteurs/${this.detail.id}/episodes`, { episode_id: f.episode_id.value, envoye_le: f.envoye_le.value }); f.reset(); await this.refresh(); toast('Épisode ajouté', 'success'); },
+  async saveEpisode(event, episodeId) { const f = event.currentTarget; await api.put(`lecteurs/${this.detail.id}/episodes/${episodeId}`, { envoye_le: f.envoye_le.value, note: f.note.value, commentaire: f.commentaire.value }); const vu = this.detail?.episodes?.find(e => Number(e.episode_id) === Number(episodeId)); if (vu) Object.assign(vu, { envoye_le: f.envoye_le.value, note: f.note.value === '' ? null : Number(f.note.value), commentaire: f.commentaire.value }); DataStore.invalidate('lecteurs'); toast('Retour enregistré', 'success'); },
+  async removeEpisode(episodeId) { if (!confirm('Retirer cet épisode de la liste envoyée ?')) return; await api.delete(`lecteurs/${this.detail.id}/episodes/${episodeId}`); await this.refresh(); },
+  async addCritique(event, scope, episodeId = null) { event.preventDefault(); const f = event.currentTarget; const path = scope === 'general' ? `lecteurs/${this.detail.id}/critiques` : `lecteurs/${this.detail.id}/episodes/${episodeId}/critiques`; await api.post(path, { critere: f.critere.value, tonalite: f.tonalite.value, commentaire: f.commentaire.value }); f.reset(); await this.refresh(); },
+  async deleteCritique(scope, critiqueId, episodeId = null) { const path = scope === 'general' ? `lecteurs/${this.detail.id}/critiques/${critiqueId}` : `lecteurs/${this.detail.id}/episodes/${episodeId}/critiques/${critiqueId}`; await api.delete(path); await this.refresh(); },
 };

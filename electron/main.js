@@ -9,7 +9,7 @@
  *
  * Le nom de l'app et celui de son dossier de données se règlent dans package.json (productName, dossierDonnees).
  */
-const { app, BrowserWindow, Menu, dialog, ipcMain, powerMonitor, safeStorage, session, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, powerMonitor, safeStorage, screen, session, shell, systemPreferences } = require('electron');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
@@ -19,6 +19,7 @@ const sauvegarde = require('./sauvegarde');
 const verrou = require('./verrou');
 const { Surveillance } = require('./surveillance');
 const { LectureReseau } = require('./lecture-reseau');
+const { ecrireSur, lireJson, ecrireJson } = require('./fichiers');
 const lectureReseau = new LectureReseau();
 const pkg = require('../package.json');
 
@@ -40,6 +41,23 @@ const ANCIEN_DOSSIER = '/Applications/MAMP/htdocs/lemenu/data';
 const trace = t => { if (process.env.APP_TRACE) fs.appendFileSync(process.env.APP_TRACE, `${new Date().toISOString()} ${t}\n`); };
 // Pendant un essai automatique, rien ne s'ouvre dans le navigateur de l'utilisateur
 const ESSAI = Boolean(process.env.APP_SINGE || process.env.APP_SELFTEST);
+// Et rien n'apparaît à l'écran : ni fenêtre, ni icône dans le Dock, ni question (APP_ESSAI_VISIBLE=1 pour regarder)
+const DISCRET = ESSAI && !process.env.APP_ESSAI_VISIBLE;
+if (DISCRET) {
+  if (process.platform === 'darwin') app.setActivationPolicy('prohibited');
+  dialog.showErrorBox = (titre, texte) => console.error(`[boîte] ${titre} : ${texte}`);
+  dialog.showMessageBox = async (...a) => { const o = a[a.length - 1] || {}; console.error(`[question] ${o.message || ''}`); return { response: o.cancelId ?? 0, checkboxChecked: false }; };
+  dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] });
+  dialog.showSaveDialog = async () => ({ canceled: true, filePath: '' });
+}
+const montrer = f => { if (f.isDestroyed()) return; f.setOpacity(1); if (!DISCRET) f.show(); };
+const cacher = f => {
+  if (f.isDestroyed()) return;
+  // Transparente tout de suite : une fenêtre en plein écran met une seconde à en sortir avant de pouvoir se cacher
+  f.setOpacity(0);
+  if (f.isFullScreen()) { f.once('leave-full-screen', () => { if (!f.isDestroyed()) f.hide(); }); f.setFullScreen(false); } else f.hide();
+};
+const devant = f => { if (DISCRET) return; if (f.isMinimized()) f.restore(); f.focus(); };
 let server = null;
 // La fenêtre principale (menus, mises à jour, sauvegarde), et toutes les fenêtres de l'app
 let win = null;
@@ -60,10 +78,10 @@ function chemins() {
 }
 
 function lireConfig(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return {}; }
+  return lireJson(file);
 }
 function ecrireConfig(file, config) {
-  try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(config, null, 2)); } catch { /* rien */ }
+  try { ecrireJson(file, config); } catch { /* disque plein : l'ancien fichier reste */ }
 }
 
 // Premier lancement sans données : reprendre la série de MAMP, si elle est là (copie : l'original ne bouge pas)
@@ -104,7 +122,7 @@ function ouvrirInvite(parent, message, defaut, type, rappel) {
   invite.on('closed', () => { ipcMain.off('bureau:prompt-reponse', surReponse); repondre(null); });
   invite.webContents.on('will-navigate', e => e.preventDefault());
   invite.loadFile(path.join(__dirname, 'prompt.html'), { query: { m: String(message).slice(0, 500), d: String(defaut).slice(0, 2000), t: type || '' } });
-  invite.once('ready-to-show', () => invite.show());
+  invite.once('ready-to-show', () => montrer(invite));
 }
 
 const demanderMotDePasse = (parent, message) => new Promise(r => ouvrirInvite(parent, message, '', 'motdepasse', r));
@@ -123,6 +141,28 @@ function commande(nom, valeur) {
   if (cible && !cible.isDestroyed()) cible.webContents.send('bureau:commande', nom, valeur ?? null);
 }
 
+// Les menus parlent comme le projet de la fenêtre qui a la main : « Nouveau chapitre », « Rechercher dans le roman »
+const MOTS_MENUS = { nouveau: 'Nouvel épisode', rechercher: 'Rechercher dans la série', dans: 'dans la série' };
+const motsFenetres = new WeakMap();
+let motsMontres = MOTS_MENUS;
+function motsMenus() {
+  const active = BrowserWindow.getFocusedWindow();
+  const f = active && fenetres.has(active) ? active : win;
+  return (f && !f.isDestroyed() && motsFenetres.get(f.webContents)) || MOTS_MENUS;
+}
+function accorderMenus() {
+  const mots = motsMenus();
+  if (Object.keys(MOTS_MENUS).some(k => mots[k] !== motsMontres[k])) menu();
+}
+ipcMain.on('bureau:menus', (event, nouveau, rechercher, dans) => {
+  if (!estFenetreApp(event.sender)) return;
+  const recus = { nouveau, rechercher, dans };
+  motsFenetres.set(event.sender, Object.fromEntries(Object.entries(MOTS_MENUS).map(([k, defaut]) => [k, /^\p{L}[\p{L} '’]{2,58}$/u.test(recus[k]) ? recus[k] : defaut])));
+  // Les mots d'un projet viennent peut-être de changer : le dossier surveillé les relira
+  motsProjets.clear();
+  accorderMenus();
+});
+
 // Les raccourcis qu'on peut changer (Config → App de bureau → Raccourcis clavier), avec ceux d'origine
 const RACCOURCIS = [
   ['reglages', 'Réglages', 'CmdOrCtrl+,'], ['nouvel-episode', 'Nouvel épisode', 'CmdOrCtrl+N'], ['ouvrir', 'Ouvrir un projet partagé', 'CmdOrCtrl+O'],
@@ -130,7 +170,9 @@ const RACCOURCIS = [
   ['sauvegarder', 'Sauvegarder tous les projets', ''], ['recherche', 'Rechercher dans la série', 'CmdOrCtrl+F'], ['palette', 'Aller à… (palette)', 'CmdOrCtrl+K'],
   ['concentration', 'Mode concentration', 'CmdOrCtrl+Shift+F'],
 ];
-const TOUCHE_VALIDE = /^(?:(?:CmdOrCtrl|Alt|Shift|Ctrl|Cmd|Super)\+){0,3}(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|[,.;/\-=[\]']|Up|Down|Left|Right|Space|Tab|Backspace|Delete|Enter)$/;
+const TOUCHE_VALIDE = /^(?=.*(?:CmdOrCtrl|Ctrl|Cmd|Super)\+|(?:.*\+)?F\d)(?:(?:CmdOrCtrl|Alt|Shift|Ctrl|Cmd|Super)\+){0,3}(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|[,.;/\-=[\]']|Up|Down|Left|Right|Space|Tab|Backspace|Delete|Enter)$/;
+// Copier, coller, annuler, quitter… : ces touches servent partout, un raccourci qui les prend rendrait l'écriture impossible
+const TOUCHES_RESERVEES = new Set(['A', 'C', 'V', 'X', 'Z', 'Q', 'W', 'H', 'M', 'Shift+Z', 'Shift+V'].map(k => `CmdOrCtrl+${k}`));
 function raccourcisChoisis() {
   const c = lireConfig(chemins().configFile).raccourcis;
   return c && typeof c === 'object' && !Array.isArray(c) ? c : {};
@@ -149,6 +191,7 @@ const DOC = 'https://github.com/victorbaissait/continuite/blob/main/docs/GUIDE.m
 function menu() {
   const mac = process.platform === 'darwin';
   const prefsMaj = majs.cleanPrefs(lireConfig(chemins().configFile).updates);
+  motsMontres = motsMenus();
   const maj = [
     { label: 'Rechercher les mises à jour…', click: () => verifierMaj(true) },
     { label: 'Prévenir quand une version sort', type: 'checkbox', checked: prefsMaj.auto, click: item => reglerMaj({ auto: item.checked }) },
@@ -165,12 +208,12 @@ function menu() {
       { role: 'quit', label: `Quitter ${APP_NAME}` },
     ] }] : []),
     { label: 'Fichier', submenu: [
-      { label: 'Nouvel épisode', accelerator: touche('nouvel-episode', 'CmdOrCtrl+N'), click: () => commande('nouvel-episode') },
+      { label: motsMontres.nouveau, accelerator: touche('nouvel-episode', 'CmdOrCtrl+N'), click: () => commande('nouvel-episode') },
       { label: 'Ouvrir un projet partagé…', accelerator: touche('ouvrir', 'CmdOrCtrl+O'), click: choisirFichierProjet },
       { label: 'Nouvelle fenêtre', accelerator: touche('fenetre', 'CmdOrCtrl+Shift+N'), click: () => nouvelleFenetre() },
-      { label: 'Verrouiller', accelerator: touche('verrouiller', 'CmdOrCtrl+L'), enabled: verrou.actif(lireConfig(chemins().configFile).verrou), click: () => verrouiller() },
+      { label: 'Verrouiller', accelerator: touche('verrouiller', 'CmdOrCtrl+L'), enabled: !verrouille && verrou.actif(lireConfig(chemins().configFile).verrou), click: () => verrouiller() },
       { type: 'separator' },
-      { label: 'Enregistrer la page en PDF…', accelerator: touche('pdf', 'CmdOrCtrl+Shift+E'), click: () => pdfDeLaPage(BrowserWindow.getFocusedWindow() || win) },
+      { label: 'Enregistrer la page en PDF…', accelerator: touche('pdf', 'CmdOrCtrl+Shift+E'), enabled: !verrouille, click: () => pdfDeLaPage(BrowserWindow.getFocusedWindow() || win) },
       { label: 'Sauvegarder tous les projets maintenant', accelerator: touche('sauvegarder', ''), click: () => lancerSauvegarde('menu') },
       { type: 'separator' },
       ...(mac ? [{ role: 'close', label: 'Fermer la fenêtre' }] : [{ label: 'Réglages…', accelerator: touche('reglages', 'CmdOrCtrl+,'), click: () => commande('onglet', 'settings') }, { type: 'separator' }, { role: 'quit', label: 'Quitter' }]),
@@ -181,7 +224,7 @@ function menu() {
       { role: 'cut', label: 'Couper' }, { role: 'copy', label: 'Copier' }, { role: 'paste', label: 'Coller' },
       { role: 'pasteAndMatchStyle', label: 'Coller sans la mise en forme' }, { role: 'selectAll', label: 'Tout sélectionner' },
       { type: 'separator' },
-      { label: 'Rechercher dans la série', accelerator: touche('recherche', 'CmdOrCtrl+F'), click: () => commande('recherche') },
+      { label: motsMontres.rechercher, accelerator: touche('recherche', 'CmdOrCtrl+F'), click: () => commande('recherche') },
       { label: 'Aller à… (palette)', accelerator: touche('palette', 'CmdOrCtrl+K'), click: () => commande('palette') },
     ] },
     { label: 'Présentation', submenu: [
@@ -192,8 +235,8 @@ function menu() {
       { type: 'separator' },
       { role: 'resetZoom', label: 'Taille réelle' }, { role: 'zoomIn', label: 'Agrandir' }, { role: 'zoomOut', label: 'Réduire' },
       { type: 'separator' },
-      { role: 'reload', label: 'Recharger' },
-      { role: 'toggleDevTools', label: 'Outils de développement' },
+      { label: 'Recharger', accelerator: 'CmdOrCtrl+R', enabled: !verrouille, click: () => recharger() },
+      { role: 'toggleDevTools', label: 'Outils de développement', enabled: !verrouille },
     ] },
     { role: 'windowMenu', label: 'Fenêtre' },
     { label: 'Aide', role: 'help', submenu: [
@@ -201,8 +244,8 @@ function menu() {
       { label: `Guide de ${APP_NAME}`, click: () => shell.openExternal(DOC) },
       ...(mac ? [] : [{ type: 'separator' }, ...maj]),
       { type: 'separator' },
-      { label: 'Ouvrir le dossier des données', click: () => shell.openPath(chemins().dataDir) },
-      { label: 'Ouvrir le journal de PHP', click: () => shell.openPath(chemins().logFile) },
+      { label: 'Ouvrir le dossier des données', enabled: !verrouille, click: () => shell.openPath(chemins().dataDir) },
+      { label: 'Ouvrir le journal de PHP', enabled: !verrouille, click: () => shell.openPath(chemins().logFile) },
     ] },
   ]));
 }
@@ -228,7 +271,7 @@ function menuContextuel(contents) {
     }
     const choisi = String(p.selectionText || '').trim().replace(/\s+/g, ' ');
     if (choisi && choisi.length <= 80 && estFenetreApp(contents)) {
-      items.push({ type: 'separator' }, { label: `Chercher « ${choisi.length > 30 ? choisi.slice(0, 30) + '…' : choisi} » dans la série`, click: () => commande('chercher', choisi) });
+      items.push({ type: 'separator' }, { label: `Chercher « ${choisi.length > 30 ? choisi.slice(0, 30) + '…' : choisi} » ${(motsFenetres.get(contents) || MOTS_MENUS).dans}`, click: () => commande('chercher', choisi) });
     }
     if (items.length) Menu.buildFromTemplate(items).popup({ window: BrowserWindow.fromWebContents(contents) || undefined });
   });
@@ -244,23 +287,74 @@ app.on('web-contents-created', (_e, contents) => {
 const origine = () => (server ? server.origin : 'http://app.invalid');
 function proteger(contents) {
   contents.setWindowOpenHandler(({ url }) => {
+    if (verrouille) return { action: 'deny' };
     if ((url === 'about:blank' && !ESSAI) || url.startsWith(origine() + '/')) {
-      return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } } };
+      return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, show: !DISCRET, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } } };
     }
     if (/^https?:\/\//.test(url) && !ESSAI) shell.openExternal(url);
     return { action: 'deny' };
   });
   contents.on('will-navigate', (event, url) => {
+    if (verrouille) { event.preventDefault(); return; }
     if (url.startsWith(origine() + '/')) return;
     event.preventDefault();
     if (/^https?:\/\//.test(url) && !ESSAI) shell.openExternal(url);
   });
 }
 
+// La place de la dernière fois, si elle est encore visible : un écran débranché laisserait sinon la fenêtre hors de vue
+function placeVisible(b) {
+  const nombre = v => Number.isFinite(v);
+  if (!b || !nombre(b.width) || !nombre(b.height)) return {};
+  const taille = { width: Math.max(900, Math.min(6000, Math.round(b.width))), height: Math.max(600, Math.min(4000, Math.round(b.height))) };
+  if (!nombre(b.x) || !nombre(b.y)) return taille;
+  const vue = screen.getAllDisplays().some(({ workArea: e }) => b.x + b.width > e.x + 100 && b.x < e.x + e.width - 100 && b.y > e.y - 20 && b.y < e.y + e.height - 60);
+  return vue ? { ...taille, x: Math.round(b.x), y: Math.round(b.y) } : taille;
+}
+
+// ─── Rien de ce qui est tapé ne se perd en fermant, en rechargeant ou en verrouillant ───
+
+// Fait partir ce qui attend dans une fenêtre ; rend ce qui n'a pas pu être gardé (voir viderTout, assets/js/api.js), ou ''
+const VIDER = 'typeof viderTout === "function" ? viderTout() : ""';
+const PAS_GARDE = {
+  serveur: 'Le serveur de l\'app a refusé le dernier enregistrement. En restant, tu peux copier ton texte ou attendre que ça passe.',
+  formulaire: 'Une fiche est commencée et pas enregistrée.',
+  monde: 'Les dernières retouches d\'un monde dessiné ne sont pas enregistrées.',
+};
+async function viderFenetre(f) {
+  if (!f || f.isDestroyed() || !estFenetreApp(f.webContents) || f.webContents.isCrashed()) return '';
+  return Promise.race([f.webContents.executeJavaScript(VIDER).catch(() => ''), new Promise(r => setTimeout(() => r('serveur'), 8000))]);
+}
+async function viderFenetres() {
+  return (await Promise.all([...fenetres].map(viderFenetre))).find(Boolean) || '';
+}
+async function fermerQuandMeme(parent, raison) {
+  if (ESSAI) return true;
+  const { response } = await dialog.showMessageBox(parent && !parent.isDestroyed() ? parent : undefined, {
+    type: 'warning', buttons: ['Rester', 'Fermer quand même'], defaultId: 0, cancelId: 0,
+    message: 'Des modifications ne sont pas enregistrées',
+    detail: PAS_GARDE[raison] || PAS_GARDE.serveur,
+  });
+  return response === 1;
+}
+async function recharger() {
+  const f = BrowserWindow.getFocusedWindow() || win;
+  if (!f || f.isDestroyed() || verrouille) return;
+  const reste = await viderFenetre(f);
+  if (reste && !await fermerQuandMeme(f, reste)) return;
+  if (!f.isDestroyed()) f.webContents.reload();
+}
+
+// La place de la fenêtre, telle qu'elle était avant le plein écran
+function retenirPlace(f) {
+  const fichier = chemins().configFile;
+  if (f && !f.isDestroyed()) ecrireConfig(fichier, { ...lireConfig(fichier), fenetre: f.getNormalBounds() });
+}
+
 function creerFenetre(principale = true) {
   const p = chemins();
   const config = lireConfig(p.configFile);
-  const b = principale ? config.fenetre || {} : {};
+  const b = principale ? placeVisible(config.fenetre) : {};
   // Une fenêtre en plus s'ouvre un peu décalée de celle qui a la main
   const depuis = !principale && BrowserWindow.getFocusedWindow();
   const pos = depuis ? depuis.getBounds() : null;
@@ -268,13 +362,24 @@ function creerFenetre(principale = true) {
     width: b.width || (pos ? pos.width : 1440), height: b.height || (pos ? pos.height : 900),
     x: pos ? pos.x + 40 : b.x, y: pos ? pos.y + 40 : b.y, minWidth: 900, minHeight: 600,
     title: APP_NAME, backgroundColor: '#0a0a0a', show: false,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: true, preload: path.join(__dirname, 'preload.js') },
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: true, backgroundThrottling: !DISCRET, preload: path.join(__dirname, 'preload.js') },
   });
   fenetres.add(f);
-  f.once('ready-to-show', () => f.show());
+  f.once('ready-to-show', () => montrer(f));
   // La page change son titre selon le projet : la fenêtre garde celui de l'app
   f.on('page-title-updated', event => event.preventDefault());
-  if (principale) f.on('close', () => ecrireConfig(p.configFile, { ...lireConfig(p.configFile), fenetre: f.getBounds() }));
+  let videe = false;
+  f.on('close', event => {
+    if (principale) retenirPlace(f);
+    if (videe || quitting || !estFenetreApp(f.webContents)) return;
+    // La fenêtre attend que la dernière phrase soit enregistrée, puis se ferme
+    event.preventDefault();
+    viderFenetre(f).then(async reste => {
+      if (reste && !await fermerQuandMeme(f, reste)) return;
+      videe = true;
+      if (!f.isDestroyed()) f.close();
+    });
+  });
   f.on('closed', () => {
     fenetres.delete(f);
     // La principale fermée, une autre prend sa place
@@ -306,13 +411,22 @@ function fichierPids() { return path.join(app.getPath('userData'), 'php.pids'); 
 function arreterOrphelins(phpPath) {
   let pids = [];
   try { pids = JSON.parse(fs.readFileSync(fichierPids(), 'utf8')); } catch { return; }
+  // Windows : une seule question pour tous les PHP en cours (wmic a disparu des Windows récents)
+  const windows = new Map();
+  if (process.platform === 'win32') {
+    try {
+      const liste = require('node:child_process').execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        'Get-CimInstance Win32_Process -Filter "Name=\'php.exe\'" | ForEach-Object { "$($_.ProcessId)|$($_.ExecutablePath)" }'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+      for (const l of liste.split(/\r?\n/)) { const [pid, ...exe] = l.split('|'); windows.set(Number(pid), exe.join('|')); }
+    } catch { return; }
+  }
   for (const pid of Array.isArray(pids) ? pids : []) {
     if (!Number.isInteger(pid) || pid <= 1) continue;
     // Seulement un PHP de l'app : un numéro réutilisé par un autre programme n'est jamais touché
     let commande = '';
     try {
       commande = process.platform === 'win32'
-        ? require('node:child_process').execFileSync('wmic', ['process', 'where', `ProcessId=${pid}`, 'get', 'ExecutablePath'], { encoding: 'utf8', windowsHide: true })
+        ? windows.get(pid) || ''
         : require('node:child_process').execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' });
     } catch { continue; }
     if (commande.includes(phpPath) || commande.includes(path.basename(path.dirname(phpPath)) + path.sep + path.basename(phpPath))) {
@@ -362,10 +476,27 @@ async function demarrer() {
   server.on('restarted', noterPids);
   // Même port d'un lancement à l'autre : l'adresse ne change pas et l'interface garde ses préférences
   ecrireConfig(p.configFile, { ...lireConfig(p.configFile), port: server.port });
-  // Ni caméra, ni micro, ni position, ni notifications : l'app n'en a pas besoin
-  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
-  session.defaultSession.setPermissionCheckHandler(() => false);
+  // Seulement ce que l'app utilise, et seulement depuis ses propres pages : copier un texte, le plein écran, et le micro
+  // pour la voix de l'animatique (le système demande son accord). Ni caméra, ni position, ni notifications, ni lecture du presse-papiers.
+  const permis = (contents, permission) => Boolean(contents) && !verrouille && estFenetreApp(contents) && ['clipboard-sanitized-write', 'fullscreen', 'media'].includes(permission) && !(DISCRET && permission === 'fullscreen');
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    if (!permis(contents, permission)) { callback(false); return; }
+    if (permission !== 'media') { callback(true); return; }
+    const types = (details && details.mediaTypes) || [];
+    if (!types.length || types.some(t => t !== 'audio') || ESSAI) { callback(false); return; }
+    if (process.platform !== 'darwin') { callback(true); return; }
+    systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
+  });
+  session.defaultSession.setPermissionCheckHandler((contents, permission, _origine, details) => permis(contents, permission) && (permission !== 'media' || (details && details.mediaType === 'audio')));
+  session.defaultSession.protocol.handle('impression', demande => {
+    const html = impressions.get(new URL(demande.url).pathname.slice(1));
+    if (html === undefined) return new Response('', { status: 404 });
+    return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8',
+      'content-security-policy': `default-src 'none'; img-src ${server.origin} data: blob:; style-src 'unsafe-inline' ${server.origin}; font-src data: ${server.origin}` } });
+  });
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: [server.origin + '/*'] }, (details, callback) => {
+    // Verrouillée, l'app ne donne plus rien, même à une page qui serait encore ouverte
+    if (verrouille) { callback({ cancel: true }); return; }
     details.requestHeaders[SECRET_HEADER] = server.secret;
     callback({ requestHeaders: details.requestHeaders });
   });
@@ -433,9 +564,10 @@ async function essaiAutomatique(dossier) {
     await capturer(`${i + 2}-${onglet}`);
   }
   etat.fichierAuLancement = auLancement;
-  etat.securite = await essaiSecurite();
-  etat.bureau = await essaiBureau(dossier);
-  etat.nouveautes = await essaiNouveautes(dossier);
+  // APP_SELFTEST_PARTIES=nouveautes : une partie seulement, pour en faire tourner plusieurs à la fois (chacune son profil)
+  const parties = { securite: essaiSecurite, bureau: essaiBureau, nouveautes: essaiNouveautes, fiabilite: essaiFiabilite };
+  const choisies = (process.env.APP_SELFTEST_PARTIES || '').split(',').filter(p => parties[p]);
+  for (const p of choisies.length ? choisies : Object.keys(parties)) etat[p] = await parties[p](dossier);
   fs.writeFileSync(path.join(dossier, 'etat.json'), JSON.stringify(etat, null, 2));
   app.quit();
 }
@@ -532,6 +664,59 @@ async function essaiBureau(dossier) {
   return r;
 }
 
+// Un projet vide (utilisateur neuf) reçoit deux épisodes avec script, pour que chaque fonction ait de quoi travailler
+const PREPARER_PROJET = `(async () => {
+  const eps = await api.get('episodes');
+  if (eps.some(e => e.has_texte)) return 'déjà';
+  const s = await api.post('saisons', { numero: 1, nom: 'Saison 1' });
+  for (const n of [1, 2]) {
+    const e = await api.post('episodes', { saison_id: Number(s.id), numero_episode: n, titre: 'Essai ' + n });
+    const fd = new FormData(); fd.append('episode_id', e.id); fd.append('texte', 'INT. CUISINE — JOUR\\n\\nPAUL\\nBonjour.\\n\\nMARIE\\nSalut.\\n');
+    await api.upload(fd);
+  }
+  window.DataStore?.invalidateForMutation('upload');
+  return 'créés';
+})().catch(e => 'échec : ' + e.message)`;
+
+// Dans la vue affichée : un texte écrit sur un autre dans un tableau, ou presque de la couleur de son fond (contraste sous 2)
+const ILLISIBLE = `() => {
+  const rgb = c => { const m = c.match(/[\\d.]+/g).map(Number); return [...(/srgb/.test(c) ? m.slice(0, 3).map(v => v * 255) : m.slice(0, 3)), m[3] ?? 1]; };
+  const clarte = c => c.slice(0, 3).map(v => (v / 255 <= 0.03928 ? v / 3294.6 : ((v / 255 + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const poser = (dessus, fond) => [0, 1, 2].map(i => dessus[i] * dessus[3] + fond[i] * (1 - dessus[3])).concat(1);
+  const nom = (e, n) => e.tagName.toLowerCase() + '.' + String(e.className?.baseVal ?? e.className).trim().split(/\\s+/)[0] + ' « ' + n.data.trim().slice(0, 20) + ' »';
+  const fautes = new Set(), cellules = new Map();
+  const marche = document.createTreeWalker(document.querySelector('.tab.active'), NodeFilter.SHOW_TEXT);
+  for (let n = marche.nextNode(); n; n = marche.nextNode()) {
+    const e = n.parentElement;
+    if (!n.data.trim() || !e.getClientRects().length || /^(SCRIPT|STYLE|OPTION|TEXTAREA)$/.test(e.tagName) || e.closest('[disabled],[aria-hidden=true],.absent')) continue;
+    const s = getComputedStyle(e), cellule = e.closest('td,th');
+    // Posé par-dessus un voisin (le jour sur sa carte) : son vrai fond n'est pas celui de ses parents
+    if (s.position === 'absolute') continue;
+    if (cellule && !cellule.closest('.episodes-grid') && s.textOverflow !== 'ellipsis') {
+      const zone = document.createRange(); zone.selectNodeContents(n);
+      const lignes = cellules.get(cellule) || cellules.set(cellule, []).get(cellule);
+      for (const b of zone.getClientRects()) {
+        if (b.width > 2 && lignes.some(a => Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 5 && Math.min(a.right, b.right) - Math.max(a.left, b.left) > 4)) fautes.add('superposé ' + nom(e, n));
+        if (b.width > 2) lignes.push(b);
+      }
+    }
+    // Les couleurs telles qu'on les voit : transparences et filtres des parents compris
+    let texte = rgb(e instanceof SVGElement ? s.fill === 'none' ? 'rgb(0,0,0)' : s.fill : s.color), fonds = [], image = false;
+    for (let p = e; p && !image && !(fonds.at(-1)?.[3] >= 1); p = p.parentElement) {
+      const c = getComputedStyle(p), f = rgb(c.backgroundColor), foncer = Number(c.filter.match(/brightness\\(([\\d.]+)/)?.[1] ?? 1);
+      image = c.backgroundImage !== 'none';
+      if (f[3] > 0) fonds.push(f);
+      const voir = x => [x[0] * foncer, x[1] * foncer, x[2] * foncer, x[3] * Number(c.opacity)];
+      texte = voir(texte); fonds = fonds.map(voir);
+    }
+    if (image) continue;
+    const fond = fonds.reverse().reduce((b, f) => poser(f, b), rgb(getComputedStyle(document.body).backgroundColor));
+    const [a, b] = [clarte(poser(texte, fond)), clarte(fond)].sort((x, y) => y - x);
+    if ((a + 0.05) / (b + 0.05) < 2) fautes.add('invisible ' + nom(e, n));
+  }
+  return [...fautes];
+}`;
+
 // Palette, À revoir, thème du système, deux fenêtres, envoi à un lecteur, restauration, fusion, verrou
 async function essaiNouveautes(dossier) {
   const attendre = ms => new Promise(r => setTimeout(r, ms));
@@ -539,19 +724,7 @@ async function essaiNouveautes(dossier) {
   const r = {};
   const ok = (cle, vrai, detail) => { r[cle] = vrai ? 'ok' : `KO ${detail === undefined ? '' : JSON.stringify(detail).slice(0, 400)}`; };
   await js(`typeof modal !== 'undefined' && modal.close && modal.close(); Portable.recu = null; 1`);
-  // Un projet vide (utilisateur neuf) reçoit deux épisodes avec script, pour que chaque fonction ait de quoi travailler
-  r.preparation = await js(`(async () => {
-    const eps = await api.get('episodes');
-    if (eps.some(e => e.has_texte)) return 'déjà';
-    const s = await api.post('saisons', { numero: 1, nom: 'Saison 1' });
-    for (const n of [1, 2]) {
-      const e = await api.post('episodes', { saison_id: Number(s.id), numero_episode: n, titre: 'Essai ' + n });
-      const fd = new FormData(); fd.append('episode_id', e.id); fd.append('texte', 'INT. CUISINE — JOUR\\n\\nPAUL\\nBonjour.\\n\\nMARIE\\nSalut.\\n');
-      await api.upload(fd);
-    }
-    window.DataStore?.invalidateForMutation('upload');
-    return 'créés';
-  })().catch(e => 'échec : ' + e.message)`);
+  r.preparation = await js(PREPARER_PROJET);
 
   // Les noms de la série dans le dictionnaire du correcteur
   const dico = await js(`(async () => {
@@ -595,6 +768,13 @@ async function essaiNouveautes(dossier) {
     ok('montage_fiche_episode', Array.isArray(dep) && dep[0] && dep[1], dep);
     ok('montage_roles_proposes', Array.isArray(dep) && dep[3] === true, dep);
   }
+
+  // Les menus dans les mots du projet ouvert ; un mot vide ou piégé laisse celui d'origine
+  const libelles = () => Menu.getApplicationMenu().items.flatMap(m => (m.submenu ? m.submenu.items : [])).map(i => i.label);
+  const dire = async mots => { await js(`(async () => { window.bureau.menus(${JSON.stringify(mots)}); await new Promise(x => setTimeout(x, 200)); })()`); return libelles(); };
+  const enRoman = await dire({ nouveau: 'Nouveau chapitre', rechercher: 'Rechercher dans le roman', dans: 'dans le roman' });
+  const pieges = await dire({ nouveau: '<b>&Quitter</b>', rechercher: '', dans: null });
+  ok('menus_mots_du_projet', enRoman.includes('Nouveau chapitre') && enRoman.includes('Rechercher dans le roman') && !enRoman.includes('Nouvel épisode') && pieges.includes('Nouvel épisode') && pieges.includes('Rechercher dans la série'), { enRoman, pieges });
 
   // Le dossier surveillé : au choix, seuls les épisodes vides sont remplis ; un fichier modifié ensuite est repris
   const dossierSurv = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'continuite-surv-'));
@@ -663,7 +843,7 @@ async function essaiNouveautes(dossier) {
   ok('seconde_fenetre', fenetres.size === 2 && vueSeconde && vueSeconde[0] === idEpisode && vueSeconde[1] === 'brouillon' && vueSeconde[2], { fenetres: fenetres.size, vueSeconde });
   if (seconde) {
     await js(`(async () => { const c = document.getElementById('ec-brouillon'); c.value = 'INT. SALON — NUIT\\n\\nMARIE\\nÉcrit dans la seconde fenêtre.'; Ecriture.ecrire(c.value); await Ecriture.viderNotes(); return 1; })()`, seconde);
-    const synchro = await js(`(async () => { await Bureau._resynchroniser(); return document.getElementById('ec-brouillon')?.value || ''; })()`);
+    const synchro = await js(`(async () => { await Ecriture._resynchroniser(); return document.getElementById('ec-brouillon')?.value || ''; })()`);
     ok('synchro_entre_fenetres', String(synchro).includes('seconde fenêtre'), synchro);
     seconde.destroy();
     await attendre(300);
@@ -739,6 +919,21 @@ async function essaiNouveautes(dossier) {
   const r1 = await js(`window.bureau.raccourcis('regler', { id: 'palette', touches: 'CmdOrCtrl+Shift+P' })`);
   const r2 = await js(`window.bureau.raccourcis('regler', { id: 'recherche', touches: 'CmdOrCtrl+Shift+P' })`);
   const itemPalette = Menu.getApplicationMenu()?.items.flatMap(m => m.submenu ? m.submenu.items : []).find(x => /palette/.test(x.label));
+  const r3 = await js(`window.bureau.raccourcis('regler', { id: 'palette', touches: 'Shift+E' })`);
+  const r4 = await js(`window.bureau.raccourcis('regler', { id: 'palette', touches: 'CmdOrCtrl+C' })`);
+  const r5 = await js(`window.bureau.raccourcis('regler', { id: 'sauvegarder', touches: 'F5' })`);
+  ok('raccourcis_genants_refuses', Boolean(r3.error) && Boolean(r4.error) && !r5.error, { r3: r3.error, r4: r4.error, r5: r5.error });
+  // Le sprint additionne les mots d'un épisode à l'autre, et n'oublie rien si on quitte le brouillon
+  const sprint = await js(`(() => {
+    const s = Object.create(Sprint), mots = [];
+    Object.assign(s, { gagnes: 0, acquis: 0, ep: 1, depart: 100, _mots: () => mots[0] });
+    const vrai = Ecriture.epId;
+    try {
+      for (const [ep, n] of [[1, 110], [2, 5000], [2, 5005], [2, null], [1, 110], [1, 112]]) { Ecriture.epId = ep; mots[0] = n; s._compter(); }
+    } finally { Ecriture.epId = vrai; }
+    return s.gagnes;
+  })()`);
+  ok('sprint_plusieurs_episodes', sprint === 17, sprint);
   ok('raccourcis', !r1.error && /Déjà pris/.test(r2.error || '') && itemPalette && itemPalette.accelerator === 'CmdOrCtrl+Shift+P', { r2, acc: itemPalette && itemPalette.accelerator });
   await js(`window.bureau.raccourcis('defaut', { id: '' })`);
   const telech2 = [];
@@ -851,7 +1046,7 @@ async function essaiNouveautes(dossier) {
     Ecriture._majContraintes();
     const ct = [...document.querySelectorAll('#ec-contraintes li')].map(li => li.classList.contains('ec-orange') ? 'non' : 'oui');
     await Ecriture.note('contraintes:' + Ecriture.epId, '');
-    Prompteur.depuisTexte(champ.value, 'Essai');
+    await Prompteur.depuisTexte(champ.value, 'Essai');
     const pr = [Boolean(document.getElementById('prompteur')), document.querySelectorAll('.prompteur-texte p').length];
     Prompteur.action('lire'); await new Promise(x => setTimeout(x, 400)); Prompteur.fermer();
     Ecriture.basculerFocus(); Ambiance.jouer('pluie'); const son = [Ambiance.noeuds.length > 0, document.getElementById('ec-ambiance')?.textContent];
@@ -888,7 +1083,7 @@ async function essaiNouveautes(dossier) {
     const bd = Ecriture._tempsLecture([planche(6, 120), planche(6, 110), planche(8, 600), planche(2, 0)]);
     const sc = (n, presents, tirade, sorties = []) => ({ n, presents, parle: {}, tirade, sorties, mots: 400, mots_did: 40 });
     const th = Genres._fatigue([{ n: 1, scenes: [sc(1, ['ROSE', 'PAUL'], { PAUL: 300 }), sc(2, ['ROSE'], { ROSE: 20 }), sc(3, ['ROSE'], {}), sc(4, ['ROSE', 'PAUL'], {})] }], ['ROSE', 'PAUL']);
-    return [/cinq sens/i.test(sens), /tics/i.test(sens), /pavés/i.test(lis), /Temps de lecture/.test(bd) && /Lentes/.test(bd), /fatigue/i.test(th) && /300 mots/.test(th) && /4 scène/.test(th)];
+    return [/cinq sens/i.test(sens), /tics/i.test(sens), /pavés/i.test(lis), /Temps de lecture/.test(bd) && /Lentes/.test(bd), /fatigue/i.test(th) && /300 mots/.test(th) && /4 épisode/.test(th)];
   })().catch(e => 'échec : ' + e.message)`);
   ok('outils_genres', Array.isArray(genres) && genres.every(Boolean), genres);
   const genres2 = await js(`(async () => {
@@ -902,7 +1097,7 @@ async function essaiNouveautes(dossier) {
     const sons = Ecriture._bruitages([{ e: { sa: 1, n: 1, id: 1 }, cases: [{ bulles: [['SFX', 'BAM !', 1, 'son'], ['SFX', 'BAM!', 1, 'son'], ['SFX', 'Bam', 1, 'son'], ['SFX', 'BAM', 1, 'son'], ['PAUL', 'Aïe', 1, 'bulle']] }] }]);
     Ecriture.notes['pub-marque'] = 'Bulle';
     const marque = Genres._marque({ plans: [{ debut: 0, duree: 5, image: 'Une plage', sons: [] }, { debut: 5, duree: 10, image: 'La bouteille Bulle', sons: [['vo', 'VO', 'Bulle, la soif']] }] }, {});
-    Genres.donnees = { jeu: { chapitres: [{ n: 1, lieux: [{ nom: 'Le port', description: 'Un port calme', objets: ['corde'], dialogue: [{ qui: 'MARIN', texte: 'Bonjour à toi', type: 'dit' }, { qui: 'JOUEUR', texte: 'Salut', type: 'choix' }] }] }] } };
+    Genres.donnees = { chapitres: [{ n: 1, lieux: [{ nom: 'Le port', description: 'Un port calme', objets: ['corde'], dialogue: [{ qui: 'MARIN', texte: 'Bonjour à toi', type: 'dit' }, { qui: 'JOUEUR', texte: 'Salut', type: 'choix' }] }] }] };
     const traduire = Genres._aTraduire();
     return [/contradiction|description/i.test(portraits), /Conduite/i.test(conduite), /ouverture/i.test(ouvertures), /page 7/.test(debut) && /Première réplique/.test(debut), /BAM/.test(sons) && /4 fois/.test(sons), /Première apparition à <strong>5 s/.test(marque), /Mots à traduire/.test(traduire) && /MARIN 3/.test(traduire)];
   })().catch(e => 'échec : ' + e.message)`);
@@ -992,8 +1187,11 @@ async function essaiNouveautes(dossier) {
 
   // Restaurer : la liste des sauvegardes, puis une sauvegarde rouverte dans l'aperçu d'import ; la fusion la compare
   process.env.APP_DOSSIER_SAUVEGARDE = path.join(dossier, 'sauvegardes');
+  fs.mkdirSync(process.env.APP_DOSSIER_SAUVEGARDE, { recursive: true });
   const resto = await js(`(async () => {
-    const l = await window.bureau.sauvegarde('liste');
+    let l = await window.bureau.sauvegarde('liste');
+    // Lancée seule, cette partie fait elle-même la sauvegarde que « bureau » laisse d'habitude
+    if (!l.liste.length) { await window.bureau.sauvegarde('choisir'); await window.bureau.sauvegarde('maintenant'); l = await window.bureau.sauvegarde('liste'); }
     if (!l.liste.length) return ['vide'];
     Portable.recu = null;
     await window.bureau.sauvegarde('ouvrir', { fichier: l.liste[0].fichier });
@@ -1069,6 +1267,326 @@ async function essaiNouveautes(dossier) {
   return r;
 }
 
+// Rien ne se perd : dernières frappes, serveur en panne, rechargement, verrou ; et ce que le système doit autoriser à l'app
+async function essaiFiabilite(dossier) {
+  const attendre = ms => new Promise(r => setTimeout(r, ms));
+  const js = (code, w = win, geste = false) => Promise.race([w.webContents.executeJavaScript(code, geste).catch(e => 'exception : ' + e.message), attendre(20000).then(() => 'délai dépassé')]);
+  const r = {};
+  const ok = (cle, vrai, detail) => { r[cle] = vrai ? 'ok' : `KO ${detail === undefined ? '' : JSON.stringify(detail).slice(0, 400)}`; };
+  const jusqua = async (code, w = win) => { for (let i = 0; i < 60; i++) { if (await js(code, w) === true) return true; await attendre(150); } return false; };
+  const note = cle => js(`api.get('analyse_notes').then(n => n[${JSON.stringify(cle)}] ?? null)`);
+  await js(`modal.close(); 1`);
+  await js(PREPARER_PROJET);
+
+  // Copier et le plein écran marchent dans l'app ; la caméra jamais
+  const permis = await js(`Promise.all(['clipboard-write', 'camera', 'geolocation', 'notifications'].map(name => navigator.permissions.query({ name }).then(p => p.state, e => e.name)))`);
+  ok('copier_autorise', permis[0] === 'granted', permis);
+  ok('camera_position_notifications_refusees', permis.slice(1).every(x => x === 'denied'), permis);
+  const camera = await js(`navigator.mediaDevices.getUserMedia({ video: true, audio: true }).then(() => 'ouverte', e => e.name)`);
+  ok('camera_refusee', camera === 'NotAllowedError' || camera === 'NotFoundError', camera);
+  // Le plein écran ne s'essaie qu'en regardant : il prendrait tout l'écran
+  if (!DISCRET) {
+    const plein = await js(`Promise.race([document.documentElement.requestFullscreen().then(async () => { const p = Boolean(document.fullscreenElement); await document.exitFullscreen(); return p; }, e => e.name), new Promise(x => setTimeout(() => x('délai'), 6000))])`, win, true);
+    ok('plein_ecran', plein === true, plein);
+  }
+
+  // Un document de plus de 2 Mo (des photos, un storyboard) devient un PDF
+  const gros = path.join(dossier, 'gros.pdf');
+  process.env.APP_PDF = gros;
+  await js(`(() => { const c = document.createElement('canvas'); c.width = c.height = 1100; const x = c.getContext('2d'); const d = x.createImageData(1100, 1100); for (let i = 0; i < d.data.length; i++) d.data[i] = i % 4 === 3 ? 255 : Math.random() * 256; x.putImageData(d, 0, 0);
+    const f = window.open('', '_blank'); f.document.write('<!doctype html><html><head><title>Gros</title></head><body><h1>Planche</h1><img style="width:100%" src="' + c.toDataURL('image/png') + '"></body></html>'); f.document.close(); f.print(); return 1; })()`);
+  for (let i = 0; i < 80 && !fs.existsSync(gros); i++) await attendre(250);
+  await attendre(500);
+  ok('pdf_de_plus_de_2_mo', fs.existsSync(gros) && fs.statSync(gros).size > 500000, fs.existsSync(gros) ? fs.statSync(gros).size : 'absent');
+  delete process.env.APP_PDF;
+
+  // Fermer une fenêtre juste après avoir tapé
+  const f2 = nouvelleFenetre();
+  await jusqua('Boolean(window.appPrete)', f2);
+  await js(`ouvrirOnglet('ecriture').then(() => { Ecriture.noterPlusTard('essai:fermeture', 'dernier mot'); return 1; })`, f2);
+  f2.close();
+  for (let i = 0; i < 40 && !f2.isDestroyed(); i++) await attendre(100);
+  ok('fermer_garde_les_dernieres_frappes', f2.isDestroyed() && await note('essai:fermeture') === 'dernier mot', await note('essai:fermeture'));
+
+  // Le serveur ne répond plus : l'app le dit, garde le texte, réessaie, et ne prétend pas avoir enregistré
+  const panne = await js(`(async () => {
+    await ouvrirOnglet('ecriture');
+    const vrai = window.fetch; window.fetch = (u, o) => (o && o.method && o.method !== 'GET' ? Promise.reject(new TypeError('coupé')) : vrai(u, o));
+    await Ecriture.note('essai:panne', 'écrit pendant la panne').catch(() => {});
+    Attentes.plusTard('essai:attente', async () => !aReessayer(await api.essai.put('analyse_notes', { cle: 'essai:attente', valeur: 'gardé aussi' })), 0);
+    const reste = await viderTout();
+    const alerte = Boolean(document.getElementById('non-enregistre'));
+    window.fetch = vrai;
+    await Ecriture.reessayer(); await Attentes.vider();
+    return [reste, alerte, Boolean(document.getElementById('non-enregistre')), await viderTout()];
+  })()`);
+  ok('panne_signalee_puis_rattrapee', JSON.stringify(panne) === JSON.stringify(['serveur', true, false, '']) && await note('essai:panne') === 'écrit pendant la panne' && await note('essai:attente') === 'gardé aussi', panne);
+
+  // Deux plans du storyboard réglés coup sur coup : les deux restent
+  const plans = await js(`(async () => {
+    const e = (await api.get('episodes')).find(x => x.has_texte); const sb = await api.get('ecriture_sb&episode_id=' + e.id);
+    const scene = sb.scenes[0].i; const cree = () => api.post('ecriture_sb', { action: 'enregistrer', episode_id: Number(e.id), scene, d: { valeur: 'PM' } });
+    const a = await cree(), b = await cree();
+    Storyboard._sauver(Object.assign(a, { d: { ...a.d, note: 'premier' } }), 600); Storyboard._sauver(Object.assign(b, { d: { ...b.d, note: 'second' } }), 600);
+    await Attentes.vider();
+    const lus = (await api.get('ecriture_sb&episode_id=' + e.id)).plans.filter(p => p.id === a.id || p.id === b.id).map(p => p.d.note).sort();
+    for (const p of [a, b]) await api.post('ecriture_sb', { action: 'supprimer', id: p.id });
+    return lus;
+  })()`);
+  ok('deux_plans_regles_a_la_suite', JSON.stringify(plans) === '["premier","second"]', plans);
+
+  // Chaque vue, en clair puis en sombre, à l'étroit : rien d'écrit sur autre chose, rien de la couleur de son fond.
+  // Une date pour chaque moment de la journée : la Frise montre ses cartes de toutes les couleurs
+  const dater = plages => js(`(async () => {
+    for (const [i, e] of (await api.get('episodes')).slice(0, 2).entries()) await api.put('episodes/' + e.id, { ...e, date_diege: null, moment_journee: 'inconnu', est_flashback: 0, plages_temporelles: ${JSON.stringify(plages)}[i] });
+    return 1;
+  })()`);
+  const plage = (moment, i) => ({ date: `2026-03-0${i + 2}`, moment, importance: 'principal', est_flashback: i % 3 === 2 ? 1 : 0 });
+  const moments = ['matin', 'midi', 'apres-midi', 'soiree', 'nuit', 'inconnu'].map(plage);
+  await dater([moments.slice(0, 3), moments.slice(3)]);
+  const illisibles = await js(`document.documentElement.dataset.theme`).then(async avant => {
+    const lots = ['onglets', 'serie', 'episode', 'analyse'], trouve = {};
+    let vues = 0;
+    for (const theme of ['clair', 'sombre']) for (const lot of lots) {
+      const lu = await js(`(async () => {
+        document.documentElement.dataset.theme = '${theme}'; document.body.style.width = '620px';
+        const regarder = ${ILLISIBLE}, r = {}; let n = 0;
+        const voir = async (nom, aller) => { await aller(); await new Promise(x => setTimeout(x, 110)); n++; const f = regarder(); if (f.length) r[nom] = f.slice(0, 3); };
+        if ('${lot}' === 'onglets') for (const b of [...document.querySelectorAll('.nav-btn[data-tab]')].filter(x => x.offsetParent)) await voir(b.dataset.tab, () => ouvrirOnglet(b.dataset.tab));
+        else if ('${lot}' === 'analyse') { await ouvrirOnglet('analyse'); for (const v of ANALYSE_VUES) await voir(v[0], () => Analyse.aller(v[0])); }
+        else { await ouvrirOnglet('ecriture'); Ecriture.setPortee('${lot}'); for (const v of ECRITURE_VUES['${lot}']) await voir('${lot}/' + v[0], () => Ecriture.aller(v[0])); Ecriture.setPortee('serie'); }
+        document.body.style.width = '';
+        return [n, r];
+      })()`);
+      if (!Array.isArray(lu)) { trouve[`${theme} ${lot}`] = lu; continue; }
+      vues += lu[0];
+      for (const [k, f] of Object.entries(lu[1])) trouve[`${theme} ${k}`] = f;
+    }
+    await js(`document.documentElement.dataset.theme = ${JSON.stringify(avant)}; document.body.style.width = ''; 1`);
+    return { vues, trouve };
+  });
+  await dater([[], []]);
+  ok('chaque_vue_se_lit_en_clair_et_en_sombre', illisibles.vues > 100 && !Object.keys(illisibles.trouve).length, illisibles);
+
+  // Un champ réglé puis un bouton cliqué : la vue attend le relâchement pour se redessiner, et ce qui est tapé reste
+  const saisie = await js(`(async () => {
+    const zone = document.createElement('div'); document.body.append(zone);
+    const vue = { clics: 0, dessins: 0, retires: [], rendre() { this.dessins++; zone.innerHTML = '<input id="es-a" value=""><input id="es-b" value=""><button id="es-c">Suivant</button><button class="es-r">Retirer</button>'; zone.querySelector('#es-c').onclick = () => { this.clics++; }; zone.querySelector('.es-r').onclick = () => { this.retires.push(this.dessins); this.rendre(); }; } };
+    vue.rendre();
+    const de = q => zone.querySelector(q), pause = () => new Promise(x => setTimeout(x, 20));
+    const evenement = (el, type, plus = {}) => el.dispatchEvent(new (/^pointer/.test(type) ? PointerEvent : MouseEvent)(type, { bubbles: true, cancelable: true, ...plus }));
+    de('#es-b').value = 'commencé'; de('#es-b').focus();
+    const bouton = de('#es-c');
+    evenement(bouton, 'pointerdown', { buttons: 1 }); Saisie.apres(vue); de('#es-a').dispatchEvent(new FocusEvent('blur')); await pause();
+    const pendant = [vue.dessins, bouton.isConnected];
+    evenement(bouton, 'pointerup'); evenement(bouton, 'click', { detail: 1 }); await pause();
+    const apres = [vue.dessins, vue.clics, de('#es-b').value];
+    evenement(de('.es-r'), 'click', { detail: 1 }); evenement(de('.es-r'), 'click', { detail: 2 });
+    zone.remove();
+    return JSON.stringify([pendant, apres, vue.retires.length]);
+  })()`);
+  ok('clic_et_saisie_gardes_au_redessin', saisie === '[[1,true],[2,1,"commencé"],1]', saisie);
+
+  // Dans un roman, l'app dit « lieu » pour « décor » dans ses phrases, jamais dans un titre de l'auteur
+  const mots = await js(`(() => {
+    const r = Object.assign(Object.create(Roman), { mots: ROMAN_MOTS, _propres: new Set(), _motifs: null });
+    r.retenir([{ titre: 'Le décor', saison: 1 }, { nom: 'Script fantôme' }]);
+    return JSON.stringify([r.traduire('Le décor'), r.traduire('Ch3 — Le décor'), r.traduire('Choisis le décor'), r.traduire('« Script fantôme » : 2 scripts')]);
+  })()`);
+  ok('titres_de_l_auteur_intacts', mots === JSON.stringify(['Le décor', 'Ch3 — Le décor', 'Choisis le lieu', '« Script fantôme » : 2 textes']), mots);
+
+  // Le séquencier envoyé au brouillon d'un épisode déjà écrit : son script reste au-dessus des cartes
+  const cartes = await js(`(async () => {
+    const e = (await api.get('episodes&include_text=1')).find(x => String(x.texte_episode || '').trim());
+    await ouvrirOnglet('ecriture'); Ecriture.setPortee('episode'); Ecriture.epId = Number(e.id); Ecriture.aller('sequencier');
+    const cles = ['brouillon:' + e.id, 'sequencier:' + e.id], avant = cles.map(c => Ecriture.notes[c] || '');
+    await Ecriture.note(cles[0], ''); await Ecriture._ecrireCartes([{ t: 'essai', lieu: 'Quai', i: 'A', min: 1 }]);
+    await Ecriture.envoyerAuBrouillon(); await viderTout();
+    const b = (await api.get('analyse_notes'))[cles[0]] || '';
+    for (const [i, c] of cles.entries()) await Ecriture.note(c, avant[i]);
+    return [b.startsWith(e.texte_episode.trim().slice(0, 40)), b.includes('INT. QUAI')];
+  })()`);
+  ok('sequencier_vers_brouillon_garde_le_script', JSON.stringify(cartes) === '[true,true]', cartes);
+
+  // Sur le tableau de liège d'un roman, une scène titrée « décor » le reste, sur sa carte comme dans les champs qui la citent
+  const liege = await js(`(() => {
+    const r = Object.assign(Object.create(Roman), { mots: ROMAN_MOTS, _propres: new Set(), _motifs: null });
+    const zone = document.createElement('div'), garde = { ...Liege }, vrai = document.getElementById('ec-liege'), e = Ecriture.epId;
+    if (vrai) vrai.id = '';
+    zone.innerHTML = '<div id="ec-liege"></div>'; document.body.append(zone);
+    const carte = (k, titre) => ({ e, k, h: 'h' + k, h0: 'z' + k, titre, extrait: 'décor', mots: 3, pages: 0, persos: [], cible: e });
+    const deux = [carte(0, 'décor'), carte(1, 'un décor')];
+    Object.assign(Liege, { cartes: deux, ordre: [...deux], sel: e + ':0', mode: 'lieu' });
+    Liege.rendre(); r._noeud(zone);
+    const lu = [zone.querySelector('.lg-carte strong span').textContent, zone.querySelector('#lg-titre').placeholder, zone.querySelector('#lg-resume').placeholder, zone.querySelector('#lg-apres option:last-child').textContent];
+    zone.remove(); Object.assign(Liege, garde); if (vrai) vrai.id = 'ec-liege';
+    return JSON.stringify([lu, r.traduire('un décor')]);
+  })()`);
+  ok('liege_garde_les_mots_de_l_auteur', liege === '[["décor","décor","décor","un décor"],"un lieu"]', liege);
+
+  // Un dessin commencé : la question est posée avant de fermer, et un refus du serveur le laisse ouvert
+  const dessin = await js(`(async () => {
+    const e = (await api.get('episodes')).find(x => x.has_texte), attends = async f => { for (let i = 0; i < 80 && !f(); i++) await new Promise(x => setTimeout(x, 50)); return f(); };
+    Storyboard.data = await api.get('ecriture_sb&episode_id=' + e.id);
+    const scene = Storyboard.data.scenes[0].i, p = await api.post('ecriture_sb', { action: 'enregistrer', episode_id: Number(e.id), scene, d: { valeur: 'PM' } });
+    const vrai = window.confirm, reseau = window.fetch; let questions = 0; window.confirm = () => { questions++; return false; };
+    await Storyboard.dessiner(p);
+    const neuf = modal.entame(); Storyboard._effacer(); const commence = modal.entame(); modal.demanderFermeture();
+    window.fetch = (u, o) => (/"action":"image"/.test(o?.body || '') ? Promise.reject(new TypeError('coupé')) : reseau(u, o));
+    Storyboard._garderDessin(); await attends(() => !Storyboard._carnet.envoi); const reste = Boolean(document.getElementById('sb-carnet'));
+    window.fetch = reseau; window.confirm = vrai;
+    Storyboard._garderDessin(); await attends(() => !document.getElementById('sb-carnet')); await attends(() => p.image); await Attentes.vider();
+    await api.post('ecriture_sb', { action: 'supprimer', id: p.id });
+    return [neuf, commence, questions, reste, Boolean(p.image)];
+  })()`);
+  ok('dessin_commence_protege', JSON.stringify(dessin) === '[false,true,1,true,true]', dessin);
+
+  // La même fiche ouverte ici et changée ailleurs : les deux changements restent
+  const fiche = await js(`(async () => {
+    await ouvrirOnglet('decors'); const id = Number((await api.post('lieux', { nom: 'Essai fiche', description: 'avant' })).id);
+    await Decors.init(); await Decors.openForm(id);
+    await api.put('lieux/' + id, { nom: 'Essai fiche', description: 'ailleurs' });
+    document.getElementById('df-nom').value = 'Essai ici'; await Decors.save(id);
+    const f = (await api.get('lieux')).find(x => Number(x.id) === id); await api.delete('lieux/' + id); await Decors.init();
+    return [f.nom, f.description, modal.ouverte()];
+  })()`);
+  ok('fiche_changee_ailleurs', JSON.stringify(fiche) === '["Essai ici","ailleurs",false]', fiche);
+
+  // « soeur » trouve « sœur », et l'extrait montre le bon passage ; une carte ne bouge que si c'est elle qu'on tient
+  const trouve = await js(`(async () => {
+    await ouvrirOnglet('recherche');
+    const r = Recherche.findOccurrences('Un œuf et un bœuf. '.repeat(80) + 'Ma sœur.', Recherche.parseQuery('soeur'));
+    const carte = document.createElement('div'); carte.innerHTML = '<input>'; const deplacees = [];
+    const vue = { deplacerCarte: (de, vers) => deplacees.push([de, vers]), __proto__: Ecriture };
+    carte.addEventListener('dragstart', ev => vue.tenir(ev, 'carte', 0)); carte.addEventListener('drop', ev => vue.deposer(ev, 'carte', 2));
+    const geste = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() }));
+    geste(carte.firstChild, 'dragstart'); geste(carte, 'drop'); geste(carte, 'drop'); const rien = deplacees.length;
+    geste(carte, 'dragstart'); geste(carte, 'drop');
+    return JSON.stringify([r.count, /recherche-hit">sœur</.test(r.items[0]?.snippet), rien, deplacees]);
+  })()`);
+  ok('recherche_et_cartes', trouve === '[1,true,0,[[0,2]]]', trouve);
+
+  // Une copie de secours laissée par une panne : rangée dans les Versions, et effacée seulement après
+  const secours = await js(`(async () => {
+    const e = (await api.get('episodes')).find(x => x.has_texte), lieu = cleProjet('ecriture_secours');
+    await ouvrirOnglet('ecriture');
+    localStorage.setItem(lieu, JSON.stringify([['brouillon:' + e.id, 'texte de la panne']]));
+    const vrai = window.fetch; window.fetch = (u, o) => (o && o.method === 'POST' ? Promise.reject(new TypeError('coupé')) : vrai(u, o));
+    await Ecriture._retrouverSecours();
+    const garde = localStorage.getItem(lieu) !== null;
+    window.fetch = vrai;
+    await Ecriture._retrouverSecours();
+    return [garde, localStorage.getItem(lieu), (await api.get('ecriture_versions&episode=' + e.id))[0].motif];
+  })()`);
+  ok('copie_de_secours_jamais_perdue', JSON.stringify(secours) === JSON.stringify([true, null, 'Texte jamais enregistré, retrouvé']), secours);
+
+  // Changer de projet avec une fiche commencée : la question est posée, et « non » garde tout
+  const quitter = await js(`(async () => {
+    const vrai = window.confirm; let questions = 0; window.confirm = () => { questions++; return false; };
+    modal.open('<textarea id="essai-quitter"></textarea>'); const t = document.getElementById('essai-quitter'); t.value = 'commencé'; t.dispatchEvent(new Event('input', { bubbles: true }));
+    await Projets.changer('ailleurs'); await new Promise(r => setTimeout(r, 300));
+    window.confirm = vrai;
+    const r = [questions, document.getElementById('essai-quitter')?.value, PROJET]; modal.close(); return r;
+  })()`);
+  ok('changer_de_projet_demande_avant', Array.isArray(quitter) && quitter[0] === 1 && quitter[1] === 'commencé' && !quitter[2], quitter);
+
+  // Un commentaire commencé pour un lecteur ne passe pas chez un autre
+  const lecteurs = await js(`(async () => {
+    const ids = []; for (const nom of ['Essai A', 'Essai B']) ids.push(Number((await api.post('lecteurs', { nom })).id));
+    await ouvrirOnglet('lecteurs'); await Lecteurs.init();
+    const champ = () => document.querySelector('#tab-lecteurs [name=commentaire_general]');
+    await Lecteurs.select(ids[0]); champ().value = 'pour A'; await Lecteurs.select(ids[1]); const chezB = champ().value; await Lecteurs.select(ids[0]);
+    const r = [chezB, champ().value]; champ().value = '';
+    for (const id of ids) await api.delete('lecteurs/' + id);
+    Lecteurs.selectedId = null; Lecteurs._entames.clear(); await Lecteurs.init();
+    return r;
+  })()`);
+  ok('commentaire_chez_son_lecteur', JSON.stringify(lecteurs) === '["","pour A"]', lecteurs);
+
+  // Clavier seul : une ligne s'ouvre avec Entrée, la page de derrière attend, Échap referme et rend sa place au focus
+  const clavier = await js(`(async () => {
+    await ouvrirOnglet('episodes'); const touche = (e, key) => e.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    const attends = async f => { for (let i = 0; i < 60 && !f(); i++) await new Promise(x => setTimeout(x, 50)); return f(); };
+    await attends(() => document.querySelector('tr[data-clavier]'));
+    touche(document.querySelector('tr[data-clavier]'), 'Enter');
+    const ouverte = await attends(() => modal.ouverte()) && document.getElementById('app').inert;
+    touche(document.getElementById('modal'), 'Escape');
+    return [ouverte, modal.ouverte(), document.getElementById('app').inert];
+  })()`);
+  ok('clavier_seul', JSON.stringify(clavier) === '[true,false,false]', clavier);
+
+  // Le stockage de la page est plein : les onglets s'ouvrent quand même
+  const plein = await js(`(async () => {
+    let n = 0; for (let t = 1 << 20; t > 0;) { try { localStorage.setItem('essai:plein' + n, 'x'.repeat(t)); n++; } catch (e) { t >>= 1; } }
+    const vus = []; for (const o of ['frise', 'personnages', 'episodes']) { document.querySelector('.nav-btn[data-tab=' + o + ']').click(); await new Promise(x => setTimeout(x, 300)); vus.push(document.querySelector('.tab.active').id); }
+    for (let i = 0; i < n; i++) localStorage.removeItem('essai:plein' + i);
+    return vus;
+  })()`);
+  ok('stockage_plein', JSON.stringify(plein) === '["tab-frise","tab-personnages","tab-episodes"]', plein);
+
+  // La plus petite fenêtre : tout le menu reste atteignable. Et sa taille se retrouve au lancement suivant
+  const [large, haut] = win.getSize();
+  win.setSize(900, 600);
+  await attendre(400);
+  const menu = await js(`[innerWidth, [...document.querySelectorAll('.nav-btn')].filter(b => b.offsetParent && b.getBoundingClientRect().right > innerWidth + 1).map(b => b.dataset.tab)]`);
+  retenirPlace(win);
+  const place = lireConfig(chemins().configFile).fenetre;
+  ok('petite_fenetre', menu[0] <= 900 && menu[1].length === 0 && place && place.width === 900, { menu, place });
+  win.setSize(large, haut);
+
+  // Recharger (Cmd+R) juste après avoir tapé
+  await js(`Ecriture.noterPlusTard('essai:recharger', 'avant de recharger'); 1`);
+  await recharger();
+  await attendre(1500);
+  await jusqua('Boolean(window.appPrete)');
+  ok('recharger_garde_les_dernieres_frappes', await note('essai:recharger') === 'avant de recharger', await note('essai:recharger'));
+
+  // Le verrou : ce qui attendait part, rien ne reste lisible, et le bon mot de passe rouvre
+  if (!verrou.actif(reglagesVerrou())) {
+    const config = chemins().configFile;
+    ecrireConfig(config, { ...lireConfig(config), verrou: verrou.changer(verrou.nettoyer(null), { nouveau: 'essai-verrou-1234' }).verrou });
+    try {
+      await js(`ouvrirOnglet('ecriture').then(() => { Ecriture.noterPlusTard('essai:verrou', 'juste avant le verrou'); return 1; })`);
+      const extra = nouvelleFenetre();
+      await jusqua('Boolean(window.appPrete)', extra);
+      await verrouiller();
+      const ecran = await js(`[location.pathname.endsWith('verrou.html'), typeof api, history.length]`);
+      ok('verrou_ferme_tout', ecran[0] === true && ecran[1] === 'undefined' && extra.isDestroyed() && !win.webContents.navigationHistory.canGoBack(), ecran);
+      ok('verrou_pas_de_nouvelle_fenetre', nouvelleFenetre() === null);
+      await js(`location.href = ${JSON.stringify(server.origin + '/')}; 1`);
+      await attendre(1200);
+      ok('verrou_pas_de_contournement', /verrou\.html$/.test(win.webContents.getURL()), win.webContents.getURL());
+      const faux = await js(`window.bureau.deverrouiller('pas le bon')`);
+      await attendre((faux && faux.attente || 0) + 100);
+      const bon = await js(`window.bureau.deverrouiller('essai-verrou-1234').catch(() => null); 1`);
+      const rouvert = await jusqua('Boolean(window.appPrete)');
+      ok('verrou_se_rouvre', faux && faux.ok === false && bon === 1 && rouvert && await note('essai:verrou') === 'juste avant le verrou', { faux, rouvert });
+
+      // Une fiche commencée au moment du verrou : elle attend, cachée, et revient telle quelle
+      const fiche = win;
+      const texteFiche = `document.getElementById('essai-fiche')?.value`;
+      await js(`modal.open('<textarea id="essai-fiche"></textarea>'); document.getElementById('essai-fiche').value = 'fiche commencée'; document.getElementById('essai-fiche').dispatchEvent(new Event('input', { bubbles: true })); 1`);
+      await verrouiller();
+      const cachee = win !== fiche && !fiche.isDestroyed() && !fiche.isVisible() && /verrou\.html$/.test(win.webContents.getURL());
+      await js(`location.href = ${JSON.stringify(server.origin + '/')}; 1`);
+      await attendre(800);
+      const etanche = /verrou\.html$/.test(win.webContents.getURL()) && await js(`fetch('/api/index.php?path=episodes').then(() => 'passée', () => 'refusée')`, fiche) === 'refusée';
+      await js(`window.bureau.deverrouiller('essai-verrou-1234').catch(() => null); 1`);
+      for (let i = 0; i < 40 && win !== fiche; i++) await attendre(100);
+      await attendre(300);
+      const revenue = win === fiche && fenetres.size === 1 && await js(texteFiche) === 'fiche commencée' && Array.isArray(await js(`api.get('episodes')`));
+      ok('verrou_garde_une_fiche_commencee', cachee && etanche && revenue, { cachee, etanche, revenue });
+      await js(`modal.close(); 1`);
+    } finally {
+      const c = lireConfig(config);
+      delete c.verrou;
+      ecrireConfig(config, c);
+    }
+  }
+  await js(`(async () => { for (const c of ['fermeture', 'panne', 'attente', 'recharger', 'verrou']) await api.put('analyse_notes', { cle: 'essai:' + c, valeur: '' }); return 1; })()`);
+  return r;
+}
+
 // Ce qu'une page piégée tenterait : sortir de l'app, lire un fichier, appeler Internet, ouvrir le micro
 async function essaiSecurite() {
   const attendre = ms => new Promise(r => setTimeout(r, ms));
@@ -1128,16 +1646,22 @@ function pdfDeLaPage(fenetre) {
 }
 
 // La page prépare un document (feuille de service, script, storyboard) : il est mis en page sans JavaScript, puis enregistré
+const impressions = new Map();
+let derniereImpression = 0;
 ipcMain.handle('bureau:pdf', async (event, html, nom) => {
   if (!server || !estFenetreApp(event.sender)) return { ok: false };
   if (html === null || html === undefined) return enregistrerPdf(event.sender, nom);
   const doc = String(html).slice(0, 50 * 1024 * 1024).replace(/<script[\s\S]*?<\/script>/gi, '');
   const avecBase = /<head[^>]*>/i.test(doc) ? doc.replace(/<head[^>]*>/i, m => `${m}<base href="${server.origin}/">`) : `<base href="${server.origin}/">${doc}`;
+  const numero = String(++derniereImpression);
+  impressions.set(numero, avecBase);
   const cache = new BrowserWindow({ show: false, width: 900, height: 1200, webPreferences: { sandbox: true, contextIsolation: true, javascript: false } });
   try {
-    await cache.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(avecBase));
+    // Une adresse data: s'arrête à 2 Mo ; ici le document reste en mémoire, quelle que soit sa taille
+    await cache.loadURL(`impression://document/${numero}`);
     return await enregistrerPdf(cache.webContents, nom);
   } finally {
+    impressions.delete(numero);
     cache.destroy();
   }
 });
@@ -1180,7 +1704,7 @@ function envoyerAuServeur(chemin) {
 async function ouvrirFichierProjet(chemin) {
   if (!estFichierProjet(chemin)) return;
   if (!server || !pageChargee || verrouille) { fichiersEnAttente.push(chemin); return; }
-  if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+  if (win) devant(win);
   let temporaire = null;
   const nomFichier = path.basename(chemin);
   try {
@@ -1309,10 +1833,14 @@ function lancerSauvegarde(origine) {
     return Promise.resolve(null);
   }
   if (win && !win.isDestroyed()) win.setProgressBar(2);
-  sauvegardeEnCours = sauvegarde.sauvegarder(server, r, new Date(), r.chiffre ? motDePasseSauvegarde() : null).then(bilan => {
-    enregistrerSauvegarde({ ...reglagesSauvegarde(), derniere: bilan.date, resultat: bilan });
+  const avant = r.resultat;
+  const rates = origine === 'jour' ? sauvegarde.aReprendre(r) : null;
+  sauvegardeEnCours = sauvegarde.sauvegarder(server, r, new Date(), r.chiffre ? motDePasseSauvegarde() : null, rates).then(({ copies, ...bilan }) => {
+    enregistrerSauvegarde(sauvegarde.apres(reglagesSauvegarde(), { copies, ...bilan }, rates));
     commande('sauvegarde-faite', bilan);
-    if (!bilan.ok && origine !== 'fermeture' && !ESSAI) dialog.showMessageBox(win, { type: 'warning', message: 'Sauvegarde incomplète', detail: bilan.erreurs.join('\n') });
+    // Prévenir une fois par jour, pas toutes les heures avec le même message
+    const dejaDit = origine === 'jour' && avant && avant.ok === false && String(avant.erreurs) === String(bilan.erreurs) && (rates || !Array.isArray(bilan.rates));
+    if (!bilan.ok && origine !== 'fermeture' && !ESSAI && !dejaDit) dialog.showMessageBox(win, { type: 'warning', message: 'Sauvegarde incomplète', detail: bilan.erreurs.join('\n') });
     return bilan;
   }).catch(e => {
     const bilan = { ok: false, projets: 0, octets: 0, effaces: 0, erreurs: [e.message], date: Date.now() };
@@ -1398,25 +1926,35 @@ async function importerSurveille({ projet, nom, octets, saison, numero, titre, r
     if (r.status >= 400 || json.error) throw new Error(json.error || `Erreur ${r.status}`);
     return json;
   };
-  let texte;
-  if (/\.(txt|fountain|md)$/i.test(nom)) {
-    texte = octets.toString('utf8');
-    if (texte.includes('�')) texte = octets.toString('latin1');
-  } else {
-    texte = String((await poster('ecriture_extraire', { nom, donnees: octets.toString('base64') })).texte || '').replace(/^#{1,6}\s+/gm, '');
-  }
+  // Le serveur reconnaît l'encodage (UTF-8, UTF-16, Windows) et refuse ce qui n'est pas du texte
+  let texte = String((await poster('ecriture_extraire', { nom, donnees: octets.toString('base64') })).texte || '');
+  if (!/\.(txt|fountain|md)$/i.test(nom)) texte = texte.replace(/^#{1,6}\s+/gm, '');
   if (!texte.trim()) return { statut: 'vide' };
   return poster('ecriture_import', { saison, numero, titre, texte, remplacer, motif: `Avant la reprise de « ${nom.slice(0, 120)} »` });
 }
 
+// Les mots des deux niveaux de chaque projet : un fichier « Chapitre 5 » ou « Acte II scène 3 » va au bon endroit
+const motsProjets = new Map();
+async function motsDuProjet(projet) {
+  const garde = motsProjets.get(projet);
+  if (garde && Date.now() - garde.lu < 600000) return garde.mots;
+  const liste = JSON.parse((await server.request('/api/index.php?path=projets', { timeout: 30000 })).body.toString());
+  if (!Array.isArray(liste)) throw new Error('La liste des projets est illisible.');
+  for (const p of liste) {
+    if (p && p.mots) motsProjets.set(p.slug, { lu: Date.now(), mots: { haut: p.mots.haut, unite: p.mots.unite, un: p.type === 'film' || (['roman', 'bd'].includes(p.type) && p.livres !== 'plusieurs') } });
+  }
+  if (!motsProjets.has(projet)) throw new Error('Ce projet n\'existe plus.');
+  return motsProjets.get(projet).mots;
+}
+
 function demarrerSurveillance() {
-  let etat = {};
-  try { etat = JSON.parse(fs.readFileSync(fichierSurveillance(), 'utf8')); } catch { /* première fois */ }
+  const etat = lireJson(fichierSurveillance());
   surveillance = new Surveillance({
     etat,
     importer: importerSurveille,
+    mots: motsDuProjet,
     actif: () => Boolean(server) && pageChargee && !verrouille && !quitting,
-    enregistrer: e => { try { fs.writeFileSync(fichierSurveillance(), JSON.stringify(e)); } catch { /* rien */ } },
+    enregistrer: e => { try { ecrireSur(fichierSurveillance(), JSON.stringify(e)); } catch { /* rien */ } },
     // Toutes les fenêtres sont prévenues : chacune recharge ce qu'elle montre si c'est son projet
     prevenir: ev => { for (const f of fenetres) if (!f.isDestroyed() && estFenetreApp(f.webContents)) f.webContents.send('bureau:commande', 'surveillance', ev); },
   });
@@ -1452,7 +1990,8 @@ ipcMain.handle('bureau:raccourcis', (event, action, valeur) => {
     const id = String(valeur.id || '');
     const touches = String(valeur.touches ?? '');
     if (!liste().some(r => r.id === id)) return { error: 'Action inconnue.' };
-    if (touches && !TOUCHE_VALIDE.test(touches)) return { error: 'Ce raccourci n\'est pas possible.' };
+    if (touches && !TOUCHE_VALIDE.test(touches)) return { error: 'Ajoute ⌘ ou Ctrl : sans elle, cette touche ne servirait plus à écrire.' };
+    if (TOUCHES_RESERVEES.has(touches)) return { error: 'Cette touche sert déjà partout (copier, coller, annuler, fermer…).' };
     const pris = touches && liste().find(r => r.id !== id && r.touches === touches);
     if (pris) return { error: `Déjà pris par « ${pris.nom} ».` };
     choisis[id] = touches;
@@ -1493,9 +2032,9 @@ ipcMain.handle('bureau:maj', (event, action, valeur) => {
 // ─── Verrou : un mot de passe pour ouvrir l'app ───
 
 let verrouille = false;
+let verrouillage = false;
 let echecsVerrou = 0;
 let prochainEssai = 0;
-let premierChargement = true;
 const reglagesVerrou = () => verrou.nettoyer(lireConfig(chemins().configFile).verrou);
 function enregistrerVerrou(v) {
   const f = chemins().configFile;
@@ -1505,9 +2044,21 @@ function enregistrerVerrou(v) {
 
 async function chargerApp() {
   if (!win || win.isDestroyed()) return;
-  await win.loadURL(server.origin + '/');
+  for (let essai = 1; ; essai++) {
+    try { await win.loadURL(server.origin + '/'); break; } catch (e) {
+      // La page s'est rechargée elle-même (projet disparu) : c'est bon. Sinon, le serveur redémarre peut-être
+      if (e.code === 'ERR_ABORTED') break;
+      if (win.isDestroyed()) return;
+      if (essai >= 5) { dialog.showErrorBox(APP_NAME, `La page de l'app n'a pas pu s'ouvrir (${e.code || e.message}). Quitte ${APP_NAME} et rouvre-la.`); break; }
+      await new Promise(r => setTimeout(r, 700));
+    }
+  }
+  await appOuverte();
+}
+
+// La page est là : les fichiers ouverts entre-temps (double clic pendant le démarrage ou le verrou) passent
+async function appOuverte() {
   pageChargee = true;
-  premierChargement = false;
   const enAttente = fichiersEnAttente;
   fichiersEnAttente = [];
   for (const f of enAttente) await ouvrirFichierProjet(f);
@@ -1516,16 +2067,68 @@ async function chargerApp() {
 async function afficherVerrou() {
   verrouille = true;
   pageChargee = false;
-  if (win && !win.isDestroyed()) await win.loadFile(path.join(__dirname, 'verrou.html'));
+  menu();
+  if (!win || win.isDestroyed()) return;
+  win.webContents.closeDevTools();
+  await win.loadFile(path.join(__dirname, 'verrou.html')).catch(() => {});
+  // Pas de retour en arrière vers la page d'avant
+  if (!win.isDestroyed()) win.webContents.navigationHistory.clear();
 }
 
 async function verrouiller() {
-  if (!verrou.actif(reglagesVerrou()) || verrouille || !win) return;
-  // Ce qui attendait d'être enregistré part d'abord, dans toutes les fenêtres ; les fenêtres en plus se ferment
-  await Promise.all([...fenetres].filter(f => !f.isDestroyed() && estFenetreApp(f.webContents)).map(f =>
-    Promise.race([f.webContents.executeJavaScript('typeof Ecriture !== "undefined" && Ecriture.viderNotes ? Ecriture.viderNotes().then(() => 1) : 1').catch(() => 0), new Promise(r => setTimeout(r, 2000))])));
-  for (const f of [...fenetres]) if (f !== win && !f.isDestroyed()) f.destroy();
-  await afficherVerrou();
+  if (!verrou.actif(reglagesVerrou()) || verrouille || verrouillage || !win) return;
+  verrouillage = true;
+  try {
+    // Les fenêtres d'impression et de question montrent aussi le projet ; une question ouverte bloquerait la page
+    for (const f of BrowserWindow.getAllWindows()) if (!fenetres.has(f) && !f.isDestroyed()) f.destroy();
+    // Ce qui attendait d'être enregistré part d'abord, dans toutes les fenêtres ; les fenêtres en plus se ferment.
+    // Une fenêtre où il reste quelque chose (fiche commencée, enregistrement refusé) n'est pas effacée : elle attend, cachée.
+    const restes = new Map();
+    await Promise.all([...fenetres].map(async f => restes.set(f, await viderFenetre(f))));
+    if (!win || win.isDestroyed()) return;
+    // Un partage en Wi-Fi que personne ne suit s'arrête ; une lecture à la table en cours continue
+    if (lectureReseau.actif() && !lectureReseau.clients.size) await lectureReseau.arreter().catch(() => {});
+    verrouille = true;
+    for (const f of [...fenetres]) {
+      if (f.isDestroyed()) continue;
+      if (restes.get(f)) enReserve.add(f);
+      else if (f !== win) f.destroy();
+    }
+    if (enReserve.has(win)) {
+      principaleEnReserve = win;
+      const place = win.getBounds();
+      win = creerFenetre(false);
+      win.setBounds(place);
+      // Fermer l'écran du verrou, c'est quitter : la question sur ce qui n'est pas enregistré est posée
+      win.on('close', event => { if (enReserve.size && !quitting) { event.preventDefault(); app.quit(); } });
+    }
+    for (const f of enReserve) {
+      f.webContents.closeDevTools();
+      cacher(f);
+    }
+    await afficherVerrou();
+  } finally { verrouillage = false; }
+}
+
+// Les fenêtres cachées pendant le verrouillage, avec ce qui n'était pas enregistré ; rien ne les montre avant le mot de passe
+const enReserve = new Set();
+let principaleEnReserve = null;
+app.on('browser-window-focus', (_e, f) => {
+  if (verrouille && enReserve.has(f)) cacher(f);
+  else accorderMenus();
+});
+
+// Le mot de passe est bon : elles reviennent telles quelles. Vrai si la fenêtre principale en faisait partie.
+function sortirDeReserve() {
+  const retour = [...enReserve].filter(f => !f.isDestroyed());
+  const principale = retour.includes(principaleEnReserve) ? principaleEnReserve : null;
+  enReserve.clear();
+  principaleEnReserve = null;
+  const ecran = win;
+  if (principale) win = principale;
+  for (const f of retour) montrer(f);
+  if (principale && ecran !== principale) setImmediate(() => { if (!ecran.isDestroyed()) ecran.destroy(); });
+  return Boolean(principale);
 }
 
 ipcMain.handle('bureau:deverrouiller', async (event, mdp) => {
@@ -1541,7 +2144,12 @@ ipcMain.handle('bureau:deverrouiller', async (event, mdp) => {
   }
   echecsVerrou = 0;
   verrouille = false;
-  await chargerApp();
+  menu();
+  if (sortirDeReserve()) await appOuverte();
+  else {
+    await chargerApp();
+    if (win && !win.isDestroyed()) win.webContents.navigationHistory.clear();
+  }
   return { ok: true };
 });
 
@@ -1566,27 +2174,38 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on('second-instance', (_e, argv) => {
     if (!win) return;
-    if (win.isMinimized()) win.restore();
-    win.focus();
+    devant(win);
     for (const f of fichiersDansArguments(argv)) ouvrirFichierProjet(f);
   });
-  app.whenReady().then(demarrer);
+  app.whenReady().then(demarrer).catch(e => { dialog.showErrorBox(APP_NAME, `Démarrage impossible : ${e.message}`); app.quit(); });
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', event => {
     trace('before-quit');
-    if (quitting || !server) return;
+    if (!server) return;
+    // Un second « Quitter » pendant la sauvegarde ne la coupe pas : l'app se ferme d'elle-même ensuite
     event.preventDefault();
+    if (quitting) return;
     quitting = true;
-    surveillance?.arreter();
-    lectureReseau.arreter().catch(() => {});
-    const arreter = () => arreterEtFermer();
-    if (sauvegarde.aFaire(reglagesSauvegarde(), 'fermeture') || sauvegardeEnCours) {
-      trace('sauvegarde avant fermeture');
-      Promise.race([sauvegardeEnCours || lancerSauvegarde('fermeture'), new Promise(r => setTimeout(r, 120000))]).finally(arreter);
-      return;
-    }
-    arreter();
+    fermerApp().catch(() => arreterEtFermer());
   });
+}
+
+async function fermerApp() {
+  const reste = await viderFenetres();
+  if (reste && !await fermerQuandMeme(win, reste)) { quitting = false; return; }
+  // Quitter (Cmd+Q) ne passe pas par la fermeture de la fenêtre : sa place se retient ici
+  try { retenirPlace(win); } catch { /* réglages illisibles : la fenêtre s'ouvrira à sa taille habituelle */ }
+  // Pendant la dernière sauvegarde, plus rien ne doit être tapé : ce ne serait plus enregistré
+  for (const f of fenetres) cacher(f);
+  surveillance?.arreter();
+  lectureReseau.arreter().catch(() => {});
+  const arreter = () => arreterEtFermer();
+  if (sauvegarde.aFaire(reglagesSauvegarde(), 'fermeture') || sauvegardeEnCours) {
+    trace('sauvegarde avant fermeture');
+    Promise.race([sauvegardeEnCours || lancerSauvegarde('fermeture'), new Promise(r => setTimeout(r, 120000))]).finally(arreter);
+    return;
+  }
+  arreter();
 }
 
 function arreterEtFermer() {

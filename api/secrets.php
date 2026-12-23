@@ -16,6 +16,7 @@ function motsSecret($mots): array {
 // Les secrets, nettoyés : un savoir est soit « dès le départ », soit une scène d'un épisode
 function lireSecrets(PDO $db): array {
     $brut = lireNoteJson($db, 'secrets')['secrets'] ?? [];
+    $fiches = $brut ? fichesParNom($db) : null;
     $secrets = [];
     foreach (is_array($brut) ? $brut : [] as $s) {
         if (!is_array($s) || !preg_match('/^s[a-f0-9]{8}$/', (string)($s['id'] ?? ''))) continue;
@@ -23,6 +24,7 @@ function lireSecrets(PDO $db): array {
         foreach ((array)($s['savent'] ?? []) as $nom => $q) {
             $nom = mb_substr(trim(texteCorps($nom)), 0, 60);
             if ($nom === '') continue;
+            $nom = nomDeNote($fiches, $nom);
             if ($q === 'depart') $savent[$nom] = 'depart';
             elseif (is_array($q) && is_numeric($q['ep'] ?? null)) $savent[$nom] = ['ep' => (int)$q['ep'], 'i' => max(0, (int)($q['i'] ?? 0))];
         }
@@ -43,12 +45,12 @@ function lireSecrets(PDO $db): array {
 function scenesSecrets(PDO $db): array {
     $fiches = fichesParNom($db);
     // Relire tous les scripts prend une seconde : on garde le découpage tant que rien n'a changé
-    $empreinte = md5('v2' . json_encode($fiches) . json_encode($db->query('SELECT e.id, e.numero_episode, e.code, e.titre, s.numero, e.date_diege, e.est_flashback, e.texte_episode FROM episodes e JOIN saisons s ON s.id = e.saison_id ORDER BY e.id')->fetchAll(PDO::FETCH_NUM)));
+    $empreinte = md5('v3' . json_encode([$fiches->personnages, reglesNoms()]) . json_encode($db->query('SELECT e.id, e.numero_episode, e.code, e.titre, s.numero, e.date_diege, e.est_flashback, e.texte_episode FROM episodes e JOIN saisons s ON s.id = e.saison_id ORDER BY e.id')->fetchAll(PDO::FETCH_NUM)));
     $cache = dirname(DB_PATH) . '/secrets-scenes.json';
     $lu = is_file($cache) ? json_decode((string)file_get_contents($cache), true) : null;
     if (($lu['empreinte'] ?? '') === $empreinte && is_array($lu['episodes'] ?? null)) return $lu['episodes'];
     $episodes = [];
-    $noms = [];
+    $noms = $reunis = [];
     $rang = 0;
     foreach ($db->query('SELECT e.id, e.numero_episode, e.code, e.titre, e.texte_episode, e.date_diege, e.est_flashback, s.numero AS saison FROM episodes e JOIN saisons s ON s.id = e.saison_id ORDER BY s.numero, e.numero_episode, e.id')->fetchAll() as $e) {
         $scenes = [];
@@ -59,12 +61,15 @@ function scenesSecrets(PDO $db): array {
             foreach ($lu['lignes'] as [$i, $quiBrut, $t]) {
                 // Les lignes d'action sont gardées sans locuteur : un objet se décrit souvent hors dialogue
                 if ($quiBrut === null || $quiBrut === '') { $parScene[$i][] = ['', (string)$t]; continue; }
-                $parScene[$i][] = [$noms[$quiBrut] ??= nomAffiche($fiches, (string)$quiBrut)['nom'], (string)$t];
+                // « PAUL ET LÉA » : la réplique est aux deux, et chacun est dans la scène
+                $noms[$quiBrut] ??= array_values(array_unique(array_map(fn($n) => nomAffiche($fiches, $n)['nom'], (matcherPersonnageDepuisNom((string)$quiBrut, $fiches->personnages) ? [] : nomsReunis((string)$quiBrut)) ?: [(string)$quiBrut])));
+                $parScene[$i][] = [implode(' et ', $noms[$quiBrut]), (string)$t];
+                if (count($noms[$quiBrut]) > 1) $reunis[implode(' et ', $noms[$quiBrut])] = $noms[$quiBrut];
             }
             foreach ($lu['scenes'] as $i => [$slug]) {
                 if ($i === 0 && !isset($parScene[0])) continue;
                 $lignes = $parScene[$i] ?? [];
-                $scenes[] = ['i' => $i, 'slug' => (string)$slug, 'qui' => array_values(array_filter(array_unique(array_column($lignes, 0)), fn($q) => $q !== '')), 'lignes' => $lignes];
+                $scenes[] = ['i' => $i, 'slug' => (string)$slug, 'qui' => array_values(array_unique(array_merge(...array_map(fn($q) => $reunis[$q] ?? ($q === '' ? [] : [$q]), array_column($lignes, 0))))), 'lignes' => $lignes];
             }
         }
         $episodes[] = [
@@ -80,8 +85,7 @@ function scenesSecrets(PDO $db): array {
 }
 
 function extraitSecret(string $texte, string $mot): string {
-    $bas = mb_strtolower($texte);
-    $p = mb_strpos($bas, $mot);
+    $p = mb_strpos(mb_strtolower($texte), typoSimple($mot));
     if ($p === false) return mb_substr($texte, 0, 120);
     $debut = max(0, $p - 50);
     return ($debut ? '…' : '') . mb_substr($texte, $debut, 120) . (mb_strlen($texte) > $debut + 120 ? '…' : '');
@@ -89,7 +93,7 @@ function extraitSecret(string $texte, string $mot): string {
 
 function contientMot(string $texte, string $mot): bool {
     // Le mot entier, pas un bout d'un autre mot (« or » ne doit pas trouver « dehors »)
-    return (bool)preg_match('/(?<![\p{L}\p{N}])' . preg_quote($mot, '/') . '(?![\p{L}\p{N}])/iu', $texte);
+    return (bool)preg_match('/(?<![\p{L}\p{N}])' . preg_quote(typoSimple($mot), '/') . '(?![\p{L}\p{N}])/iu', $texte);
 }
 
 // Pour chaque secret : qui en parle avant de le savoir, qui l'entend sans être noté,
@@ -103,7 +107,7 @@ function analyserSecrets(array $secrets, array $episodes): array {
         $moment = function (string $nom) use ($savent, $pos): ?int {
             $q = $savent[$nom] ?? null;
             if ($q === 'depart') return -1;
-            if (is_array($q) && isset($pos[$q['ep']])) return $pos[$q['ep']]['rang'] * 10000 + $q['i'];
+            if (is_array($q) && isset($pos[$q['ep']])) return $pos[$q['ep']]['rang'] * 10000 + min(9999, $q['i']);
             return null;
         };
         $alertes = [];
@@ -119,13 +123,17 @@ function analyserSecrets(array $secrets, array $episodes): array {
                     foreach ($s['mots'] as $m) if (contientMot($texte, $m)) { $mot = $m; break; }
                     if ($mot === null) continue;
                     $mentions++;
-                    $m = $moment($qui);
-                    if (($m === null || $m > $ici) && !isset($alertes[$qui])) {
-                        $alertes[$qui] = $lieu + ['nom' => $qui, 'extrait' => extraitSecret($texte, $mot), 'type' => $m === null ? 'jamais' : 'tot'];
+                    // Une réplique dite à deux compte pour chacun
+                    $parlent = in_array($qui, $sc['qui'], true) ? [$qui] : array_intersect($sc['qui'], explode(' et ', $qui));
+                    foreach ($parlent as $q) {
+                        $m = $moment($q);
+                        if (($m === null || $m > $ici) && !isset($alertes[$q])) {
+                            $alertes[$q] = $lieu + ['nom' => $q, 'extrait' => extraitSecret($texte, $mot), 'type' => $m === null ? 'jamais' : 'tot'];
+                        }
                     }
                     // Ceux qui sont dans la scène et ne sont notés nulle part l'ont peut-être appris là
                     foreach ($sc['qui'] as $autre) {
-                        if ($autre === $qui || $moment($autre) !== null || isset($suggestions[$autre])) continue;
+                        if (in_array($autre, $parlent, true) || $moment($autre) !== null || isset($suggestions[$autre])) continue;
                         $suggestions[$autre] = $lieu + ['nom' => $autre, 'par' => $qui, 'extrait' => extraitSecret($texte, $mot)];
                     }
                 }
@@ -137,7 +145,7 @@ function analyserSecrets(array $secrets, array $episodes): array {
             $e = $pos[$q['ep']] ?? null;
             $sc = $e ? array_values(array_filter($e['scenes'], fn($x) => $x['i'] === $q['i']))[0] ?? null : null;
             if (!$e) $absents[] = ['nom' => $nom, 'raison' => 'épisode supprimé'];
-            elseif (!$sc) $absents[] = ['nom' => $nom, 'raison' => 'scène introuvable', 'code' => $e['code']];
+            elseif (!$sc) $absents[] = ['nom' => $nom, 'raison' => $q['i'] >= SB_RESERVE ? 'scène retirée du script' : 'scène introuvable', 'code' => $e['code']];
             elseif (!in_array($nom, $sc['qui'], true)) $absents[] = ['nom' => $nom, 'raison' => 'ne parle pas dans cette scène', 'code' => $e['code'], 'slug' => $sc['slug']];
         }
         $analyse[$s['id']] = [
@@ -157,7 +165,7 @@ function ironieSecrets(array $secrets, array $episodes): array {
     foreach ($episodes as $e) $pos[$e['id']] = $e['rang'];
     $moment = function ($q) use ($pos): ?int {
         if ($q === 'depart') return -1;
-        if (is_array($q) && isset($pos[$q['ep']])) return $pos[$q['ep']] * 10000 + $q['i'];
+        if (is_array($q) && isset($pos[$q['ep']])) return $pos[$q['ep']] * 10000 + min(9999, $q['i']);
         return null;
     };
     $parEp = [];
@@ -187,9 +195,11 @@ function ironieSecrets(array $secrets, array $episodes): array {
 // Les personnages de la série, ceux qui parlent sans fiche compris, les plus présents d'abord
 function personnagesSerie(PDO $db, array $episodes): array {
     $personnages = [];
-    foreach ($db->query('SELECT prenom, nom_affichage, couleur_identite, est_principal FROM personnages ORDER BY est_principal DESC, prenom')->fetchAll() as $p) {
-        $nom = trim((string)($p['prenom'] ?: $p['nom_affichage']));
-        if ($nom !== '' && !isset($personnages[$nom])) $personnages[$nom] = ['nom' => $nom, 'couleur' => (string)$p['couleur_identite'], 'principal' => (int)$p['est_principal'] === 1];
+    $fiches = $db->query('SELECT id, prenom, nom, nom_affichage, couleur_identite, est_principal FROM personnages ORDER BY est_principal DESC, prenom')->fetchAll();
+    $courts = nomsCourts($fiches);
+    foreach ($fiches as $p) {
+        $nom = $courts[(int)$p['id']];
+        if ($nom !== '' && !isset($personnages[$nom])) $personnages[$nom] = ['nom' => $nom, 'couleur' => (string)$p['couleur_identite'], 'principal' => (int)$p['est_principal'] === 2];
     }
     // Ceux qui parlent sans avoir de fiche comptent aussi ; les plus présents d'abord
     foreach ($personnages as &$p) $p['scenes'] = 0;
@@ -233,7 +243,7 @@ function handleSecrets(PDO $db, string $method, array $body): void {
             if (array_key_exists('texte', $body)) $secrets[$i]['texte'] = mb_substr(trim(texteCorps($body['texte'])), 0, 300) ?: $secrets[$i]['texte'];
             if (array_key_exists('mots', $body)) $secrets[$i]['mots'] = motsSecret(is_array($body['mots']) ? $body['mots'] : explode(',', texteCorps($body['mots'])));
         } elseif ($action === 'savoir') {
-            $nom = mb_substr(trim(texteCorps($body['nom'] ?? '')), 0, 60);
+            $nom = nomDeNote(fichesParNom($db), mb_substr(trim(texteCorps($body['nom'] ?? '')), 0, 60));
             $savent = (array)$secrets[$i]['savent'];
             $q = $body['quand'] ?? null;
             if ($nom === '') $erreur = 'Personnage manquant';
@@ -281,14 +291,16 @@ function handleSecrets(PDO $db, string $method, array $body): void {
 const FILS_VIDES = ['avec', 'dans', 'pour', 'sans', 'sous', 'chez', 'mais', 'donc', 'elle', 'elles', 'nous', 'vous', 'leur', 'leurs', 'cette', 'celui', 'celle', 'quand', 'comme', 'tout', 'tous', 'toute', 'toutes', 'plus', 'moins', 'très', 'fait', 'faire', 'être', 'avoir', 'entre', 'vers', 'depuis', 'encore', 'jamais', 'aussi', 'alors', 'notre', 'votre', 'quoi', 'dont'];
 
 // Sans mots-clés choisis, les mots qui portent le titre du fil : « La clé du grenier » → clé, grenier
-function motsFil(string $titre): array {
+function motsFil(string $titre, array $prenoms = []): array {
     preg_match_all('/[\p{L}\p{N}][\p{L}\p{N}\'-]*/u', mb_strtolower($titre), $m);
     $mots = [];
     foreach ($m[0] as $w) {
         $w = preg_replace("/^[a-z]'/u", '', $w);
         if (mb_strlen($w) >= 3 && !in_array($w, FILS_VIDES, true) && !in_array($w, ['les', 'des', 'une', 'qui', 'que', 'est', 'son', 'ses', 'sur', 'par', 'pas', 'aux', 'ces', 'mes', 'tes'], true)) $mots[] = $w;
     }
-    return array_values(array_unique($mots)) ?: [mb_strtolower(trim($titre))];
+    // « La lettre de Paul » : Paul est nommé partout, c'est la lettre qu'on cherche
+    $sans = array_filter($mots, fn($w) => !isset($prenoms[normaliserNomPersoPourMatch($w)]));
+    return array_values(array_unique($sans ?: $mots)) ?: [mb_strtolower(trim($titre))];
 }
 
 function filsMentions(PDO $db): array {
@@ -303,10 +315,11 @@ function filsMentions(PDO $db): array {
     $dernierEcrit = -1;
     foreach ($episodes as $e) { $rang[$e['id']] = $e; if ($e['scenes']) $dernierEcrit = $e['rang']; }
     $resultat = [];
+    $prenoms = nomsDesFiches();
     foreach ($fils as $f) {
         $id = (int)$f['id'];
         $auto = !isset($choisis[$id]) || !is_array($choisis[$id]) || !$choisis[$id];
-        $mots = $auto ? motsFil((string)$f['titre']) : motsSecret($choisis[$id]);
+        $mots = $auto ? motsFil((string)$f['titre'], $prenoms) : motsSecret($choisis[$id]);
         $eps = [];
         foreach ($episodes as $e) {
             $n = 0;

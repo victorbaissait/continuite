@@ -16,6 +16,31 @@ const ECRITURE_VUES = {
   episode: [['preparer', 'Préparer'], ['sequencier', 'Séquencier'], ['liege', 'Tableau de liège'], ['brouillon', 'Brouillon'], ['lecture', 'Lecture à la table'], ['versions', 'Versions'], ['structure', 'Structure'], ['gags', 'Gags par page'], ['memoire', 'Mémoire'], ['retrouver', 'Retrouver']],
 };
 const ECRITURE_ETAT_KEY = 'lemenu_ecriture';
+// L'exemple montré dans un brouillon vide : la mise en forme que l'app sait lire pour chaque type de projet
+const BROUILLON_EXEMPLE = {
+  serie: 'INT. CUISINE — JOUR\n\nPAUL MARTIN\nUne réplique…',
+  theatre: 'PAUL, MARIE\n\n(Un salon. Paul entre.)\n\nPAUL. — Une réplique…\n\nMARIE, à part. — Une autre…',
+  roman: 'Paul entra dans la cuisine.\n\n— Une réplique, dit-il.\n\n***\n\nTrois astérisques ouvrent une autre scène…',
+  bd: 'CASE 1\nLa cuisine, au matin.\n\nPAUL : Une bulle…\n\nCASE 2\nMARIE : Une autre bulle…\nSFX : CLAC',
+  pub: 'PLAN 1\nIMAGE : Une cuisine, au matin [3 s]\nPAUL : Une réplique…\n\nPLAN 2\nIMAGE : Le produit\nVO : La voix off…\nMENTION : La mention légale…',
+  jeu: 'LIEU : La cuisine\nCe que le joueur découvre…\nOBJET : corde\nSORTIE : Le port [si corde]\n\nPAUL : Une réplique…\n>> Une réponse du joueur',
+};
+// Ce qui ouvre une case, un plan, un lieu ou une scène de théâtre : les mêmes signes que dans api/bd.php et api/genres.php
+const OUVRE_UNITE = {
+  bd: /^(?:#{1,6}\s+)?(?:\*\*|__)?(?:case|vignette|panel|panneau|image|cadre|planche|page|pl\.)\s*\d/i,
+  pub: /^(?:#{1,6}\s+|[-*•]\s+)?(?:plan|spot|campagne)\s*\d/i,
+  jeu: /^(?:#{1,6}\s+)?lieu\s*:/i,
+  theatre: /^(?:#{1,6}\s+)?(?:acte|sc[èe]ne|tableau)\s+(?:[IVXLC\d]+|premi[èe]re?|unique|derni[èe]re?)(?!\p{L})/iu,
+};
+// Le titre de la liste des personnages, dont le premier paragraphe décrit : le même motif est dans api/genres.php
+const THEATRE_LISTE = /^(?:les\s+)?(?:personnages|distribution|r[ôo]les)\s*[:.]?$/iu;
+const THEATRE_INDICATION = /^(?:NOIR|RIDEAU|SILENCE|ENTRACTE|MUSIQUE|LUMI[ÈE]RES?|D[ÉE]CORS?|FIN)[ .]*$/;
+// Et ce qui propose les noms pendant la frappe ; un roman n'écrit pas les noms en capitales
+const BROUILLON_AIDE = {
+  serie: 'Tape un nom en capitales ou INT. pour voir les propositions.',
+  roman: '',
+  autre: 'Tape un nom en capitales pour voir les propositions.',
+};
 const ECRITURE_CHECKLIST = ['Une envie claire pour chaque personnage', 'Un enjeu qui monte dans chaque scène', 'Un rappel d\'un gag ou d\'un épisode passé', 'Une fin qui ouvre sur la suite'];
 
 const Ecriture = {
@@ -68,7 +93,7 @@ const Ecriture = {
   rechR: '',
   rechCasse: false,
   rechMot: false,
-  _sceneTiree: null,
+  _tenue: null,
 
   async init() {
     this._lireEtat();
@@ -80,8 +105,10 @@ const Ecriture = {
         <div class="an-vue" id="ec-vue"><p class="an-note">Lecture des scripts…</p></div>
       </div>
     `;
-    const [data, x, notes, promesses, gags, episodes, personnages] = await Promise.all([
-      api.get('analyse_data'), api.get('ecriture_data'), api.get('analyse_notes'),
+    // Une note envoyée pendant les lectures reviendrait dans son ancienne version : ce qui attend part d'abord
+    await this.viderNotes();
+    const [data, x, , promesses, gags, episodes, personnages] = await Promise.all([
+      api.get('analyse_data'), api.get('ecriture_data'), this.relireNotes(),
       api.get('promesses').catch(() => []), api.get('ecriture_gags'), api.get('episodes'), DataStore.get('personnages'),
     ]);
     this.personnages = personnages || [];
@@ -89,15 +116,15 @@ const Ecriture = {
     this._modele = null;
     this.d = AnalyseCalcul.preparer(data);
     this.x = x;
-    this.notes = notes || {};
     this.promesses = promesses || [];
     this.gags = gags || [];
     this.fiches = new Map(episodes.map(e => [Number(e.id), e]));
     this.ordre = this.d.eps;
     this.rang = new Map(this.ordre.map((e, i) => [e.id, i]));
+    this._retrouverSecours();
     if (!this.ordre.length) {
       this.d = null;
-      document.getElementById('ec-vue').innerHTML = '<section class="an-carte"><p class="an-note">Aucun épisode pour l\'instant. Ajoute le premier dans l\'onglet Épisodes.</p></section>';
+      document.getElementById('ec-vue').innerHTML = '<section class="an-carte"><p class="an-note">Aucun épisode pour l\'instant : l\'onglet Épisodes permet d\'en ajouter.</p></section>';
       return;
     }
     this.ordre.forEach(e => {
@@ -146,7 +173,9 @@ const Ecriture = {
   // ─── Outils ──────────────────────────────────────────────────────────────
 
   _code: e => `S${e.sa}E${String(e.n).padStart(2, '0')}`,
-  _plat: t => String(t).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, ''),
+  // Hors de la page (PDF, fichier, envoi à un lecteur), rien ne traduit « S1E02 » : dans un roman, on écrit nous-mêmes « Ch02 »
+  _codeDit: e => (e ? Roman.traduire(Ecriture._code(e)) : ''),
+  _plat: t => sansAccent(t),
 
   _lien(label, action, valeur = '', classe = '') {
     return `<button type="button" class="ec-lien ${classe}" data-a="${esc(action)}" data-v="${esc(valeur)}" onclick="Ecriture.agir(this)">${label}</button>`;
@@ -163,9 +192,10 @@ const Ecriture = {
   regler(cle, valeur, champId) {
     this[cle] = valeur;
     const champ = champId ? document.getElementById(champId) : null;
-    this.rendreVue();
-    const recree = champId ? document.getElementById(champId) : null;
-    if (champ && recree && champ !== recree) {
+    if (!champ) { Saisie.apres(this, 'rendreVue'); return; }
+    Saisie.garder(() => this.rendreVue());
+    const recree = document.getElementById(champId);
+    if (recree && champ !== recree) {
       recree.replaceWith(champ);
       champ.focus();
     }
@@ -188,16 +218,21 @@ const Ecriture = {
 
   // ─── À revoir : tous les commentaires laissés dans les brouillons de la série, en une liste ───
 
+  // Une liste ou un réglage gardé dans les notes. Abîmé (projet venu d'ailleurs), il compte pour vide : la vue s'ouvre quand même
+  _gardee(cle, vide) {
+    let v = null;
+    try { v = JSON.parse(this.notes[cle] || 'null'); } catch (e) { /* abîmé */ }
+    return v && typeof v === 'object' && Array.isArray(v) === Array.isArray(vide) ? v : vide;
+  },
+
   _tousCommentaires() {
     const ids = new Set(this.ensemble().map(e => e.id));
     return this.ordre.filter(e => ids.has(e.id)).flatMap(e => {
-      let liste = [];
-      try { liste = JSON.parse(this.notes[`commentaires:${e.id}`] || '[]'); } catch (x) { liste = []; }
       const lignes = String(this.notes[`brouillon:${e.id}`] || '').split('\n');
-      return (Array.isArray(liste) ? liste : []).map((c, rang) => {
+      return this._commentaires(e.id).map((c, rang) => {
         // Le commentaire suit sa ligne par son contenu, comme dans le brouillon
         const places = lignes.map((l, i) => (l.trim() === c.a ? i : -1)).filter(i => i >= 0).sort((a, b) => Math.abs(a - c.n) - Math.abs(b - c.n));
-        return { e, rang, t: String(c.t || ''), a: String(c.a || ''), ligne: places.length ? places[0] : -1 };
+        return { e, rang, t: c.t, a: c.a, ligne: places.length ? places[0] : -1 };
       });
     });
   },
@@ -208,8 +243,8 @@ const Ecriture = {
     if (!this._accueil || Date.now() - this._accueilLu > 60000) this._chargerAccueil();
     const a = this._accueil;
     if (!a) return '';
-    const jour = d => new Date(d).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' });
-    const jours = d => Math.floor((Date.now() - new Date(d).getTime()) / 86400000);
+    const jour = d => dateLocale(d).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' });
+    const jours = d => Math.floor((Date.now() - dateLocale(d).getTime()) / 86400000);
     const revoir = this._tousCommentaires().length;
     const stat = (l, v, action = '', orange = false, titre = '') => `<div class="ec-rep-stat"${titre ? ` title="${esc(titre)}"` : ''}><span class="an-note">${action ? this._lien(l, 'aller', action) : l}</span><strong ${orange ? 'class="ec-orange"' : ''}>${v}</strong></div>`;
     const sauvegarde = a.sauvegarde === undefined ? '' : a.sauvegarde
@@ -236,7 +271,7 @@ const Ecriture = {
       envoi: envois[0] ? { date: envois[0].dernier_envoi, nom: envois[0].nom } : null,
       sauvegarde: sauvegarde === undefined ? undefined : (sauvegarde && sauvegarde.resultat && sauvegarde.resultat.ok ? sauvegarde.resultat.date : (sauvegarde && sauvegarde.derniere) || null),
     };
-    if (this.vue === 'reprendre' && this.d && document.getElementById('ec-barre')) this.rendreVue();
+    if (this.vue === 'reprendre' && this.d && document.getElementById('ec-barre')) Saisie.garder(() => this.rendreVue());
   },
 
   vueARevoir() {
@@ -262,12 +297,12 @@ const Ecriture = {
 
   async commentaireFait(valeur) {
     const [id, rang] = String(valeur).split(':').map(Number);
-    let liste = [];
-    try { liste = JSON.parse(this.notes[`commentaires:${id}`] || '[]'); } catch (x) { liste = []; }
+    const liste = this._commentaires(id);
     if (!liste[rang]) return;
     liste.splice(rang, 1);
-    await this.note(`commentaires:${id}`, liste.length ? JSON.stringify(liste) : '');
+    const envoi = this.note(`commentaires:${id}`, liste.length ? JSON.stringify(liste) : '');
     this.rendreVue();
+    await envoi;
   },
 
   ouvrirEpisode(id) {
@@ -283,19 +318,217 @@ const Ecriture = {
     this._sceneLue = s.lignes;
     modal.open(`
       <h2 class="an-titre">S${s.sa}E${String(s.n).padStart(2, '0')} — ${esc(s.t)}</h2>
-      <p class="an-label">${esc(s.slug)}</p>
+      <p class="an-label">${esc(lieuScene(s.slug))}</p>
       <div class="an-ligne">
         <button type="button" class="btn btn-secondary btn-sm" onclick="Ecriture.lire(Ecriture._sceneLue)">▶ Lire la scène</button>
         <button type="button" class="btn btn-ghost btn-sm" onclick="Ecriture.arreterLecture()">Arrêter</button>
       </div>
-      <div class="ec-script">${s.lignes.map(l => (l.qui ? `<p class="ec-replique"><strong>${esc(l.qui)}</strong>${esc(l.texte)}</p>` : `<p class="an-note">${esc(l.texte)}</p>`)).join('')}</div>
+      <div class="ec-script vo-brut">${s.lignes.map(l => (l.qui ? `<p class="ec-replique"><strong>${esc(l.qui)}</strong>${esc(l.texte)}</p>` : `<p class="an-note">${esc(l.texte)}</p>`)).join('')}</div>
     `);
   },
 
-  async note(cle, valeur) {
+  // Ce qui n'est pas confirmé par le serveur : tant qu'une note est ici, rien ne doit la remplacer à l'écran
+  _nonGardees: new Map(),
+  _files: {},
+  // Chaque note telle que le serveur l'avait la dernière fois : de quoi voir qu'une autre fenêtre l'a changée
+  _connues: null,
+
+  prendreNotes(notes) {
+    this.notes = notes && typeof notes === 'object' ? notes : {};
+    this._connues = { ...this.notes };
+  },
+
+  // Relit toutes les notes sans perdre ce qui n'est pas encore parti
+  async relireNotes() {
+    await this.viderNotes();
+    const anciennes = this.notes;
+    this._posees = new Map();
+    this.prendreNotes(await api.get('analyse_notes'));
+    const mettre = (liste, cle, v) => { if (v === '' || v === null || v === undefined) delete liste[cle]; else liste[cle] = v; };
+    // Enregistré, envoyé ou tapé pendant la lecture : plus récent que ce que le serveur vient de rendre
+    for (const [cle, v] of this._posees) { mettre(this.notes, cle, v); mettre(this._connues, cle, v); }
+    for (const [cle, v] of this._nonGardees) mettre(this.notes, cle, v);
+    for (const cle of Object.keys(this._notesAttente)) mettre(this.notes, cle, anciennes?.[cle]);
+  },
+
+  // Une note enregistrée dans une autre fenêtre. Le brouillon affiché ici attend le retour sur la fenêtre (_resynchroniser)
+  noteAilleurs(cle, valeur) {
+    if (!this._connues || (cle === `brouillon:${this.epId}` && document.getElementById('ec-brouillon'))) return;
+    if (this._notesAttente[cle] !== undefined || this._nonGardees.has(cle)) return;
+    for (const l of [this.notes, this._connues]) { if (valeur === '') delete l[cle]; else l[cle] = valeur; }
+    if (!this._regarde(cle)) return;
+    clearTimeout(this._ailleurs);
+    this._ailleurs = setTimeout(() => this._remontrer(), 200);
+  },
+
+  // Une fenêtre où l'on écrit enregistre sans arrêt : l'autre ne se redessine que pour ce qu'elle montre.
+  // Une lecture, une animatique ou un enregistrement en cours ne s'arrêtent pas pour une note venue d'ailleurs
+  _regarde(cle) {
+    const vues = [
+      [/^(brouillon|commentaires):/, ['reprendre', 'arevoir']],
+      [/^(reprise$|seances|sprints$)/, ['reprendre', 'objectifs', 'annee']],
+      [/^lecture:/, []],
+    ].find(([motif]) => motif.test(cle))?.[1];
+    return vues ? vues.includes(this.vue) : !['storyboard', 'lecture', 'versions'].includes(this.vue);
+  },
+
+  // Redessine la vue ouverte après un changement venu d'ailleurs, sans toucher à ce qu'on est en train d'écrire
+  _remontrer() {
+    if (this.vue !== 'brouillon' && this.d && document.getElementById('ec-barre')) Saisie.garder(() => this.rendreVue());
+  },
+
+  async _poser(cle, valeur) {
+    let texte = valeur ?? '';
+    for (let essai = 0; essai < 5; essai++) {
+      const connue = this._connues?.[cle] ?? '';
+      const r = await api.put('analyse_notes', { cle, valeur: texte, ...(this._connues ? { avant: connue } : {}) });
+      if (r?.version) toast('Ce brouillon avait changé dans une autre fenêtre : son texte est gardé dans les Versions.', 'info');
+      if (r?.ok !== false) break;
+      const ailleurs = String(r.ailleurs ?? '');
+      texte = reunirNotes(connue, texte, ailleurs, cle.startsWith('ecriture-notes:'));
+      if (ailleurs === '') delete this._connues[cle]; else this._connues[cle] = ailleurs;
+    }
+    if (this._connues) { if (texte === '') delete this._connues[cle]; else this._connues[cle] = texte; }
+    this._posees?.set(cle, texte);
+    Fenetres.dire({ note: cle, valeur: texte });
+    return texte;
+  },
+
+  // Une même note part toujours dans l'ordre où elle a été écrite, et seule la dernière version compte
+  note(cle, valeur) {
     if (valeur === '' || valeur === null) delete this.notes[cle];
     else this.notes[cle] = valeur;
-    await api.put('analyse_notes', { cle, valeur });
+    this._nonGardees.set(cle, valeur);
+    const envoi = (this._files[cle] || Promise.resolve()).then(async () => {
+      if (this._nonGardees.get(cle) !== valeur) return;
+      let garde;
+      try {
+        garde = await this._poser(cle, valeur);
+      } catch (e) {
+        this._signalerNonGarde(e.message);
+        throw e;
+      }
+      const reuni = garde !== (valeur ?? '');
+      if (this._nonGardees.get(cle) === valeur) {
+        this._nonGardees.delete(cle);
+        if (reuni) {
+          const attend = this._notesAttente[cle] !== undefined;
+          // Tapé depuis l'envoi : ce qui vient de l'autre fenêtre s'ajoute au nouveau texte
+          const suite = attend ? reunirNotes(valeur ?? '', String(this.notes[cle] ?? ''), garde, cle.startsWith('ecriture-notes:')) : garde;
+          if (suite === '') delete this.notes[cle]; else this.notes[cle] = suite;
+          const champ = cle === `ecriture-notes:${this.epId}` ? document.getElementById('ec-notes') : null;
+          if (champ) { const pos = champ.selectionStart; champ.value = suite; champ.setSelectionRange(pos, pos); } else if (this._regarde(cle)) this._remontrer();
+        }
+      } else if (reuni) {
+        // Une version plus récente attend son tour : elle part réunie avec ce que l'autre fenêtre a écrit
+        this.note(cle, reunirNotes(valeur ?? '', String(this._nonGardees.get(cle) ?? ''), garde, cle.startsWith('ecriture-notes:'))).catch(() => {});
+      }
+      if (this._alerte && !this._nonGardees.size) this._toutEstGarde();
+    });
+    this._files[cle] = envoi.catch(() => {});
+    return envoi;
+  },
+
+  // En revenant sur la fenêtre, le brouillon affiché est relu : il a pu changer dans une autre fenêtre ou un autre navigateur
+  async _resynchroniser() {
+    if (!this.epId || !this._connues) return;
+    const champ = document.getElementById('ec-brouillon');
+    // Une frappe en attente, un envoi en route ou raté : ce qui est à l'écran est plus récent que ce que le serveur connaît
+    if (!champ || this.enAttente()) return;
+    const id = this.epId;
+    const cle = `brouillon:${id}`;
+    const avant = champ.value;
+    const lire = async k => String((await api.get(`analyse_notes&cle=${encodeURIComponent(k)}`))?.valeur ?? '');
+    const brut = await lire(cle);
+    const ailleurs = brut.replace(/\r\n?/g, '\n');
+    const encore = () => !this.enAttente() && this.epId === id && champ.isConnected && champ.value === avant;
+    if (!encore() || ailleurs === avant) return;
+    const commentaires = await lire(`commentaires:${id}`);
+    // Le texte remplacé reste dans les Versions : si c'était lui le bon, on le retrouve
+    await this.instantane('Avant la version de l\'autre fenêtre', avant, id);
+    if (!encore()) return;
+    for (const [k, v] of [[cle, brut], [`commentaires:${id}`, commentaires]]) for (const l of [this.notes, this._connues]) { if (v === '') delete l[k]; else l[k] = v; }
+    const haut = champ.scrollTop;
+    Saisie.garder(() => this.rendreVue(), champ);
+    const neuf = document.getElementById('ec-brouillon');
+    if (neuf) neuf.scrollTop = haut;
+    toast('Ce brouillon a changé dans une autre fenêtre : il est à jour.', 'info');
+  },
+
+  // Quelque chose attend encore : une frappe, un envoi en cours, ou un envoi raté
+  enAttente() {
+    return Object.keys(this._notesAttente).length > 0 || this._nonGardees.size > 0;
+  },
+
+  // Un enregistrement raté reste affiché et réessayé jusqu'à ce qu'il passe ; une copie de secours attend dans la page
+  _signalerNonGarde(message) {
+    try { localStorage.setItem(cleProjet('ecriture_secours'), JSON.stringify([...this._nonGardees])); } catch (e) { /* trop gros : le texte reste à l'écran */ }
+    clearTimeout(this._reessai);
+    this._reessai = setTimeout(() => this.reessayer(), 5000);
+    if (!this._alerte) {
+      this._alerte = document.createElement('div');
+      this._alerte.id = 'non-enregistre';
+      this._alerte.setAttribute('role', 'alert');
+      document.body.appendChild(this._alerte);
+    }
+    this._alerte.innerHTML = `<span><strong>Pas encore enregistré.</strong> ${esc(message)} Ne ferme pas l'app : un nouvel essai part toutes les 5 secondes.</span>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="Ecriture.reessayer()">Réessayer</button>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="Ecriture.copierNonGarde()">Copier le texte</button>`;
+  },
+
+  async reessayer() {
+    clearTimeout(this._reessai);
+    // Une note retouchée depuis partira d'elle-même : renvoyer l'ancienne la remettrait à la place de la nouvelle
+    await Promise.all([...this._nonGardees].filter(([cle]) => this._notesAttente[cle] === undefined).map(([cle, v]) => this.note(cle, v).catch(() => {})));
+  },
+
+  async copierNonGarde() {
+    const texte = [...this._nonGardees].filter(([cle]) => cle.startsWith('brouillon:')).map(([, v]) => v).join('\n\n') || [...this._nonGardees].map(([, v]) => v).join('\n\n');
+    try { await navigator.clipboard.writeText(texte); toast('Copié : colle-le dans un autre document pour être tranquille.'); } catch (e) { toast('Impossible de copier : sélectionne le texte et copie-le toi-même.', 'error'); }
+  },
+
+  _toutEstGarde() {
+    clearTimeout(this._reessai);
+    this._alerte.remove();
+    this._alerte = null;
+    try { localStorage.removeItem(cleProjet('ecriture_secours')); } catch (e) {}
+    toast('Tout est enregistré.');
+  },
+
+  // Au retour après une coupure : un brouillon jamais enregistré est rangé dans les Versions, sans toucher au texte actuel ;
+  // une autre note reprend sa place si elle est vide. Chaque texte ne quitte la copie de secours qu'une fois à l'abri.
+  async _retrouverSecours() {
+    if (this._nonGardees.size || this._retrouve) return;
+    const lieu = cleProjet('ecriture_secours');
+    let secours = [];
+    try { secours = JSON.parse(localStorage.getItem(lieu) || '[]'); } catch (e) { secours = []; }
+    if (!Array.isArray(secours) || !secours.length) { try { localStorage.removeItem(lieu); } catch (e) { /* rien */ } return; }
+    this._retrouve = true;
+    const reste = [];
+    try {
+      for (const entree of secours) {
+        const [cle, texte] = Array.isArray(entree) ? entree : [];
+        if (typeof cle !== 'string' || typeof texte !== 'string' || !texte.trim() || texte === this.notes[cle]) continue;
+        const id = Number(cle.match(/^brouillon:(\d+)$/)?.[1]);
+        // L'épisode n'existe plus : son texte n'a plus de place
+        if (id && !this.rang.has(id)) continue;
+        try {
+          if (id) {
+            await this.instantane('Texte jamais enregistré, retrouvé', texte, id);
+            toast(`Un texte qui n'avait pas pu être enregistré a été retrouvé : il est dans les Versions de ${this._code(this.ordre[this.rang.get(id)])}.`, 'info');
+          } else if (!this.notes[cle]) {
+            await this._poser(cle, texte);
+            this.notes[cle] = texte;
+          }
+        } catch (e) { reste.push(entree); }
+      }
+      // Une nouvelle panne a pu écrire une copie plus récente entre-temps : elle ne s'efface pas
+      if (!this._nonGardees.size) {
+        if (reste.length) localStorage.setItem(lieu, JSON.stringify(reste));
+        else localStorage.removeItem(lieu);
+      }
+    } catch (e) { /* le stockage du navigateur est fermé : rien de plus à faire */ }
+    this._retrouve = false;
   },
 
   // ─── Calculs : tout se lit à partir d'une position dans la série ─────────
@@ -660,7 +893,6 @@ const Ecriture = {
     if (this.vue === 'gags') this._chargerGags();
     if (this.vue === 'depouillement') this._chargerDepouillement();
     if (['pov', 'rythme', 'fins', 'temps', 'fils'].includes(this.vue)) this._chargerRoman();
-    if (this.vue === 'rythme') this._chargerTension();
     if (['actes', 'sequences', 'parActe', 'travail', 'revisions'].includes(this.vue)) this._chargerFilm();
     if (['planches', 'bulles', 'tourne', 'decoupage', 'cheminfer'].includes(this.vue)) this._chargerBD();
     if (this.vue === 'production') this._chargerProduction();
@@ -677,6 +909,7 @@ const Ecriture = {
     if (this.vue === 'tournage') Tournage.ouvrir();
     if (['presence', 'distribution', 'parole', 'didascalies', 'campagne', 'spot', 'carte', 'enigmes', 'dialogues', 'inventaire'].includes(this.vue)) Genres.ouvrir();
     if (this.vue !== 'lecture') Lecture.arreter();
+    if (this.vue !== 'storyboard') Storyboard.arreter();
     if (['lecture', 'versions', 'arcs', 'continuite', 'budget'].includes(this.vue)) Atelier.ouvrir();
     if (this.vue === 'storyboard') Storyboard.ouvrir(this.ordre[this.rang.get(this.epId)]);
     if (this.vue === 'preparer') this.nouvelleIdee();
@@ -694,14 +927,14 @@ const Ecriture = {
   },
 
   _reprise() {
-    try { return JSON.parse(this.notes.reprise || 'null'); } catch (e) { return null; }
+    return this._gardee('reprise', null);
   },
 
   _noterReprise(champ) {
     const avant = champ.value.slice(0, champ.selectionStart);
     this.noterPlusTard('reprise', JSON.stringify({
       id: this.epId, pos: champ.selectionStart, ligne: avant.split('\n').length,
-      scene: (avant.match(/^\s*(?:INT|EXT)[.\s]/gim) || []).length, quand: this._jour(),
+      scene: lignesHorsCote(avant).filter(l => EN_TETE.test(l.trim())).length, quand: this._jour(),
     }));
   },
 
@@ -714,7 +947,7 @@ const Ecriture = {
 
   _depuis(jour) {
     const n = Math.round((new Date(`${this._jour()}T12:00:00`) - new Date(`${jour}T12:00:00`)) / 86400000);
-    return n <= 0 ? "aujourd'hui" : n === 1 ? 'hier' : `il y a ${n} jours`;
+    return n <= 0 ? "aujourd'hui" : n === 1 ? 'hier' : `il y a ${accorder(n, 'jours')}`;
   },
 
   _etapes(e) {
@@ -783,10 +1016,10 @@ const Ecriture = {
             <div class="ec-rep-titre">${esc(this._code(e))} — ${esc(e.t || 'Sans titre')}</div>
             <p class="an-note">${esc(lieu)}</p>
           </div>
-          ${note ? `<p class="ec-rep-note">Dernière note : ${esc(note.length > 140 ? `${note.slice(0, 140)}…` : note)}</p>` : ''}
+          ${note ? `<p class="ec-rep-note">Dernière note : <span class="vo-brut">${esc(note.length > 140 ? `${note.slice(0, 140)}…` : note)}</span></p>` : ''}
           <div class="ec-rep-boutons">
             <button type="button" class="btn btn-primary" onclick="Ecriture.continuer()">Reprendre l'écriture</button>
-            <button type="button" class="btn btn-secondary" onclick="Ecriture.ouvrirPortee()">Changer d'épisode</button>
+            <select class="ec-rep-changer" aria-label="Changer d'épisode" onchange="if (this.value) Ecriture.ouvrirBrouillon(this.value)"><option value="">Changer d'épisode…</option>${this.ordre.filter(x => x.id !== e.id).map(x => `<option value="${x.id}">${esc(this._code(x))}${x.t ? ` · ${esc(x.t)}` : ''}</option>`).join('')}</select>
           </div>
           <ol class="ec-rep-etapes" aria-label="Avancement">
             ${this._etapes(e).map(x => `<li class="${x.classe}"><button type="button" class="ec-lien" data-a="allerEtape" data-v="${x.vue}" onclick="Ecriture.agir(this)"><span aria-hidden="true">${x.marque}</span> ${esc(x.l)}</button></li>`).join('')}
@@ -796,9 +1029,9 @@ const Ecriture = {
           <section class="an-carte">
             <p class="an-label">Objectif du jour</p>
             ${b.objectif ? `
-              <div class="ec-rep-chiffre">${Analyse._fr(b.aujourdhui)} <small>/ ${Analyse._fr(b.objectif)} mots</small></div>
+              <div class="ec-rep-chiffre">${Analyse._fr(b.aujourdhui)} <small>/ ${accorder(Analyse._fr(b.objectif), 'mots')}</small></div>
               <div class="ec-rep-jauge" role="img" aria-label="${pct} % de l'objectif"><span style="width:${pct}%"></span></div>
-              <p class="an-note">${b.aujourdhui >= b.objectif ? 'Objectif atteint.' : `Il reste ${Analyse._fr(b.objectif - b.aujourdhui)} mots.`}</p>
+              <p class="an-note">${b.aujourdhui >= b.objectif ? 'Objectif atteint.' : `Il reste ${accorder(Analyse._fr(b.objectif - b.aujourdhui), 'mots')}.`}</p>
             ` : `
               <div class="ec-rep-chiffre">${Analyse._fr(b.aujourdhui)} <small>mots aujourd'hui</small></div>
               ${this._lien('Fixer un objectif', 'aller', 'objectifs')}
@@ -919,7 +1152,7 @@ const Ecriture = {
   },
 
   _htmlRepliques(liste) {
-    return liste.map(r => `<p class="ec-replique">${this._lien(`S${r.sa}E${String(r.n).padStart(2, '0')}`, 'ouvrirScene', `${r.id}:${r.sc}`)} ${esc(r.texte)}</p>`).join('') || '<p class="an-note">Aucune réplique.</p>';
+    return liste.map(r => `<p class="ec-replique">${this._lien(`S${r.sa}E${String(r.n).padStart(2, '0')}`, 'ouvrirScene', `${r.id}:${r.sc}`)} <span class="vo-brut">${esc(r.texte)}</span></p>`).join('') || '<p class="an-note">Aucune réplique.</p>';
   },
 
   // Limite les lectures de scripts à la portée choisie
@@ -971,13 +1204,13 @@ const Ecriture = {
       // Pas de teinte intermédiaire : ni le texte clair ni le foncé n'y seraient lisibles
       const fort = force > 0.6;
       const fond = Math.round(fort ? 60 + force * 40 : force * 55);
-      return `<button type="button" class="ec-case ${cle(a, b) === this.relPaire ? 'actif' : ''}" title="${esc(a)} et ${esc(b)} : ${Analyse._fr(v)} répliques enchaînées" data-a="voirPaire" data-v="${esc(cle(a, b))}" onclick="Ecriture.agir(this)" style="background:color-mix(in srgb, var(--accent) ${fond}%, var(--bg3));color:${fort ? 'var(--sur-accent)' : 'var(--text)'}">${Analyse._fr(v)}</button>`;
+      return `<button type="button" class="ec-case ${cle(a, b) === this.relPaire ? 'actif' : ''}" title="${esc(a)} et ${esc(b)} : ${accorder(Analyse._fr(v), 'répliques')} enchaînées" data-a="voirPaire" data-v="${esc(cle(a, b))}" onclick="Ecriture.agir(this)" style="background:color-mix(in srgb, var(--accent) ${fond}%, var(--bg3));color:${fort ? 'var(--sur-accent)' : 'var(--text)'}">${Analyse._fr(v)}</button>`;
     };
 
     return `
       <div class="an-ligne ec-filtres">
         ${this._nombre('ec-rel-nb', 'Personnages', 'relNombre')}
-        ${this._choix('ec-rel-saison', 'Saison', 'relSaison', [[0, 'Toutes'], ...this.d.saisons.filter(s => avant.some(e => e.sa === s.n)).map(s => [s.n, `Saison ${s.n}`])])}
+        ${this._choix('ec-rel-saison', 'Saison', 'relSaison', [[0, Roman.toutes], ...this.d.saisons.filter(s => avant.some(e => e.sa === s.n)).map(s => [s.n, `Saison ${s.n}`])])}
       </div>
       <div class="ec-relations">
         <section class="an-carte">
@@ -1020,7 +1253,7 @@ const Ecriture = {
     document.getElementById('ec-paire-titre').textContent = `${a} et ${b}, derniers échanges`;
     const liste = await api.get(`ecriture_echange&a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}${this._avantParam()}`);
     if (paire !== this.relPaire || !slot.isConnected) return;
-    slot.innerHTML = liste.map(x => `<div class="ec-echange">${this._lien(`S${x.sa}E${String(x.n).padStart(2, '0')}`, 'ouvrirScene', `${x.id}:${x.sc}`)}${x.lignes.map(([q, t]) => `<p class="ec-replique"><strong style="color:${Analyse._encre(Analyse._couleur(q))}">${esc(q)}</strong>${esc(t)}</p>`).join('')}</div>`).join('') || '<p class="an-note">Aucun échange avant ce point.</p>';
+    slot.innerHTML = liste.map(x => `<div class="ec-echange">${this._lien(`S${x.sa}E${String(x.n).padStart(2, '0')}`, 'ouvrirScene', `${x.id}:${x.sc}`)}${x.lignes.map(([q, t]) => `<p class="ec-replique"><strong style="color:${Analyse._encre(Analyse._couleur(q))}">${esc(q)}</strong><span class="vo-brut">${esc(t)}</span></p>`).join('')}</div>`).join('') || '<p class="an-note">Aucun échange avant ce point.</p>';
   },
 
   // ─── Gags ───────────────────────────────────────────────────────
@@ -1092,9 +1325,11 @@ const Ecriture = {
   async _chargerCommun() {
     const slot = document.getElementById('ec-commun');
     if (!slot || !this.repOuverte) return;
-    const [a, b] = this.repOuverte.split('|');
+    const paire = this.repOuverte;
+    const [a, b] = paire.split('|');
     const liste = await api.get(`ecriture_commun&a=${a}&b=${b}`);
-    slot.innerHTML = liste.map(l => `<p class="ec-replique"><strong>${esc(l.qui)}</strong>${esc(l.texte)}</p>`).join('') || '<p class="an-note">Aucune réplique entière en commun.</p>';
+    if (paire !== this.repOuverte || !slot.isConnected) return;
+    slot.innerHTML = liste.map(l => `<p class="ec-replique"><strong>${esc(l.qui)}</strong><span class="vo-brut">${esc(l.texte)}</span></p>`).join('') || '<p class="an-note">Aucune réplique entière en commun.</p>';
   },
 
   // ─── Retrouver ───────────────────────────────────────────────────────────
@@ -1107,7 +1342,7 @@ const Ecriture = {
         <label class="an-label" for="ec-r-perso">Dit par</label>
         <select id="ec-r-perso" onchange="Ecriture.setRecherche('rPerso', this.value)"><option value="">Tout le monde</option>${persos.map(([v, l]) => `<option value="${esc(v)}" ${this.rPerso === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
         ${this.portee === 'serie' || this.portee === 'episode' ? `<label class="an-label" for="ec-r-saison">Saison</label>
-        <select id="ec-r-saison" onchange="Ecriture.setRecherche('rSaison', Number(this.value))"><option value="0">Toutes</option>${this.d.saisons.map(s => `<option value="${s.n}" ${this.rSaison === s.n ? 'selected' : ''}>Saison ${s.n}</option>`).join('')}</select>` : ''}
+        <select id="ec-r-saison" onchange="Ecriture.setRecherche('rSaison', Number(this.value))"><option value="0">${Roman.toutes}</option>${this.d.saisons.map(s => `<option value="${s.n}" ${this.rSaison === s.n ? 'selected' : ''}>Saison ${s.n}</option>`).join('')}</select>` : ''}
         <label class="an-label" for="ec-r-lieu">Décor</label>
         <input id="ec-r-lieu" class="an-recherche" type="text" placeholder="cuisine…" value="${esc(this.rLieu)}" oninput="Ecriture.setRecherche('rLieu', this.value)">
         <label class="an-note"><input type="checkbox" ${this.rAction ? 'checked' : ''} onchange="Ecriture.setRecherche('rAction', this.checked)"> Didascalies aussi</label>
@@ -1137,7 +1372,7 @@ const Ecriture = {
     if (demande !== this._demande || !slot.isConnected) return;
     slot.innerHTML = `
       <p class="an-label">${Analyse._fr(r.total)} résultat(s)${r.total > r.resultats.length ? `, ${r.resultats.length} affichés` : ''}</p>
-      ${r.resultats.map(l => `<p class="ec-replique">${this._lien(`S${l.sa}E${String(l.n).padStart(2, '0')}`, 'ouvrirScene', `${l.id}:${l.sc}`)} ${l.qui ? `<strong>${esc(l.qui)}</strong>` : ''}${esc(l.texte)}</p>`).join('')}
+      ${r.resultats.map(l => `<p class="ec-replique">${this._lien(`S${l.sa}E${String(l.n).padStart(2, '0')}`, 'ouvrirScene', `${l.id}:${l.sc}`)} ${l.qui ? `<strong>${esc(l.qui)}</strong>` : ''}<span class="vo-brut">${esc(l.texte)}</span></p>`).join('')}
     `;
   },
   _demande: 0,
@@ -1198,9 +1433,9 @@ const Ecriture = {
         ${this._liste('À relancer', relancer.map(p => ligne(this._lien(esc(p.nom), 'voirPerso', p.nom), `${p.ecart} épisode(s) d'absence`)), 'Aucun personnage à relancer.')}
         ${this._liste('Duos à retrouver', duos.map(p => ligne(`${esc(p.a)} et ${esc(p.b)}`, `${p.ecart} épisode(s) sans échange`)), 'Tous les duos se parlent.')}
         ${this._liste('Décors délaissés', decors.map(l => ligne(esc(l.nom), `${l.ecart} épisode(s)`)), 'Aucun décor délaissé.')}
-        ${this._liste('Éviter : trop présent', uses.map(x => ligne(`« ${esc(x.t)} »`, `${x.recents} fois sur 20`)), 'Rien de trop présent.')}
-        ${this._liste('À rappeler', dormants.map(x => ligne(`« ${esc(x.t)} »`, x.ecart === null ? 'à placer' : `absent depuis ${x.ecart} épisode(s)`)), 'Rien à rappeler.')}
-        ${this._liste('Fils et sujets à reprendre', [...ouverts.slice(0, 5).map(p => ligne(esc(p.titre), 'fil ouvert')), ...sujets.map(s => ligne(this._lien(esc(s.mot), 'retrouverMot', s.mot), `dernier en ${esc(this._code(s.fin))}`))], 'Rien à reprendre.')}
+        ${this._liste('Éviter : trop présent', uses.map(x => ligne(`« <span class="vo-brut">${esc(x.t)}</span> »`, `${x.recents} fois sur 20`)), 'Rien de trop présent.')}
+        ${this._liste('À rappeler', dormants.map(x => ligne(`« <span class="vo-brut">${esc(x.t)}</span> »`, x.ecart === null ? 'à placer' : `absent depuis ${x.ecart} épisode(s)`)), 'Rien à rappeler.')}
+        ${this._liste('Fils et sujets à reprendre', [...ouverts.slice(0, 5).map(p => ligne(esc(p.titre), 'fil ouvert')), ...sujets.map(s => ligne(this._lien(`<span class="vo-brut">${esc(s.mot)}</span>`, 'retrouverMot', s.mot), `dernier en ${esc(this._code(s.fin))}`))], 'Rien à reprendre.')}
       </div>
       <section class="an-carte">
         <h2 class="an-titre">À placer dans cet épisode</h2>
@@ -1236,16 +1471,27 @@ const Ecriture = {
     this.notes[cle] = valeur;
     clearTimeout(this._notesAttente[cle]);
     // Une fois envoyée, la note n'attend plus : rien ne sera renvoyé plus tard par-dessus une autre fenêtre
-    this._notesAttente[cle] = setTimeout(() => { delete this._notesAttente[cle]; this.note(cle, valeur); }, 700);
+    this._notesAttente[cle] = setTimeout(() => { delete this._notesAttente[cle]; this.note(cle, this.notes[cle] ?? '').catch(() => {}); }, 700);
   },
 
   async viderNotes() {
     const envois = Object.entries(this._notesAttente).map(([cle, minuteur]) => {
       clearTimeout(minuteur);
-      return this.notes[cle] === undefined ? null : this.note(cle, this.notes[cle]);
+      return this.notes[cle] === undefined ? null : this.note(cle, this.notes[cle]).catch(() => {});
     });
     this._notesAttente = {};
-    await Promise.all(envois);
+    await Promise.all([...envois, ...Object.values(this._files)]);
+  },
+
+  // La page se ferme ou se recharge : ce qui attendait part quand même, sans que la page ait à rester
+  partir() {
+    const reste = new Map(this._nonGardees);
+    for (const [cle, minuteur] of Object.entries(this._notesAttente)) { clearTimeout(minuteur); reste.set(cle, this.notes[cle] ?? ''); }
+    this._notesAttente = {};
+    for (const [cle, valeur] of reste) {
+      const body = JSON.stringify({ cle, valeur, ...(this._connues && cle.startsWith('brouillon:') ? { avant: this._connues[cle] ?? '' } : {}) });
+      try { fetch(`${API_BASE}analyse_notes`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive: new Blob([body]).size < 60000 }).catch(() => {}); } catch (e) { /* rien de plus à tenter */ }
+    }
   },
 
   _lireChecklist() {
@@ -1256,9 +1502,11 @@ const Ecriture = {
     return ECRITURE_CHECKLIST.map(t => ({ t, fait: false }));
   },
 
+  // La liste change tout de suite à l'écran : un second clic ne retombe pas sur la ligne qu'on vient de retirer
   async _ecrireChecklist(liste) {
-    await this.note(`checklist:${this.epId}`, JSON.stringify(liste));
+    const envoi = this.note(`checklist:${this.epId}`, JSON.stringify(liste));
     this.rendreVue();
+    await envoi;
   },
 
   cocher(n, fait) {
@@ -1280,7 +1528,8 @@ const Ecriture = {
 
   // ─── Structure ───────────────────────────────────────────────────────────
 
-  _decor: t => String(t).replace(/^[\s/]+|[\s\-—–]+$/g, ''),
+  // Une scène de théâtre n'a pas de décor écrit dans son titre : « SCÈNE » vient de la lecture
+  _decor: t => (Roman.theatre ? '' : String(t)).replace(/^[\s/]+|[\s\-—–]+$/g, ''),
 
   // Les scènes sans dialogue ne sont pas comptées dans l'Analyse
   _scene(e, n) {
@@ -1299,9 +1548,10 @@ const Ecriture = {
     const meilleurs = this.x.meilleurs.map(id => this.ordre[this.rang.get(id)]).filter(Boolean);
     const top = meilleurs.length ? this.moyennes(meilleurs) : null;
     const ouverture = this.x.eps[e.id]?.ouv ?? null;
-    const lignes = [['Mots', 'mots'], ['Répliques', 'repliques'], ['Scènes', 'scenes'], ['Mots par scène', 'motsScene'], ['Mots avant le générique', 'ouverture']];
+    const lignes = [['Mots', 'mots'], ['Répliques', 'repliques'], ['Scènes', 'scenes'], ['Mots par scène', 'motsScene'], ...(Roman.type === 'serie' ? [['Mots avant le générique', 'ouverture']] : [])];
     const cellule = (m, k) => (m?.[k] == null ? '—' : Analyse._fr(m[k]));
     const total = e.sc.reduce((a, s) => a + s[0], 0) || 1;
+    const nomme = (s, n, entre) => `Scène ${n + 1}${this._decor(s[2]) ? `${entre}${esc(this._decor(s[2]))}` : ''}`;
     const teintes = new Map();
     const teinte = lieu => {
       if (!teintes.has(lieu)) teintes.set(lieu, Math.round((teintes.size * 137.5) % 360));
@@ -1311,12 +1561,12 @@ const Ecriture = {
     return `
       <section class="an-carte">
         <div class="an-entete"><h2 class="an-titre">Déroulé de l'épisode</h2><span class="an-label">Largeur = mots de dialogue · couleur = décor</span></div>
-        <div class="ec-frise">${e.sc.map((s, n) => `<button type="button" title="Scène ${n + 1} · ${esc(this._decor(s[2]))} · ${s[0]} mots" aria-label="Scène ${n + 1}, ${esc(this._decor(s[2]))}" data-a="ouvrirScene" data-v="${e.id}:${this._scene(e, n)}" onclick="Ecriture.agir(this)" style="flex:${Math.max(s[0], 1)} 1 0;background:hsl(${teinte(s[2])} 45% 50%)"></button>`).join('')}</div>
+        <div class="ec-frise">${e.sc.map((s, n) => `<button type="button" title="${nomme(s, n, ' · ')} · ${accorder(s[0], 'mots')}" aria-label="${nomme(s, n, ', ')}" data-a="ouvrirScene" data-v="${e.id}:${this._scene(e, n)}" onclick="Ecriture.agir(this)" style="flex:${Math.max(s[0], 1)} 1 0;background:hsl(${teinte(s[2])} 45% 50%)"></button>`).join('')}</div>
       </section>
       <section class="an-carte">
         <h2 class="an-titre">Comparaison</h2>
         <div class="an-table"><table>
-          <thead><tr><th></th><th>Cet épisode</th><th>10 précédents</th><th>Série avant lui</th><th>Tes « excellents »${meilleurs.length ? ` (${meilleurs.length})` : ''}</th></tr></thead>
+          <thead><tr><th></th><th>Cet épisode</th><th>${Roman.unite?.f ? '10 précédentes' : '10 précédents'}</th><th>Tout ce qui précède</th><th>Tes « excellents »${meilleurs.length ? ` (${meilleurs.length})` : ''}</th></tr></thead>
           <tbody>${lignes.map(([l, k]) => `<tr><td>${l}</td><td><strong>${k === 'ouverture' ? (ouverture == null ? '—' : Analyse._fr(ouverture)) : cellule(moi, k)}</strong></td><td>${cellule(recents, k)}</td><td>${cellule(serie, k)}</td><td>${cellule(top, k)}</td></tr>`).join('')}</tbody>
         </table></div>
       </section>
@@ -1344,17 +1594,17 @@ const Ecriture = {
         ${window.bureau ? '<button type="button" class="btn btn-secondary btn-sm" title="Ouvre ce brouillon dans une deuxième fenêtre, pour relire ou comparer" onclick="window.bureau.fenetre({ episode: Ecriture.epId })">Autre fenêtre</button>' : ''}
         <button type="button" class="btn btn-secondary btn-sm" title="Le brouillon qui défile en grand, pour lire à voix haute ou enregistrer" onclick="Prompteur.depuisTexte(document.getElementById('ec-brouillon')?.value || '', Ecriture._titreEp())">Prompteur</button>
         ${'speechSynthesis' in window ? '<button type="button" class="btn btn-secondary btn-sm ec-ecouter-btn" title="Lit à voix haute la sélection, ou depuis le curseur, une voix par personnage" onclick="Ecriture.ecouter()">▶ Écouter</button>' : ''}
-        <select id="ec-export" aria-label="Exporter" onchange="Ecriture.exporter(this.value)"><option value="">Exporter…</option><option value="pdf">PDF au format scénario</option><option value="fountain">Fountain</option><option value="fdx">Final Draft</option></select>
+        <select id="ec-export" aria-label="Exporter" onchange="Ecriture.exporter(this.value)"><option value="">Exporter…</option><option value="pdf">${['serie', 'film'].includes(Roman.type) ? 'PDF au format scénario' : 'PDF'}</option><option value="fountain">Fountain</option><option value="fdx">Final Draft</option></select>
       </div>
       <p class="an-note">Le brouillon reste à part tant que tu ne le valides pas. Sélectionne un mot pour retrouver où il a déjà été dit.</p>
       <div class="ec-brouillon">
         <div class="ec-atelier" id="ec-atelier">
           <div class="ec-focus-tete"><span class="an-note" id="ec-focus-info"></span><span><button type="button" class="btn btn-ghost btn-sm" id="ec-sprint" title="25 minutes d'écriture chronométrées ; cliquer de nouveau arrête" onclick="Sprint.basculer()">${Sprint.libelle()}</button><button type="button" class="btn btn-ghost btn-sm" id="ec-ambiance" title="Un bruit de fond pour se concentrer, fabriqué par l'ordinateur" onclick="Ambiance.suivante()">${Ambiance.libelle()}</button>${'speechSynthesis' in window ? '<button type="button" class="btn btn-ghost btn-sm ec-ecouter-btn" title="Lit à voix haute depuis le curseur" onclick="Ecriture.ecouter()">▶ Écouter</button>' : ''}<button type="button" class="btn btn-ghost btn-sm" onclick="Ecriture.basculerFocus()">Sortir</button></span></div>
           <div class="ec-rech" id="ec-rech" hidden>
-            <input id="ec-rech-q" type="text" aria-label="Chercher dans le brouillon" placeholder="Chercher…" value="${esc(this.rechQ)}" oninput="Ecriture.setRecherche('rechQ', this.value)">
-            <input id="ec-rech-r" type="text" aria-label="Remplacer par" placeholder="Remplacer par…" value="${esc(this.rechR)}" oninput="Ecriture.rechR = this.value">
-            <label class="interface-case"><input type="checkbox" ${this.rechCasse ? 'checked' : ''} onchange="Ecriture.setRecherche('rechCasse', this.checked)"> Casse exacte</label>
-            <label class="interface-case"><input type="checkbox" ${this.rechMot ? 'checked' : ''} onchange="Ecriture.setRecherche('rechMot', this.checked)"> Mot entier</label>
+            <input id="ec-rech-q" type="text" aria-label="Chercher dans le brouillon" placeholder="Chercher…" value="${esc(this.rechQ)}" oninput="Ecriture.setRechBrouillon('rechQ', this.value)">
+            <input id="ec-rech-r" type="text" aria-label="Remplacer par" placeholder="Remplacer par…" value="${esc(this.rechR)}" oninput="Ecriture.setRechBrouillon('rechR', this.value)">
+            <label class="interface-case"><input type="checkbox" ${this.rechCasse ? 'checked' : ''} onchange="Ecriture.setRechBrouillon('rechCasse', this.checked)"> Casse exacte</label>
+            <label class="interface-case"><input type="checkbox" ${this.rechMot ? 'checked' : ''} onchange="Ecriture.setRechBrouillon('rechMot', this.checked)"> Mot entier</label>
             <span class="an-note" id="ec-rech-compte"></span>
             <button type="button" class="btn btn-ghost btn-sm" onclick="Ecriture.rechercheSuivante()">Suivant</button>
             <button type="button" class="btn btn-secondary btn-sm" onclick="Ecriture.remplacerUne()">Remplacer</button>
@@ -1362,8 +1612,8 @@ const Ecriture = {
           </div>
           <div class="ec-suggestions" id="ec-suggestions"></div>
           <div class="ec-editeur">
-            <pre id="ec-miroir" aria-hidden="true"></pre>
-            <textarea id="ec-brouillon" aria-label="Brouillon de l'épisode" spellcheck="true" placeholder="INT. CUISINE — JOUR&#10;&#10;PAUL MARTIN&#10;Une réplique…" oninput="Ecriture.ecrire(this.value)" onscroll="Ecriture._suivreDefilement()" onkeydown="Ecriture.toucheEditeur(event)" onmouseup="Ecriture.memoire(this)" onkeyup="Ecriture.memoire(this)">${esc(texte)}</textarea>
+            <pre id="ec-miroir" class="vo-brut" aria-hidden="true"></pre>
+            <textarea id="ec-brouillon" aria-label="Brouillon de l'épisode" spellcheck="true" placeholder="${esc(BROUILLON_EXEMPLE[Roman.type] || BROUILLON_EXEMPLE.serie)}" oninput="Ecriture.ecrire(this.value)" onscroll="Ecriture._suivreDefilement()" onkeydown="Ecriture.toucheEditeur(event)" onmouseup="Ecriture.memoire(this)" onkeyup="Ecriture.memoire(this)">${/^\n/.test(texte) ? '\n' : ''}${esc(texte)}</textarea>
           </div>
         </div>
         <div class="ec-colonne">
@@ -1383,23 +1633,26 @@ const Ecriture = {
     const champ = document.getElementById('ec-brouillon');
     if (champ) this._majSuggestions(champ);
     this._majFocus();
-    this._bilan(this.notes[`brouillon:${this.epId}`] || '');
+    this._bilan();
     this._majAtelier();
   },
 
   async reprendreScript() {
     const champ = document.getElementById('ec-brouillon');
-    if (champ.value.trim() && !confirm('Remplacer le brouillon par le script actuel ?')) return;
-    await this.instantane('Avant de repartir du script', champ.value);
-    const f = await api.get(`episodes/${this.epId}`);
-    champ.value = f.texte_episode || '';
+    const id = this.epId;
+    const f = await api.get(`episodes/${id}`);
+    if (!String(f.texte_episode || '').trim()) { toast('Cet épisode n\'a pas encore de script : le brouillon ne change pas.', 'info'); return; }
+    if (champ.value.trim() && !confirm('Remplacer le brouillon par le script actuel ? Le brouillon d\'aujourd\'hui reste dans les Versions.')) return;
+    await this.instantane('Avant de repartir du script', champ.value, id);
+    if (this.epId !== id || !champ.isConnected) return;
+    champ.value = f.texte_episode;
     this.ecrire(champ.value);
   },
 
   ecrire(texte) {
     const compter = t => t.split(/\s+/).filter(Boolean).length;
     this._compterSeance(compter(this.notes[`brouillon:${this.epId}`] || ''), compter(texte));
-    this._instantaneAuto(this.notes[`brouillon:${this.epId}`] || '');
+    this._instantaneAuto(this.notes[`brouillon:${this.epId}`] || '', texte);
     this._miroir(texte);
     const champ = document.getElementById('ec-brouillon');
     if (champ) this._majSuggestions(champ);
@@ -1408,102 +1661,96 @@ const Ecriture = {
     if (champ) this._noterReprise(champ);
     clearTimeout(this._bilanAttente);
     this._bilanAttente = setTimeout(() => {
-      this._bilan(texte);
+      // L'épisode a changé entre-temps : son bilan est déjà à l'écran
+      if (!champ?.isConnected) return;
+      this._bilan();
       this._majAtelier();
     }, 300);
   },
 
-  // Même découpage que le serveur : un nom en capitales ouvre une réplique, une ligne vide la ferme
-  lireBrouillon(texte) {
-    const scenes = [], parleurs = new Map(), lieux = [];
-    const dialogue = [], lignes = [];
-    let qui = null;
-    texte.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').forEach(brut => {
-      const ligne = brut.trim();
-      if (!ligne) { qui = null; return; }
-      if (/^(INT|EXT)\b/i.test(ligne)) {
-        scenes.push({ mots: 0, repliques: 0 });
-        lieux.push(ligne);
-        qui = null;
-        return;
-      }
-      if (/^\(.*\)$/.test(ligne)) return;
-      const nom = ligne.match(/^([A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ\s'\-\d]{0,35})(\s*\(.*\))?$/);
-      if (nom) { qui = nom[1].trim(); return; }
-      if (!qui) return;
-      const mots = ligne.split(/\s+/).filter(Boolean).length;
-      const p = parleurs.get(qui) || { nom: qui, repliques: 0, mots: 0 };
-      p.repliques++;
-      p.mots += mots;
-      parleurs.set(qui, p);
-      if (!scenes.length) scenes.push({ mots: 0, repliques: 0 });
-      scenes[scenes.length - 1].mots += mots;
-      scenes[scenes.length - 1].repliques++;
-      dialogue.push(ligne);
-      lignes.push({ qui, texte: ligne });
-    });
-    return { scenes, parleurs: [...parleurs.values()].sort((a, b) => b.mots - a.mots), lieux, dialogue, lignes };
+  // À qui revient un nom sélectionné ou écrit (« PAUL », « Paul Martin ») : comme l'a lu le serveur, sinon par sa fiche
+  _nomAffiche(nom) {
+    const cle = sansAccent(nom).trim();
+    const lu = this._lu?.ep === this.epId && Object.entries(this._lu.noms).find(([n]) => sansAccent(n) === cle);
+    if (lu) return lu[1][0];
+    const f = this.personnages.find(p => [p.prenom, p.nom_affichage, `${p.prenom || ''} ${p.nom || ''}`, p.nom].some(n => n && sansAccent(n).trim() === cle));
+    return (f && nomsCourts(this.personnages).get(Number(f.id))) || this.d.persos.find(p => p.g !== 'x' && sansAccent(p.n) === cle)?.n || null;
   },
 
-  // Rapproche un nom du brouillon d'un personnage connu, comme « PAUL » ou « PAUL MARTIN »
-  _persoConnu(nom) {
-    const plat = this._plat(nom);
-    const connus = this.d.persos.filter(p => p.g !== 'x');
-    return connus.find(p => this._plat(p.n) === plat) || connus.find(p => plat.split(/\s+/)[0] === this._plat(p.n).split(/\s+/)[0]);
-  },
-
-  _bilan(texte) {
+  // Le serveur lit le brouillon comme il lira le texte validé : mêmes répliques, mêmes noms, au format de chaque type de projet.
+  // Une lecture à la fois : ce qui est tapé pendant ce temps est lu ensuite
+  async _bilan() {
+    if (this._litBrouillon) { this._aRelire = true; return; }
+    const ep = this.epId, texte = this._texteBrouillon();
+    this._litBrouillon = true;
+    const b = await api.essai.post('ecriture_lire', { texte });
+    this._litBrouillon = false;
+    if (this._aRelire) { this._aRelire = false; this._bilan(); }
     const slot = document.getElementById('ec-bilan');
-    if (!slot) return;
-    const b = this.lireBrouillon(texte);
-    if (!b.dialogue.length) {
-      slot.innerHTML = '<p class="an-note">Le bilan apparaît dès la première réplique.</p>';
-      return;
-    }
+    // Un autre épisode ou une autre vue a pris la place
+    if (!slot || this.epId !== ep) return;
+    if (b.error) { slot.innerHTML = `<p class="an-note">Le bilan n'a pas pu être lu : ${esc(b.error)}</p>`; return; }
+    this._lu = { ep, ...b };
+    slot.innerHTML = this._htmlBilan(b, texte);
+    this._majFocus();
+    Saisie.garder(() => this._majContraintes());
+  },
+
+  _htmlBilan(b, texte) {
+    // Un chapitre, une planche, un spot ou un lieu existent sans que personne y parle
+    const sansParole = Roman.actif || Roman.bd || Roman.pub || Roman.jeu;
+    if (!b.lignes.some(l => l.qui || sansParole)) return `<p class="an-note">Le bilan apparaît dès ${sansParole ? 'les premiers mots' : 'la première réplique'}.</p>`;
     const avant = this.ecritsAvant();
     const m = this.moyennes(avant);
-    const mots = b.parleurs.reduce((a, p) => a + p.mots, 0);
+    const moyenne = v => (avant.length ? `moyenne ${v}` : '');
     const parole = AnalyseCalcul.agregerParole(avant);
     const totalParole = [...parole.values()].reduce((a, p) => a + p.mots, 0) || 1;
-    const inconnus = b.parleurs.filter(p => !this._persoConnu(p.nom));
-    const dialogue = this._plat(b.dialogue.join(' ').replace(/’/g, "'"));
-    const presents = new Set(b.parleurs.map(p => this._persoConnu(p.nom)?.n));
-    const absents = this.d.persos.filter(p => p.g === 'p' && !presents.has(p.n));
+    const dits = b.parleurs.reduce((a, p) => a + p.mots, 0) || 1;
+    const inconnus = b.parleurs.filter(p => !p.connu);
+    const dialogue = this._plat(b.lignes.filter(l => l.qui || Roman.actif).map(l => l.texte).join(' '));
+    const presents = new Set(b.lignes.flatMap(l => l.qui || []));
+    const courts = nomsCourts(this.personnages);
+    const absents = this.personnages.filter(p => Number(p.est_principal) === 2).map(p => courts.get(Number(p.id))).filter(n => !presents.has(n));
     const reprises = this.echos(avant).filter(e => e.use || e.statut === 'use').filter(e => dialogue.includes(this._plat(e.t)));
     const rappels = this.gags.filter(g => dialogue.includes(this._plat(g.t)));
 
     const frequences = new Map();
     dialogue.match(/[a-z]{5,}/g)?.forEach(w => frequences.set(w, (frequences.get(w) || 0) + 1));
-    const prenoms = new Set(this.d.persos.map(p => this._plat(p.n)));
+    const prenoms = new Set([...this.d.persos.map(p => p.n), ...this.personnages.flatMap(p => [p.prenom, p.nom])].flatMap(n => this._plat(n || '').split(/\s+/)));
     const repetes = [...frequences.entries()].filter(([w, n]) => n >= 5 && !prenoms.has(w)).sort((a, c) => c[1] - a[1]).slice(0, 10);
 
     const faits = this.faitsConcernes(texte);
     const rappels2 = this._rappels();
     const voix = this._alertesVoix(b);
     const longue = b.scenes.reduce((a, s) => Math.max(a, s.mots), 0);
-    slot.innerHTML = `
+    const enScenes = b.scenes.reduce((a, s) => a + s.mots, 0) || 1;
+    const duree = Roman.pub ? `${b.secondes} s` : Analyse._duree(Roman.type === 'serie' ? Math.max(1, Math.round(b.mots / Settings.motsParMinute)) : b.duree);
+    return `
       ${Analyse._kpis([
-        { l: 'Durée', v: Analyse._duree(Math.max(1, Math.round(mots / Settings.motsParMinute))) },
-        { l: 'Mots', v: Analyse._fr(mots), s: `moyenne ${Analyse._fr(m.mots)}` },
-        { l: 'Scènes', v: b.scenes.length, s: `moyenne ${Analyse._num(m.scenes)}` },
-        { l: 'Plus longue scène', v: `${mots ? Math.round((longue * 100) / mots) : 0} %` },
+        // Une planche n'a pas de durée ; une scène de théâtre ou un lieu de jeu ne contiennent pas de scènes
+        ...(Roman.bd ? [] : [{ l: Roman.actif ? 'Temps de lecture' : 'Durée', v: duree }]),
+        { l: 'Mots', v: Analyse._fr(b.mots), s: moyenne(Analyse._fr(m.mots)) },
+        ...(Roman.theatre || Roman.jeu ? [{ l: 'Répliques', v: Analyse._fr(b.repliques), s: moyenne(Analyse._fr(m.repliques)) }] : [
+          { l: Roman.pub ? 'Plans' : 'Scènes', v: b.scenes.length, s: moyenne(Analyse._num(m.scenes)) },
+          { l: Roman.pub ? 'Plus long plan' : 'Plus longue scène', v: `${Math.round((longue * 100) / enScenes)} %` },
+        ]),
       ])}
-      <div class="an-table"><table>
+      ${b.parleurs.length ? `<div class="an-table"><table>
         <thead><tr><th>Personnage</th><th>Répliques</th><th>Part ici</th><th>Habituellement</th></tr></thead>
         <tbody>${b.parleurs.map(p => {
-          const connu = this._persoConnu(p.nom);
-          const habitude = connu && parole.get(connu.n) ? `${Math.round((parole.get(connu.n).mots * 100) / totalParole)} %` : '—';
-          return `<tr><td>${esc(connu?.n || p.nom)}</td><td>${p.repliques}</td><td>${Math.round((p.mots * 100) / (mots || 1))} %</td><td>${habitude}</td></tr>`;
+          const habitude = parole.get(p.n) ? `${Math.round((parole.get(p.n).mots * 100) / totalParole)} %` : '—';
+          return `<tr><td>${esc(p.n)}</td><td>${p.repliques}</td><td>${Math.round((p.mots * 100) / dits)} %</td><td>${habitude}</td></tr>`;
         }).join('')}</tbody>
-      </table></div>
-      ${absents.length ? `<p class="an-note"><strong>Pas encore de réplique :</strong> ${absents.map(p => esc(p.n)).join(', ')}</p>` : ''}
-      ${inconnus.length ? `<p class="an-note"><strong>Noms inconnus :</strong> ${inconnus.map(p => esc(p.nom)).join(', ')}</p>` : ''}
-      ${repetes.length ? `<p class="an-note"><strong>Mots très répétés :</strong> ${repetes.map(([w, n]) => `${esc(w)} (${n})`).join(', ')}</p>` : ''}
-      ${reprises.length ? `<p class="an-note"><strong>Phrases déjà trop présentes :</strong> ${reprises.map(e => `« ${esc(e.t)} »`).join(', ')}</p>` : ''}
-      ${rappels.length ? `<p class="an-note"><strong>Gags repris :</strong> ${rappels.map(g => `« ${esc(g.t)} »`).join(', ')}</p>` : ''}
+      </table></div>` : ''}
+      ${b.sansNom ? `<p class="an-note"><strong>Sans nom :</strong> ${accorder(b.sansNom, 'répliques')} dont on ne sait pas qui parle.</p>` : ''}
+      ${absents.length ? `<p class="an-note"><strong>Pas encore de réplique :</strong> ${absents.map(esc).join(', ')}</p>` : ''}
+      ${inconnus.length ? `<p class="an-note"><strong>Noms inconnus :</strong> ${inconnus.map(p => esc(p.n)).join(', ')}</p>` : ''}
+      ${repetes.length ? `<p class="an-note"><strong>Mots très répétés :</strong> ${repetes.map(([w, n]) => `<span class="vo-brut">${esc(w)}</span> (${n})`).join(', ')}</p>` : ''}
+      ${reprises.length ? `<p class="an-note"><strong>Phrases déjà trop présentes :</strong> ${reprises.map(e => `« <span class="vo-brut">${esc(e.t)}</span> »`).join(', ')}</p>` : ''}
+      ${rappels.length ? `<p class="an-note"><strong>Gags repris :</strong> ${rappels.map(g => `« <span class="vo-brut">${esc(g.t)}</span> »`).join(', ')}</p>` : ''}
       ${rappels2.length ? `<div><p class="an-label">À placer</p>${rappels2.map(r => `<p class="an-note">${dialogue.includes(this._plat(r)) ? '✓' : '○'} ${esc(r)}</p>`).join('')}</div>` : ''}
       ${faits.length ? `<div><p class="an-label">Continuité</p>${faits.map(f => `<p class="an-note">${esc(f.t)}${f.ep ? ` (${esc(f.ep)})` : ''}</p>`).join('')}</div>` : ''}
-      ${voix.length ? `<div><p class="an-label">Test de voix</p>${voix.map(l => `<p class="an-note">${esc(l.nom)} : « ${esc(l.texte.slice(0, 90))} » sonne plutôt comme ${esc(l.proche)}</p>`).join('')}</div>` : ''}
+      ${voix.length ? `<div><p class="an-label">Test de voix</p>${voix.map(l => `<p class="an-note">${esc(l.nom)} : « <span class="vo-brut">${esc(l.texte.slice(0, 90))}</span> » sonne plutôt comme ${esc(l.proche)}</p>`).join('')}</div>` : ''}
     `;
   },
 
@@ -1535,10 +1782,7 @@ const Ecriture = {
   },
 
   _alertesVoix(b) {
-    return b.lignes.map(l => {
-      const connu = this._persoConnu(l.qui);
-      return connu ? { ...l, nom: connu.n, proche: this.testVoix(l.texte, connu.n) } : null;
-    }).filter(l => l?.proche).slice(0, 6);
+    return b.lignes.filter(l => l.qui?.length === 1).map(l => ({ texte: l.texte, nom: l.qui[0], proche: this.testVoix(l.texte, l.qui[0]) })).filter(l => l.proche).slice(0, 6);
   },
 
   // ─── Mémoire à la demande ────────────────────────────────────────────────
@@ -1551,7 +1795,7 @@ const Ecriture = {
     const debut = champ.value.lastIndexOf('\n', champ.selectionStart - 1) + 1;
     const fin = champ.value.indexOf('\n', champ.selectionStart);
     const ligne = champ.value.slice(debut, fin < 0 ? champ.value.length : fin);
-    this._majFiche(texte || (/^[A-ZÀ-Ü][A-ZÀ-Ü' -]+$/.test(ligne.trim()) ? ligne.trim() : ''));
+    this._majFiche(texte || (ligne.trim().length > 1 && (nomSeul(ligne) || this._repliqueEnTete(ligne)?.nom)) || '');
     const slot = document.getElementById('ec-memoire');
     if (!slot || texte.length < 3 || texte.length > 60 || texte === this._memoireTexte) return;
     this._memoireTexte = texte;
@@ -1559,25 +1803,30 @@ const Ecriture = {
     const r = await api.get(`ecriture_recherche&${params}`);
     if (texte !== this._memoireTexte) return;
     slot.innerHTML = `
-      <p class="an-label">« ${esc(texte)} » : ${Analyse._fr(r.total)} fois</p>
-      ${r.resultats.map(l => `<p class="ec-replique">${this._lien(`S${l.sa}E${String(l.n).padStart(2, '0')}`, 'ouvrirScene', `${l.id}:${l.sc}`)} ${l.qui ? `<strong>${esc(l.qui)}</strong>` : ''}${esc(l.texte)}</p>`).join('')}
+      <p class="an-label">« <span class="vo-brut">${esc(texte)}</span> » : ${Analyse._fr(r.total)} fois</p>
+      ${r.resultats.map(l => `<p class="ec-replique">${this._lien(`S${l.sa}E${String(l.n).padStart(2, '0')}`, 'ouvrirScene', `${l.id}:${l.sc}`)} ${l.qui ? `<strong>${esc(l.qui)}</strong>` : ''}<span class="vo-brut">${esc(l.texte)}</span></p>`).join('')}
     `;
   },
 
   // ─── Faits ──────────────────────────────────────────────────────────
 
   _faits() {
-    try { return JSON.parse(this.notes.continuite || '[]'); } catch (e) { return []; }
+    try {
+      const liste = JSON.parse(this.notes.continuite || '[]');
+      return Array.isArray(liste) ? liste.filter(f => f && typeof f === 'object').map(f => ({ ...f, t: String(f.t ?? ''), mots: String(f.mots ?? ''), ep: String(f.ep ?? '') })) : [];
+    } catch (e) { return []; }
   },
 
   async _ecrireFaits(liste) {
-    await this.note('continuite', liste.length ? JSON.stringify(liste) : '');
+    const envoi = this.note('continuite', liste.length ? JSON.stringify(liste) : '');
     this.rendreVue();
+    await envoi;
   },
 
   retirerFait(n) {
     const liste = this._faits();
     liste.splice(Number(n), 1);
+    this.memEdit = null;
     this._ecrireFaits(liste);
   },
 
@@ -1594,7 +1843,7 @@ const Ecriture = {
     this._etCharge = true;
     api.get('etats').then(d => { this._et = d?.etats ? d : null; }).catch(() => { this._et = null; }).finally(() => {
       this._etCharge = false;
-      if (this.vue === 'memoire') this.rendreVue();
+      if (this.vue === 'memoire') Saisie.garder(() => this.rendreVue());
     });
     return null;
   },
@@ -1619,7 +1868,7 @@ const Ecriture = {
     this._fmCharge = true;
     api.get('fils_mentions').then(d => { this._fm = d?.fils || {}; }).catch(() => { this._fm = null; }).finally(() => {
       this._fmCharge = false;
-      if (this.vue === 'memoire') this.rendreVue();
+      if (this.vue === 'memoire') Saisie.garder(() => this.rendreVue());
     });
     return null;
   },
@@ -1628,7 +1877,7 @@ const Ecriture = {
     const m = this._fm?.[id];
     const mots = prompt('Mots-clés qui trahissent ce fil dans le texte, séparés par des virgules (vide : ceux du titre)', m && !m.auto ? m.mots.join(', ') : '');
     if (mots === null) return;
-    const r = await api.post('fils_mentions', { id: Number(id), mots }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
+    const r = await api.essai.post('fils_mentions', { id: Number(id), mots }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
     if (r.error) { toast(r.error, 'error'); return; }
     this._fm = undefined;
     this.rendreVue();
@@ -1658,27 +1907,27 @@ const Ecriture = {
       const m = fm?.[p.id];
       const eps = m?.eps || [];
       const al = m?.alerte;
-      const texte = !al ? '' : { introuvable: 'Introuvable dans les scripts : donne-lui des mots-clés.', jamais: `Posé en ${code(al.ep)}, jamais repris depuis.`, pendant: `Plus mentionné depuis ${code(al.ep)} (${al.depuis} épisodes).`, rappel: `Résolu en ${code(al.fin)}, mais plus évoqué depuis ${code(al.ep)} : un rappel avant ?` }[al.type];
+      const texte = !al ? '' : { introuvable: 'Introuvable dans les scripts : donne-lui des mots-clés.', jamais: `Posé en ${code(al.ep)}, jamais repris depuis.`, pendant: `Plus mentionné depuis ${code(al.ep)} (${accorder(al.depuis, 'épisodes')}).`, rappel: `Résolu en ${code(al.fin)}, mais plus évoqué depuis ${code(al.ep)} : un rappel avant ?` }[al.type];
       return {
         type: 'fil', nom: p.statut === 'ouverte' ? 'Fil' : 'Fil clos', plat: `${p.titre} ${m?.mots.join(' ') || ''}`,
         quoi: `${esc(p.titre)}${m?.alerte ? ` <span class="ec-pastille ec-alerte" title="${esc(texte)}">${etiquettes[m.alerte.type]}</span>` : ''}`,
-        info: [`lancé en ${code(p.episode_source_id)}`, p.description || '', eps.length ? `cité dans ${eps.length} épisode${eps.length > 1 ? 's' : ''} · dernier : ${code(eps[eps.length - 1].ep)}` : '', texte, m ? `mots : ${m.mots.join(', ')}${m.auto ? ' (tirés du titre)' : ''}` : ''].filter(Boolean).map(esc).join(' · '),
+        info: [`lancé en ${code(p.episode_source_id)}`, p.description || '', eps.length ? `cité dans ${eps.length} épisode${eps.length > 1 ? 's' : ''} · dernier : ${code(eps[eps.length - 1].ep)}` : '', texte].filter(Boolean).join(' · '), mots: m?.mots.join(', '), auto: m?.auto,
         actions: `${this._lienPlacer(p.titre)} · ${this._lien('Mots-clés', 'motsFil', p.id)}${p.statut === 'ouverte' ? ` · ${this._lien('Clore', 'cloreFil', p.id)}` : ''}`,
       };
     });
     const faits = this._faits().map((f, n) => ({
-      type: 'fait', nom: 'Fait', quoi: esc(f.t), plat: `${f.t} ${f.mots}`, info: [f.ep ? `lié à ${f.ep}` : '', f.mots ? `mots : ${f.mots}` : ''].filter(Boolean).join(' · ') || '—',
+      type: 'fait', nom: 'Fait', quoi: esc(f.t), plat: `${f.t} ${f.mots}`, info: f.ep ? `lié à ${f.ep}` : f.mots ? '' : '—', mots: f.mots,
       actions: `${this._lienPlacer(f.t)} · ${this._lien('Modifier', 'modifierFait', n)} · ${this._lien('Retirer', 'retirerFait', n)}`,
     }));
     const gags = this.echos(avant).filter(e => e.statut || (e.nb >= this.echoMin && e.t.split(/\s+/).length >= this.echoLongueur))
       .filter(filtres[this.echoFiltre]).sort((a, b) => Boolean(b.statut) - Boolean(a.statut) || b.nb - a.nb).map(e => ({
         type: 'gag', nom: 'Gag', plat: e.t,
-        quoi: `${esc(e.t)}${e.use ? ' <span class="ec-pastille">trop présente</span>' : ''}${e.dormant ? ' <span class="ec-pastille">endormie</span>' : ''}`,
-        info: `${e.nb} épisodes · ${e.premier ? this._code(e.premier) : '—'} → ${e.dernier ? this._code(e.dernier) : '—'}${e.qui.length ? ` · ${e.qui.join(', ')}` : ''}`,
+        quoi: `<span class="vo-brut">${esc(e.t)}</span>${e.use ? ' <span class="ec-pastille">trop présente</span>' : ''}${e.dormant ? ' <span class="ec-pastille">endormie</span>' : ''}`,
+        info: `${accorder(e.nb, 'épisodes')} · ${e.premier ? this._code(e.premier) : '—'} → ${e.dernier ? this._code(e.dernier) : '—'}${e.qui.length ? ` · ${e.qui.join(', ')}` : ''}`,
         actions: `${this._lienPlacer(e.t)} · ${e.statut ? `<select aria-label="Statut" data-t="${esc(e.t)}" onchange="Ecriture.setStatutGag(this)">${statuts.map(([v, l]) => `<option value="${v}" ${e.statut === v ? 'selected' : ''}>${l}</option>`).join('')}</select>` : this._lien('Suivre', 'suivreGag', e.t)}`,
       }));
     const sujets = this.sujets(avant).map(s => ({
-      type: 'verifier', nom: 'À vérifier', quoi: this._lien(esc(s.mot), 'retrouverMot', s.mot), plat: s.mot, info: `${s.n} fois · ${this._code(s.debut)} → ${this._code(s.fin)}`,
+      type: 'verifier', nom: 'À vérifier', quoi: this._lien(`<span class="vo-brut">${esc(s.mot)}</span>`, 'retrouverMot', s.mot), plat: s.mot, info: `${s.n} fois · ${this._code(s.debut)} → ${this._code(s.fin)}`,
       actions: dejaSuivis.has(this._plat(s.mot)) ? 'Suivi' : this._lien('Suivre', 'suivreSujet', `${s.mot}|${s.debut.id}`),
     }));
     return [...fils, ...faits, ...gags, ...sujets];
@@ -1686,7 +1935,7 @@ const Ecriture = {
 
   vueMemoire() {
     const termes = this._plat(this.memQ).split(/\s+/).filter(Boolean);
-    const toutes = this._lignesMemoire().filter(l => termes.every(t => this._plat(`${l.plat} ${l.info}`).includes(t)));
+    const toutes = this._lignesMemoire().filter(l => termes.every(t => this._plat(`${l.plat} ${l.info} ${l.mots || ''}`).includes(t)));
     const nombre = t => toutes.filter(l => l.type === t).length;
     const liste = this.memFiltre === 'tout' ? toutes : toutes.filter(l => l.type === this.memFiltre);
     const onglets = [['tout', 'Tout', toutes.length], ['fil', 'Fils', nombre('fil')], ['fait', 'Faits', nombre('fait')], ['gag', 'Gags', nombre('gag')], ['verifier', 'À vérifier', nombre('verifier')],
@@ -1697,7 +1946,7 @@ const Ecriture = {
         <section class="an-carte" id="ec-objets"><p class="an-note">Recherche des objets oubliés…</p></section>`;
     }
     const e = this.ordre[this.rang.get(this.epId)];
-    const brouillon = this.notes[`brouillon:${this.epId}`] || '';
+    const brouillon = sansCote(this.notes[`brouillon:${this.epId}`]);
     const plat = this._plat(brouillon);
     const presents = [...this.faitsConcernes(brouillon).map(f => f.t), ...this.gags.filter(g => plat.includes(this._plat(g.t))).map(g => g.t)];
     const edition = this.memEdit === null ? null : this._faits()[this.memEdit];
@@ -1716,7 +1965,7 @@ const Ecriture = {
         <section class="an-carte">
           <div class="an-table"><table>
             <thead><tr><th>Type</th><th>Quoi</th><th>Dans la série</th><th></th></tr></thead>
-            <tbody>${liste.slice(0, 200).map(l => `<tr><td><span class="ec-type ec-type-${l.type}">${esc(l.nom)}</span></td><td>${l.quoi}</td><td class="an-note">${esc(l.info)}</td><td class="ec-mem-actions">${l.actions}</td></tr>`).join('') || '<tr><td colspan="4" class="an-note">Rien avec ces filtres.</td></tr>'}</tbody>
+            <tbody>${liste.slice(0, 200).map(l => `<tr><td><span class="ec-type ec-type-${l.type}">${esc(l.nom)}</span></td><td>${l.quoi}</td><td class="an-note">${esc(l.info)}${l.mots ? `${l.info ? ' · ' : ''}mots : <span class="vo-brut">${esc(l.mots)}</span>${l.auto ? ' (tirés du titre)' : ''}` : ''}</td><td class="ec-mem-actions">${l.actions}</td></tr>`).join('') || '<tr><td colspan="4" class="an-note">Rien avec ces filtres.</td></tr>'}</tbody>
           </table></div>
           ${liste.length > 200 ? `<p class="an-note">Les 200 premières lignes sur ${liste.length}. Cherche ou filtre pour voir le reste.</p>` : ''}
         </section>
@@ -1733,7 +1982,7 @@ const Ecriture = {
               <label class="an-label ec-mem-ep" for="ec-fait-ep">Épisode</label>
               <input id="ec-fait-ep" class="ec-mem-ep" type="text" value="${esc(edition ? edition.ep : this._code(e))}">
               <button type="button" class="btn btn-primary btn-sm" onclick="Ecriture.ajouterMemoire()">${edition ? 'Enregistrer' : 'Ajouter'}</button>
-              ${edition ? `<button type="button" class="btn btn-ghost btn-sm" onclick="Ecriture.regler('memEdit', null)">Annuler</button>` : ''}
+              ${edition ? `<button type="button" class="btn btn-ghost btn-sm" onclick="Ecriture.annulerFait()">Annuler</button>` : ''}
             </div>
           </section>
           ${this._sectionEtats(e)}
@@ -1747,8 +1996,7 @@ const Ecriture = {
   },
 
   _objetsVisibles() {
-    let ignores = [];
-    try { ignores = JSON.parse(this.notes['objets-ignores'] || '[]'); } catch (e) { ignores = []; }
+    const ignores = this._gardee('objets-ignores', []);
     return (this._objets?.objets || []).filter(o => !ignores.includes(o.mot));
   },
 
@@ -1758,25 +2006,24 @@ const Ecriture = {
     const avant = this._objets;
     if (!this._objets || Date.now() - this._objetsLu > 60000) { this._objets = await api.get('objets_oublies').catch(() => null); this._objetsLu = Date.now(); }
     // Le nombre s'affiche sur le bouton dès que la liste est lue
-    if (!avant && this._objets && this.vue === 'memoire') { this.rendreVue(); return; }
+    if (!avant && this._objets && this.vue === 'memoire') { Saisie.garder(() => this.rendreVue()); return; }
     this._rendreObjets();
   },
 
   _ignorerObjet(mot) {
-    let ignores = [];
-    try { ignores = JSON.parse(this.notes['objets-ignores'] || '[]'); } catch (e) { ignores = []; }
-    this.note('objets-ignores', JSON.stringify([...new Set([...ignores, mot])].slice(-500)));
+    this.note('objets-ignores', JSON.stringify([...new Set([...this._gardee('objets-ignores', []), mot])].slice(-500)));
     this._rendreObjets();
   },
 
   _rendreObjets() {
     const slot = document.getElementById('ec-objets');
     const d = this._objets;
-    if (!slot || !d) return;
+    if (!slot) return;
+    if (!d) { slot.innerHTML = '<p class="an-note">Les objets n\'ont pas pu être relevés. Rouvre cette vue pour réessayer.</p>'; return; }
     const liste = this._objetsVisibles();
     slot.innerHTML = `<div class="an-entete"><h2 class="an-titre">Objets jamais revenus</h2><span class="an-note">${liste.length} objet(s)</span></div>
       <p class="an-note">Le fusil de Tchekhov : un objet qu'on montre doit servir plus tard. Voici les objets mis en avant dans une didascalie (écrits en capitales, ou nommés plusieurs fois dans l'épisode) que la suite de la série ne mentionne plus jamais. Parfois c'est voulu : « ignorer » le retire de la liste. Une faute de frappe y apparaît aussi, puisqu'elle ne revient jamais.</p>
-      ${liste.length ? `<ul class="ec-liste">${liste.map(o => `<li><span><strong>${esc(o.mot)}</strong> · ${this._lien(esc(o.code), 'ouvrirEpisode', o.ep)}${o.recent ? ' <span class="an-note">(épisode récent : la suite peut encore venir)</span>' : ''}<br><span class="an-note vo-brut">${esc(o.ligne)}</span></span><button type="button" class="ec-lien" onclick="Ecriture._ignorerObjet(this.dataset.mot)" data-mot="${esc(o.mot)}">ignorer</button></li>`).join('')}</ul>` : '<p class="an-note">Aucun objet oublié : tout ce qui est montré revient.</p>'}`;
+      ${liste.length ? `<ul class="ec-liste">${liste.map(o => `<li><span><strong class="vo-brut">${esc(o.mot)}</strong> · ${this._lien(esc(o.code), 'ouvrirEpisode', o.ep)}${o.recent ? ' <span class="an-note">(épisode récent : la suite peut encore venir)</span>' : ''}<br><span class="an-note vo-brut">${esc(o.ligne)}</span></span><button type="button" class="ec-lien" onclick="Ecriture._ignorerObjet(this.dataset.mot)" data-mot="${esc(o.mot)}">ignorer</button></li>`).join('')}</ul>` : '<p class="an-note">Aucun objet oublié : tout ce qui est montré revient.</p>'}`;
   },
 
   _majTypeMemoire(type) {
@@ -1786,6 +2033,13 @@ const Ecriture = {
 
   modifierFait(n) {
     this.memEdit = Number(n);
+    this.rendreVue();
+    document.getElementById('ec-fait')?.focus();
+  },
+
+  // Le formulaire revient vide : les mots tapés pour ce fait ne partent pas avec le suivant
+  annulerFait() {
+    this.memEdit = null;
     this.rendreVue();
     document.getElementById('ec-fait')?.focus();
   },
@@ -1806,7 +2060,7 @@ const Ecriture = {
     }
     const fait = { t, mots: document.getElementById('ec-fait-mots').value.trim(), ep };
     const liste = this._faits();
-    if (this.memEdit === null) liste.push(fait);
+    if (this.memEdit === null || !liste[this.memEdit]) liste.push(fait);
     else liste[this.memEdit] = fait;
     this.memEdit = null;
     this._ecrireFaits(liste);
@@ -1817,15 +2071,15 @@ const Ecriture = {
   _jour: (decalage = 0) => {
     const d = new Date();
     d.setDate(d.getDate() - decalage);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return jourLocal(d);
   },
 
   _objectif() {
-    try { return JSON.parse(this.notes.objectifs || '{}'); } catch (e) { return {}; }
+    return this._gardee('objectifs', {});
   },
 
   _seances() {
-    try { return JSON.parse(this.notes.seances || '{}'); } catch (e) { return {}; }
+    return this._gardee('seances', {});
   },
 
   setObjectif(cle, valeur) {
@@ -1841,8 +2095,7 @@ const Ecriture = {
     seances[this._jour()] = (seances[this._jour()] || 0) + gain;
     this.noterPlusTard('seances', JSON.stringify(seances));
     // L'heure aussi, pour le bilan de l'année (« ton heure préférée »)
-    let heures = {};
-    try { heures = JSON.parse(this.notes['seances-heures'] || '{}') || {}; } catch (e) { heures = {}; }
+    const heures = this._gardee('seances-heures', {});
     const h = `${new Date().getFullYear()}:${new Date().getHours()}`;
     heures[h] = (heures[h] || 0) + gain;
     this.noterPlusTard('seances-heures', JSON.stringify(heures));
@@ -1853,7 +2106,8 @@ const Ecriture = {
     const seances = this._seances();
     const reste = this.ordre.filter(e => !e.x).length;
     const m = this.moyennes(this.ordre.filter(e => e.x));
-    const jours = o.date ? Math.ceil((new Date(`${o.date}T23:59:59`) - new Date()) / 86400000) : null;
+    // De midi à midi : une journée de 23 ou 25 heures, au changement d'heure, reste une journée
+    const jours = o.date ? Math.round((new Date(`${o.date}T12:00:00`) - new Date(`${this._jour()}T12:00:00`)) / 86400000) + 1 : null;
     return {
       aujourdhui: seances[this._jour()] || 0, sept: Array.from({ length: 7 }, (_, i) => seances[this._jour(i)] || 0).reduce((a, b) => a + b, 0),
       reste, jours, parSemaine: jours > 0 ? Math.ceil((reste * 7) / jours * 10) / 10 : null,
@@ -1870,16 +2124,16 @@ const Ecriture = {
     const max = Math.max(1, b.objectif, ...quatorze.map(j => seances[j] || 0));
     slot.innerHTML = `
       ${Analyse._kpis([
-        { l: "Aujourd'hui", v: Analyse._fr(b.aujourdhui), s: b.objectif ? `sur ${Analyse._fr(b.objectif)} mots` : 'mots' },
+        { l: "Aujourd'hui", v: Analyse._fr(b.aujourdhui), s: b.objectif ? `sur ${accorder(Analyse._fr(b.objectif), 'mots')}` : 'mots' },
         { l: '7 derniers jours', v: Analyse._fr(b.sept), s: 'mots' },
         { l: 'Épisodes à écrire', v: b.reste },
-        { l: 'Jours restants', v: b.jours === null ? '—' : b.jours },
+        { l: 'Jours restants', v: b.jours === null ? '—' : Math.max(0, b.jours), s: b.jours !== null && b.jours <= 0 ? 'la date est passée' : '' },
         { l: 'Rythme nécessaire', v: b.parSemaine === null ? '—' : `${Analyse._num(b.parSemaine)}`, s: 'épisodes par semaine' },
         { l: 'Soit par jour', v: b.parJour === null ? '—' : Analyse._fr(b.parJour), s: 'mots' },
       ])}
       <section class="an-carte">
         <h2 class="an-titre">Mots écrits par jour</h2>
-        <div class="ec-barres" role="img" aria-label="Mots écrits sur les 14 derniers jours">${quatorze.map(j => `<div class="ec-barre-col" title="${j} : ${Analyse._fr(seances[j] || 0)} mots"><span style="height:${Math.round(((seances[j] || 0) * 100) / max)}%"></span></div>`).join('')}</div>
+        <div class="ec-barres" role="img" aria-label="Mots écrits sur les 14 derniers jours">${quatorze.map(j => `<div class="ec-barre-col" title="${j} : ${accorder(Analyse._fr(seances[j] || 0), 'mots')}"><span style="height:${Math.round(((seances[j] || 0) * 100) / max)}%"></span></div>`).join('')}</div>
         <div class="ec-barres-axe"><span class="an-note">${quatorze[0].slice(5)}</span><span class="an-note">aujourd'hui</span></div>
       </section>
       ${this._htmlCourbeLongue(seances)}
@@ -1888,20 +2142,19 @@ const Ecriture = {
   },
 
   _htmlSprints() {
-    let l = [];
-    try { l = JSON.parse(this.notes.sprints || '[]'); } catch (e) { l = []; }
-    if (!Array.isArray(l) || !l.length) return '<section class="an-carte"><h2 class="an-titre">Sprints</h2><p class="an-note">En mode concentration, ⏱ Sprint lance 25 minutes chronométrées : les sprints faits s\'afficheront ici.</p></section>';
+    const l = this._gardee('sprints', []).filter(x => Number.isFinite(x?.mots) && Number.isFinite(x?.minutes) && !Number.isNaN(Date.parse(x.date)));
+    if (!l.length) return '<section class="an-carte"><h2 class="an-titre">Sprints</h2><p class="an-note">En mode concentration, ⏱ Sprint lance 25 minutes chronométrées : les sprints faits s\'afficheront ici.</p></section>';
     const moy = Math.round(l.reduce((t, x) => t + x.mots, 0) / l.length);
     const record = l.reduce((m, x) => (x.mots > m.mots ? x : m), l[0]);
-    return `<section class="an-carte"><div class="an-entete"><h2 class="an-titre">Sprints</h2><span class="an-note">${l.length} sprint(s) · ${moy} mots en moyenne · record ${record.mots} mots</span></div>
-      <ul class="ec-liste">${l.slice(-8).reverse().map(x => `<li><span>${esc(new Date(x.date).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' }))}</span><span>${x.mots} mots en ${x.minutes} min</span></li>`).join('')}</ul></section>`;
+    return `<section class="an-carte"><div class="an-entete"><h2 class="an-titre">Sprints</h2><span class="an-note">${l.length} sprint(s) · ${accorder(moy, 'mots')} en moyenne · record ${accorder(record.mots, 'mots')}</span></div>
+      <ul class="ec-liste">${l.slice(-8).reverse().map(x => `<li><span>${esc(new Date(x.date).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' }))}</span><span>${accorder(x.mots, 'mots')} en ${x.minutes} min</span></li>`).join('')}</ul></section>`;
   },
 
   // Les mots par semaine sur six mois, et le total de chaque mois : le rythme dans la durée
   _htmlCourbeLongue(seances) {
     const jours = Object.keys(seances).filter(j => /^\d{4}-\d{2}-\d{2}$/.test(j)).sort();
     if (!jours.length) return '';
-    const lundi = d => { const x = new Date(`${d}T12:00:00`); x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); return x.toISOString().slice(0, 10); };
+    const lundi = d => { const x = new Date(`${d}T12:00:00`); x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); return jourLocal(x); };
     const semaines = Array.from({ length: 26 }, (_, i) => lundi(this._jour((25 - i) * 7)));
     const parSemaine = Object.fromEntries(semaines.map(s => [s, 0]));
     const parMois = {};
@@ -1919,8 +2172,8 @@ const Ecriture = {
     const nomMois = m => new Date(`${m}-15T12:00:00`).toLocaleDateString('fr-FR', { month: 'short', year: '2-digit' });
     const court = d => new Date(`${d}T12:00:00`).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
     return `<section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Mots écrits par semaine, sur six mois</h2><span class="an-note">${actives.length} semaine(s) d'écriture · ${Analyse._fr(moyenne)} mots en moyenne quand tu écris</span></div>
-        <div class="ec-barres" role="img" aria-label="Mots écrits par semaine sur les 26 dernières semaines">${semaines.map((s, i) => `<div class="ec-barre-col" title="Semaine du ${court(s)} : ${Analyse._fr(valeurs[i])} mots"><span style="height:${Math.round((valeurs[i] * 100) / max)}%"></span></div>`).join('')}</div>
+        <div class="an-entete"><h2 class="an-titre">Mots écrits par semaine, sur six mois</h2><span class="an-note">${actives.length} semaine(s) d'écriture · ${accorder(Analyse._fr(moyenne), 'mots')} en moyenne quand tu écris</span></div>
+        <div class="ec-barres" role="img" aria-label="Mots écrits par semaine sur les 26 dernières semaines">${semaines.map((s, i) => `<div class="ec-barre-col" title="Semaine du ${court(s)} : ${accorder(Analyse._fr(valeurs[i]), 'mots')}"><span style="height:${Math.round((valeurs[i] * 100) / max)}%"></span></div>`).join('')}</div>
         <div class="ec-barres-axe"><span class="an-note">${court(semaines[0])}</span><span class="an-note">cette semaine</span></div>
         ${mois.length > 1 ? `<table class="an-table ec-mois"><caption class="an-note">Par mois</caption><tbody><tr>${mois.map(m => `<th scope="col">${esc(nomMois(m))}</th>`).join('')}</tr><tr>${mois.map(m => `<td>${Analyse._fr(parMois[m])}</td>`).join('')}</tr></tbody></table>` : ''}
       </section>`;
@@ -1960,6 +2213,8 @@ const Ecriture = {
       return;
     }
     slot.innerHTML = { pov: () => this._vuePov(chapitres), rythme: () => this._vueRythme(chapitres), fins: () => this._vueFins(chapitres), temps: () => this._vueTemps(), fils: () => this._vueFils() }[this.vue]();
+    // Sa place vient d'être dessinée : demandée plus tôt, la réponse arrivait parfois avant elle et se perdait
+    if (this.vue === 'rythme') this._chargerTension();
   },
 
   // Une note abîmée ou « null » compte comme vide, plutôt que de faire planter la vue
@@ -1975,8 +2230,7 @@ const Ecriture = {
     if (valeur) choix[id] = valeur;
     else delete choix[id];
     this.noterPlusTard(cle, JSON.stringify(choix));
-    this._rendreRoman();
-    document.getElementById(`ec-${cle}-${id}`)?.focus();
+    Saisie.apres(this, '_rendreRoman');
   },
 
   _povDe(c) {
@@ -1991,7 +2245,7 @@ const Ecriture = {
       const dernier = povs.lastIndexOf(n);
       const ecart = povs.length - 1 - dernier;
       const nb = povs.filter(p => p === n).length;
-      return `<li class="${ecart >= 4 ? 'ec-orange' : ''}"><span>${esc(n)} · ${nb} chapitre${nb > 1 ? 's' : ''}</span><span>${ecart === 0 ? 'raconte le dernier' : ecart >= 4 ? `muet depuis ${ecart} chapitres` : `il y a ${ecart} chapitre(s)`}</span></li>`;
+      return `<li class="${ecart >= 4 ? 'ec-orange' : ''}"><span>${esc(n)} · ${nb} chapitre${nb > 1 ? 's' : ''}</span><span>${ecart === 0 ? 'raconte le dernier' : ecart >= 4 ? `muet depuis ${accorder(ecart, 'chapitres')}` : `il y a ${ecart} chapitre(s)`}</span></li>`;
     });
     const choix = this._choixRoman('roman-pov');
     const noms = [...new Set(['Je', ...this.d.persos.filter(p => p.g === 'p').map(p => p.n), ...narrateurs])];
@@ -2005,7 +2259,7 @@ const Ecriture = {
         <section class="an-carte">
           <h2 class="an-titre">À surveiller</h2>
           ${alertes.length ? `<ul class="ec-liste">${alertes.join('')}</ul>` : '<p class="an-note">Rien à signaler.</p>'}
-          <p class="an-note">Proposé d'après le texte : « Je » si la narration est à la première personne, sinon le personnage le plus nommé dans la narration. Corrige-le chapitre par chapitre.</p>
+          <p class="an-note">Proposé d'après le texte : « Je » si la narration est à la première personne, sinon le personnage le plus nommé dans la narration. Corrige ici, chapitre par chapitre.</p>
         </section>
       </div>
       <details class="an-carte">
@@ -2029,7 +2283,7 @@ const Ecriture = {
     const moyenne = l => Math.round(l.reduce((a, c) => a + c.mots, 0) / (l.length || 1));
     return `
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Longueur des chapitres et part de dialogue</h2><span class="an-note">médiane ${med.toLocaleString('fr-FR')} mots · ${Math.round(med / 250)} min de lecture</span></div>
+        <div class="an-entete"><h2 class="an-titre">Longueur des chapitres et part de dialogue</h2><span class="an-note">médiane ${accorder(med.toLocaleString('fr-FR'), 'mots')} · ${Math.round(med / 250)} min de lecture</span></div>
         <div class="ec-rythme">${chapitres.map(c => {
           const long = c.mots >= 1.5 * med, court = c.mots <= 0.5 * med, sec = c.dialogue < 15;
           const signe = [long && 'long', court && 'court', sec && 'peu de dialogue'].filter(Boolean);
@@ -2044,7 +2298,7 @@ const Ecriture = {
       }).join('')}</tbody></table></div></section>` : ''}
       <section class="an-carte">
         <h2 class="an-titre">Qui parle</h2>
-        <p class="an-note">${repliques ? `${(repliques - inconnues).toLocaleString('fr-FR')} répliques sur ${repliques.toLocaleString('fr-FR')} attribuées à un personnage (${Math.round(100 * (repliques - inconnues) / repliques)} %). Les autres sont comptées sous « Inconnu » : une incise comme « dit Marie » ou une fiche personnage avec son genre aide à les reconnaître.` : 'Aucun dialogue repéré.'}</p>
+        <p class="an-note">${repliques ? `${accorder((repliques - inconnues).toLocaleString('fr-FR'), 'répliques')} sur ${repliques.toLocaleString('fr-FR')} attribuées à un personnage (${Math.round(100 * (repliques - inconnues) / repliques)} %). Les autres sont comptées sous « Inconnu » : une incise comme « dit Marie » ou une fiche personnage avec son genre aide à les reconnaître.` : 'Aucun dialogue repéré.'}</p>
       </section>
       <section class="an-carte" id="ec-tension"><p class="an-note">Calcul de la tension…</p></section>
     `;
@@ -2087,7 +2341,8 @@ const Ecriture = {
         note = jours === 0 ? 'même jour' : `+${jours} j`;
       }
       if (date && !flash && date > plusTard) plusTard = date;
-      if (date) avant = date;
+      // Après un retour en arrière, l'écart se compte depuis là où l'histoire en était
+      if (date && !note.startsWith('retour')) avant = date;
       return `<tr class="${note.startsWith('retour') && !flash ? 'ec-orange' : ''}"><td>${this._lien(esc(this._code(e)), 'ouvrirEpisode', e.id)}</td><td>${esc(e.t || 'Sans titre')}</td>
         <td><input type="date" aria-label="Date du récit pour ${esc(this._code(e))}" value="${esc(date)}" onchange="Ecriture.setDate(${e.id}, this.value)"></td><td>${esc(note)}</td></tr>`;
     });
@@ -2096,9 +2351,9 @@ const Ecriture = {
     const duree = dates.length > 1 ? Math.round((new Date(dates[dates.length - 1]) - new Date(dates[0])) / 86400000) : 0;
     return `
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Le temps du récit dans l'ordre de lecture</h2><span class="an-note">${dates.length} chapitre(s) daté(s) sur ${eps.length}${duree ? ` · l'histoire couvre ${duree} jours` : ''}${retours ? ` · ${retours} retour(s) en arrière non marqué(s)` : ''}</span></div>
+        <div class="an-entete"><h2 class="an-titre">Le temps du récit dans l'ordre de lecture</h2><span class="an-note">${dates.length} chapitre(s) daté(s) sur ${eps.length}${duree ? ` · l'histoire couvre ${accorder(duree, 'jours')}` : ''}${retours ? ` · ${retours} retour(s) en arrière non marqué(s)` : ''}</span></div>
         <div class="an-table"><table><thead><tr><th scope="col">Chapitre</th><th scope="col">Titre</th><th scope="col">Date dans l'histoire</th><th scope="col">Écart</th></tr></thead><tbody>${lignes.join('')}</tbody></table></div>
-        <p class="an-note">Un chapitre daté avant un chapitre déjà lu est un retour en arrière. Marque-le comme flashback dans sa fiche pour qu'il ne soit plus signalé.</p>
+        <p class="an-note">Un chapitre daté avant un chapitre déjà lu est un retour en arrière : marqué comme flashback dans la fiche, il n'est plus signalé.</p>
       </section>
     `;
   },
@@ -2189,12 +2444,12 @@ const Ecriture = {
     pivots.filter(p => p.hors).forEach(p => alertes.push(`${p.l} à ${Math.round(p.place * 100)} % du film : d'habitude entre ${Math.round(p.a * 100)} et ${Math.round(p.b * 100)} %.`));
     if (actes.length === 3 && (parts[0] < 0.18 || parts[0] > 0.32)) alertes.push(`L'acte 1 fait ${Math.round(parts[0] * 100)} % du film : d'habitude entre 20 et 30 %.`);
     if (actes.length === 3 && (parts[1] < 0.4 || parts[1] > 0.6)) alertes.push(`L'acte 2 fait ${Math.round(parts[1] * 100)} % du film : d'habitude entre 40 et 55 %.`);
-    if (total < cible[0] || total > cible[1]) alertes.push(`${this._pages(total)} pages : un ${Roman.forme === 'court' ? 'court' : 'long'} métrage en fait d'habitude entre ${cible[0]} et ${cible[1]}.`);
+    if (total < cible[0] || total > cible[1]) alertes.push(`${accorder(this._pages(total), 'pages')} : un ${Roman.forme === 'court' ? 'court' : 'long'} métrage en fait d'habitude entre ${cible[0]} et ${cible[1]}.`);
     return `
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Les actes, à la page</h2><span class="an-note">${this._pages(total)} p. · environ ${this._minutes(total)} · ${seqs.length} séquences</span></div>
+        <div class="an-entete"><h2 class="an-titre">Les actes, à la page</h2><span class="an-note">${this._pages(total)} p. · environ ${this._minutes(total)} · ${accorder(seqs.length, 'séquences')}</span></div>
         <div class="ec-film-frise">
-          <div class="ec-film-actes">${actes.map((e, i) => `<span style="flex:${pagesActe(e)} 1 0;background:${couleurs[i % 5]}" title="${esc(this._code(e))} : ${this._pages(pagesActe(e))} p.">${esc(this._code(e))} · ${this._pages(pagesActe(e))} p.</span>`).join('')}</div>
+          <div class="ec-film-actes">${actes.map((e, i) => `<span style="flex:${pagesActe(e)} 1 0;background:${couleurs[i % 5]}${i % 5 ? '' : ';color:var(--sur-accent)'}" title="${esc(this._code(e))} : ${this._pages(pagesActe(e))} p.">${esc(this._code(e))} · ${this._pages(pagesActe(e))} p.</span>`).join('')}</div>
           ${pivots.map(p => `<span class="ec-film-zone" style="left:${p.a * 100}%;width:${(p.b - p.a) * 100}%" title="${esc(p.l)} : d'habitude ici"></span>`).join('')}
           ${pivots.filter(p => p.place !== null).map(p => `<span class="ec-film-pivot ${p.hors ? 'ec-orange' : ''}" style="left:${pct(p.place * total)}%"><b>${esc(p.l)}</b><small>p. ${Math.floor(p.place * total) + 1}</small></span>`).join('')}
         </div>
@@ -2234,7 +2489,7 @@ const Ecriture = {
     const coupes = actes.slice(1).map(e => this.film.find(s => s.acte === e.id).g);
     coupes[i] = Number(valeur);
     if (coupes.some((c, j) => j && c <= coupes[j - 1])) { toast('Chaque acte doit garder au moins une séquence, dans l\'ordre.', 'error'); this._rendreFilm(); return; }
-    const res = await api.post('ecriture_film_actes', { coupes });
+    const res = await api.essai.post('ecriture_film_actes', { coupes });
     if (res.error) { toast(res.error, 'error'); this._rendreFilm(); return; }
     toast('Actes recoupés', 'success');
     window.DataStore?.invalidateForMutation('upload');
@@ -2251,12 +2506,12 @@ const Ecriture = {
     const acte = id => this.ordre[this.rang.get(id)];
     return `
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Les séquences</h2><span class="an-note">${liste.length} séquences · ${this._pages(total)} p. · ${nb(s => !s.ext)} INT. / ${nb(s => s.ext)} EXT. · ${nb(s => s.moment === 'NUIT')} de nuit</span></div>
+        <div class="an-entete"><h2 class="an-titre">Les séquences</h2><span class="an-note">${accorder(liste.length, 'séquences')} · ${this._pages(total)} p. · ${nb(s => !s.ext)} INT. / ${nb(s => s.ext)} EXT. · ${nb(s => s.moment === 'NUIT')} de nuit</span></div>
         <div class="an-table"><table>
           <thead><tr><th scope="col">N°</th>${this.revisions?.length ? '<th scope="col">Version</th>' : ''}<th scope="col">Acte</th><th scope="col">En-tête</th><th scope="col">Pages</th><th scope="col">Personnages</th></tr></thead>
           <tbody>${liste.map(s => `<tr class="${s.pages > longue ? 'ec-orange' : ''}"><td>${s.g + 1}</td>${this.revisions?.length ? `<td>${(r => (r ? `<span class="ec-rev" style="background:${this._couleurRev(r.couleur)}" title="Texte de la version ${esc(r.couleur.toLowerCase())}"></span>${esc(r.couleur)}` : '<span class="ec-rev nouvelle" title="Changée depuis la dernière version figée"></span>changée'))(this._revisionSeq(s))}</td>` : ''}<td>${this._lien(esc(this._code(acte(s.acte))), 'ouvrirEpisode', s.acte)}</td><td class="vo-brut">${esc(s.slug)}</td><td>${this._pages(s.pages)}</td><td>${esc(s.persos.join(', ') || '—')}</td></tr>`).join('')}</tbody>
         </table></div>
-        <p class="an-note">Les pages se comptent au huitième, comme sur un plan de travail, d'après la place que prendrait le texte mis en page (environ 54 lignes par page). Une séquence de plus de ${longue} pages est signalée.</p>
+        <p class="an-note">Les pages se comptent au huitième, comme sur un plan de travail, d'après la place que prendrait le texte mis en page (environ 54 lignes par page). Une séquence de plus de ${accorder(longue, 'pages')} est signalée.</p>
       </section>
     `;
   },
@@ -2323,16 +2578,16 @@ const Ecriture = {
     const maxMots = Math.max(1, ...planches.flatMap(p => p.cases.map(c => c.mots)));
     return `
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Chaque planche, en cases et en mots</h2><span class="an-note">${planches.length} planches · ${planches.reduce((a, p) => a + p.cases.length, 0)} cases · ${planches.reduce((a, p) => a + p.mots, 0).toLocaleString('fr-FR')} mots</span></div>
+        <div class="an-entete"><h2 class="an-titre">Chaque planche, en cases et en mots</h2><span class="an-note">${accorder(planches.length, 'planches')} · ${accorder(planches.reduce((a, p) => a + p.cases.length, 0), 'cases')} · ${accorder(planches.reduce((a, p) => a + p.mots, 0).toLocaleString('fr-FR'), 'mots')}</span></div>
         <div class="ec-bd-planches">${planches.map(p => {
           const lourd = p.cases.length > max || p.mots > max * 25;
-          return `<button type="button" class="ec-bd-planche ${lourd ? 'lourd' : ''}" title="${esc(this._code(p.e))} : ${p.cases.length} cases, ${p.mots} mots" data-a="ouvrirEpisode" data-v="${p.e.id}" onclick="Ecriture.agir(this)">
+          return `<button type="button" class="ec-bd-planche ${lourd ? 'lourd' : ''}" title="${esc(this._code(p.e))} : ${accorder(p.cases.length, 'cases')}, ${accorder(p.mots, 'mots')}" data-a="ouvrirEpisode" data-v="${p.e.id}" onclick="Ecriture.agir(this)">
             <span class="ec-bd-tete"><span>${esc(this._code(p.e))}</span><small>${this._droite(p.e) ? 'droite' : 'gauche'}</small></span>
             <span class="ec-bd-mini">${this._bandes(p.e, p.cases.length).map(b => `<span style="flex:${b.h} 1 0">${b.cases.map(c => `<i style="flex:${c.f} 1 0;background:color-mix(in srgb, var(--accent) ${Math.round(15 + 75 * (p.cases[c.i]?.mots || 0) / maxMots)}%, var(--bg3))"></i>`).join('')}</span>`).join('')}</span>
-            <small class="${lourd ? 'ec-orange' : ''}">${p.cases.length} cases · ${p.mots} mots</small>
+            <small class="${lourd ? 'ec-orange' : ''}">${accorder(p.cases.length, 'cases')} · ${accorder(p.mots, 'mots')}</small>
           </button>`;
         }).join('')}</div>
-        <p class="an-note">Chaque rectangle est une case ; plus il est clair, plus la case porte de mots. Bord orange : plus de ${max} cases ou plus de ${max * 25} mots pour une planche ${BD_FORMATS_NOMS[Roman.format]}.</p>
+        <p class="an-note">Chaque rectangle est une case ; plus il est clair, plus la case porte de mots. Bord orange : plus de ${accorder(max, 'cases')} ou plus de ${accorder(max * 25, 'mots')} pour une planche ${BD_FORMATS_NOMS[Roman.format]}.</p>
       </section>
       ${this._tempsLecture(planches)}
     `;
@@ -2384,9 +2639,9 @@ const Ecriture = {
     const moyenne = parlees.length ? Math.round(parlees.reduce((a, b) => a + b.mots, 0) / parlees.length) : 0;
     return `
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Bulles trop longues</h2><span class="an-note">${longues.length} sur ${bulles.length} · ${moyenne} mots par bulle en moyenne</span></div>
-        ${longues.length ? `<ul class="ec-liste">${longues.slice(0, 60).map(b => `<li><span>${this._lien(`${esc(this._code(b.p.e))} · case ${b.c.n}`, 'ouvrirStoryboard', b.p.e.id)} <strong>${esc(b.qui)}</strong> <span class="vo-brut">${esc(b.texte.length > 140 ? `${b.texte.slice(0, 140)}…` : b.texte)}</span></span><span class="${b.mots > limite * 1.4 ? 'ec-orange' : ''}">${b.mots} mots</span></li>`).join('')}</ul>` : `<p class="an-note">Aucune bulle au-delà de ${limite} mots.</p>`}
-        <p class="an-note">Au-delà de ${limite} mots, une bulle mange la case pour une BD ${BD_FORMATS_NOMS[Roman.format]}. Coupe-la, ou étale-la sur deux cases. Les récitatifs comptent aussi.</p>
+        <div class="an-entete"><h2 class="an-titre">Bulles trop longues</h2><span class="an-note">${longues.length} sur ${bulles.length} · ${accorder(moyenne, 'mots')} par bulle en moyenne</span></div>
+        ${longues.length ? `<ul class="ec-liste">${longues.slice(0, 60).map(b => `<li><span>${this._lien(`${esc(this._code(b.p.e))} · case ${b.c.n}`, 'ouvrirStoryboard', b.p.e.id)} <strong>${esc(b.qui)}</strong> <span class="vo-brut">${esc(b.texte.length > 140 ? `${b.texte.slice(0, 140)}…` : b.texte)}</span></span><span class="${b.mots > limite * 1.4 ? 'ec-orange' : ''}">${accorder(b.mots, 'mots')}</span></li>`).join('')}</ul>` : `<p class="an-note">Aucune bulle au-delà de ${accorder(limite, 'mots')}.</p>`}
+        <p class="an-note">Au-delà de ${accorder(limite, 'mots')}, une bulle mange la case pour une BD ${BD_FORMATS_NOMS[Roman.format]}. Coupe-la, ou étale-la sur deux cases. Les récitatifs comptent aussi.</p>
       </section>
       ${this._bruitages(planches)}
     `;
@@ -2422,8 +2677,7 @@ const Ecriture = {
     if (valeur) choix[id] = valeur;
     else delete choix[id];
     this.noterPlusTard(cle, JSON.stringify(choix));
-    this._rendreBD();
-    document.getElementById(`ec-bd-tourne-${id}`)?.focus();
+    Saisie.apres(this, '_rendreBD');
   },
 
   _vueDecoupage(planches) {
@@ -2433,9 +2687,9 @@ const Ecriture = {
     const hors = planches.filter(p => p.cases.length < min || p.cases.length > max);
     return `
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Cases par planche</h2><span class="an-note">${Math.round(moyenne * 10) / 10} cases en moyenne · norme ${BD_FORMATS_NOMS[Roman.format]} : ${min} à ${max}</span></div>
+        <div class="an-entete"><h2 class="an-titre">Cases par planche</h2><span class="an-note">${accorder(Math.round(moyenne * 10) / 10, 'cases')} en moyenne · norme ${BD_FORMATS_NOMS[Roman.format]} : ${min} à ${max}</span></div>
         <div class="ec-bd-barres" style="--norme-bas:${min / haut * 100}%;--norme-haut:${(max - min) / haut * 100}%">
-          ${planches.map(p => `<button type="button" class="${p.cases.length < min || p.cases.length > max ? 'hors' : ''}" style="height:${p.cases.length / haut * 100}%" title="${esc(this._code(p.e))} : ${p.cases.length} cases" aria-label="${esc(this._code(p.e))} : ${p.cases.length} cases" data-a="ouvrirStoryboard" data-v="${p.e.id}" onclick="Ecriture.agir(this)"></button>`).join('')}
+          ${planches.map(p => `<button type="button" class="${p.cases.length < min || p.cases.length > max ? 'hors' : ''}" style="height:${p.cases.length / haut * 100}%" title="${esc(this._code(p.e))} : ${accorder(p.cases.length, 'cases')}" aria-label="${esc(this._code(p.e))} : ${accorder(p.cases.length, 'cases')}" data-a="ouvrirStoryboard" data-v="${p.e.id}" onclick="Ecriture.agir(this)"></button>`).join('')}
         </div>
         <div class="ec-bd-axe" aria-hidden="true">${planches.map(p => `<span>${p.e.n}</span>`).join('')}</div>
         <p class="an-note">La bande verte montre la norme du format. ${hors.length ? `Hors norme : ${hors.map(p => `${esc(this._code(p.e))} (${p.cases.length})`).join(', ')}. Une pleine page d'action peut être voulue.` : 'Toutes les planches sont dans la norme.'}</p>
@@ -2477,7 +2731,7 @@ const Ecriture = {
         pages.push(page('planche', `
           <span class="ec-cf-num">${esc(this._code(p.e))}</span>
           <span class="ec-bd-mini">${this._bandes(p.e, p.cases.length).map(b => `<span style="flex:${b.h} 1 0">${b.cases.map(c => `<i style="flex:${c.f} 1 0"></i>`).join('')}</span>`).join('')}</span>
-          <small>${p.cases.length} cases${faites ? ` · ${faites}/4 étapes` : ''}</small>`, `planche ${tourne ? `tourne-${tourne}` : ''}`, `${this._code(p.e)} · page ${n + lim}${droite ? ' (droite)' : ' (gauche)'}${tourne ? ` · tourne ${tourne === 'bonne' ? 'réussie' : tourne === 'gachee' ? 'gâchée' : 'à plat'}` : ''}`));
+          <small>${accorder(p.cases.length, 'cases')}${faites ? ` · ${faites}/4 étapes` : ''}</small>`, `planche ${tourne ? `tourne-${tourne}` : ''}`, `${this._code(p.e)} · page ${n + lim}${droite ? ' (droite)' : ' (gauche)'}${tourne ? ` · tourne ${tourne === 'bonne' ? 'réussie' : tourne === 'gachee' ? 'gâchée' : 'à plat'}` : ''}`));
       }
       for (let n = 1; n <= fin; n++) pages.push(page('fin', '<span>Fin</span>', 'lim'));
       // La page 1 est seule à droite ; ensuite les pages vont par deux, une paire et une impaire
@@ -2485,13 +2739,13 @@ const Ecriture = {
       for (let i = 1; i < pages.length; i += 2) doubles.push([pages[i], pages[i + 1] || null]);
       const reste = total % 8;
       const alertes = [];
-      if (reste) alertes.push(`${total} pages : un album s'imprime par cahiers de 8 pages. Ajoute ${8 - reste} page(s) (planches, pages de fin ou bonus) ou retires-en ${reste}.`);
+      if (reste) alertes.push(`${accorder(total, 'pages')} : un album s'imprime par cahiers de 8 pages. Ajoute ${8 - reste} page(s) (planches, pages de fin ou bonus) ou retires-en ${reste}.`);
       const gachees = liste.filter(p => this._droite(p.e) && (choix[p.e.id] || p.fin) === 'revelation');
       if (gachees.length) alertes.push(`Surprise visible avant de tourner : ${gachees.map(p => this._code(p.e)).join(', ')}.`);
       const plates = liste.filter(p => this._droite(p.e) && (choix[p.e.id] || p.fin) === 'plate').length;
       return `
         <section class="an-carte">
-          <div class="an-entete"><h2 class="an-titre">${Roman.plusieurs ? `Album ${sa} · ` : ''}${total} pages</h2><span class="an-note">${lim} page(s) avant · ${dernier} planches · ${fin} page(s) de fin · ${plates} page(s) de droite à plat</span></div>
+          <div class="an-entete"><h2 class="an-titre">${Roman.plusieurs ? `Album ${sa} · ` : ''}${accorder(total, 'pages')}</h2><span class="an-note">${lim} page(s) avant · ${accorder(dernier, 'planches')} · ${fin} page(s) de fin · ${plates} page(s) de droite à plat</span></div>
           <div class="ec-cf">${doubles.map(([g, d]) => `<div class="ec-cf-double">${g || '<div class="ec-cf-page rien"></div>'}${d || '<div class="ec-cf-page rien"></div>'}</div>`).join('')}</div>
           ${alertes.length ? `<ul class="ec-liste">${alertes.map(a => `<li class="ec-orange"><span>${esc(a)}</span></li>`).join('')}</ul>` : '<p class="an-note">Le compte de pages tombe juste pour l\'impression, et aucune surprise n\'est visible avant de tourner.</p>'}
         </section>`;
@@ -2510,8 +2764,7 @@ const Ecriture = {
 
   setNombreBD(cle, valeur) {
     this.noterPlusTard(cle, String(Math.max(0, Number(valeur) || 0)));
-    this._rendreBD();
-    document.getElementById(cle === 'bd-fin' ? 'ec-cf-fin' : 'ec-cf-lim')?.focus();
+    Saisie.apres(this, '_rendreBD');
   },
 
   // ─── Suivi de production ─────────────────────────────────────────────────
@@ -2560,7 +2813,7 @@ const Ecriture = {
             <tbody>${planches.map(e => `<tr><td>${this._lien(esc(this._code(e)), 'ouvrirStoryboard', e.id)}</td><td>✓</td>${etapes.map(([k, l]) => {
               const date = prod[e.id]?.[k];
               return `<td><input type="checkbox" id="ec-prod-${e.id}-${k}" aria-label="${l} de ${esc(this._code(e))}" ${date ? 'checked' : ''} title="${date ? `Fait le ${new Date(date).toLocaleDateString('fr-FR')}` : ''}" onchange="Ecriture.cocherProduction(${e.id}, '${k}', this.checked)"></td>`;
-            }).join('')}<td class="an-note">${dessins.get(e.id) || 0} / ${this.bdData.planches[e.id].cases.length} cases</td></tr>`).join('')}</tbody>
+            }).join('')}<td class="an-note">${dessins.get(e.id) || 0} / ${accorder(this.bdData.planches[e.id].cases.length, 'cases')}</td></tr>`).join('')}</tbody>
           </table></div>
         </section>`;
       return;
@@ -2577,7 +2830,7 @@ const Ecriture = {
     const dessines = lignes.reduce((a, x) => a + x.dessines, 0);
     slot.innerHTML = `
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Avancement du storyboard</h2><span class="an-note">${n} plans · ${dessines} dessinés · ${valides} validés</span></div>
+        <div class="an-entete"><h2 class="an-titre">Avancement du storyboard</h2><span class="an-note">${accorder(n, 'plans')} · ${dessines} dessinés · ${valides} validés</span></div>
         <div class="ec-prod-barre" aria-hidden="true"><i class="valide" style="width:${n ? 100 * valides / n : 0}%"></i><i class="dessine" style="width:${n ? 100 * (dessines - valides) / n : 0}%"></i></div>
         <p class="an-note">${esc(this._estimerFin(plans.map(p => p.date), n * 2 - dessines - valides))} Une étape : un plan dessiné, puis validé.</p>
         ${lignes.length ? `<div class="an-table"><table>
@@ -2591,7 +2844,7 @@ const Ecriture = {
   cocherProduction(id, etape, fait) {
     const prod = this._choixRoman('prod-bd');
     prod[id] = prod[id] || {};
-    if (fait) prod[id][etape] = new Date().toISOString().slice(0, 10);
+    if (fait) prod[id][etape] = jourLocal();
     else delete prod[id][etape];
     if (!Object.keys(prod[id]).length) delete prod[id];
     this.noterPlusTard('prod-bd', JSON.stringify(prod));
@@ -2602,8 +2855,7 @@ const Ecriture = {
   // ─── Film : plan de travail et révisions ─────────────────────────────────
 
   _decorSeq(s) {
-    const lieu = s.slug.replace(/^(INT\.?\/EXT\.?|I\/E\.?|INT\.?|EXT\.?)\s*/i, '').split(/\s+[-–—]\s+/)[0].trim();
-    return `${s.ext ? 'EXT.' : 'INT.'} ${lieu || 'LIEU À PRÉCISER'}`;
+    return `${s.ext ? 'EXT.' : 'INT.'} ${s.lieu || 'LIEU À PRÉCISER'}`;
   },
 
   // Les jours de tournage : un décor d'un bloc, le jour avant la nuit, ppj pages par jour au plus
@@ -2660,10 +2912,9 @@ const Ecriture = {
       const cle = `${this._decorSeq(s)} — ${s.moment || 'JOUR'}`;
       groupes.set(cle, [...(groupes.get(cle) || []), s]);
     });
-    const cellule = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const lignes = [['Décor', 'Moment', 'Séquence', 'En-tête', 'Pages', 'Personnages']];
     [...groupes.entries()].sort(([a], [b]) => a.localeCompare(b, 'fr')).forEach(([, seqs]) => seqs.forEach(s => lignes.push([this._decorSeq(s), s.moment || 'JOUR', s.g + 1, s.slug, this._pages(s.pages), s.persos.join(', ')])));
-    Storyboard._telecharger(new Blob(['﻿' + lignes.map(l => l.map(cellule).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' }), 'plan-de-travail.csv');
+    Storyboard._telecharger(enCSV(lignes), 'plan-de-travail.csv');
   },
 
   // La révision d'une séquence : la plus ancienne version figée qui avait déjà ce texte
@@ -2738,7 +2989,10 @@ const Ecriture = {
 
   async _chargerAnnee(annee) {
     this.anneeChoisie = annee || this.anneeChoisie || new Date().getFullYear();
-    const d = await api.get(`annee_ecriture&annee=${this.anneeChoisie}`);
+    const voulue = this.anneeChoisie;
+    const d = await api.get(`annee_ecriture&annee=${voulue}`);
+    // Deux clics vite faits sur « année précédente » : la réponse d'avant ne remplace pas la bonne
+    if (voulue !== this.anneeChoisie) return;
     this._annee = d;
     this._rendreAnnee();
   },
@@ -2755,7 +3009,8 @@ const Ecriture = {
     const meilleur = jours.reduce((m, j) => (!m || seances[j] > seances[m] ? j : m), null);
     let serie = 0, record = 0, prec = null;
     for (const j of jours) {
-      const suite = prec && (new Date(`${j}T12:00:00`) - new Date(`${prec}T12:00:00`)) / 86400000 === 1;
+      // Arrondi : le jour du changement d'heure dure 23 ou 25 heures
+      const suite = prec && Math.round((new Date(`${j}T12:00:00`) - new Date(`${prec}T12:00:00`)) / 86400000) === 1;
       serie = suite ? serie + 1 : 1;
       record = Math.max(record, serie);
       prec = j;
@@ -2766,8 +3021,7 @@ const Ecriture = {
     const nomsJours = ['le dimanche', 'le lundi', 'le mardi', 'le mercredi', 'le jeudi', 'le vendredi', 'le samedi'];
     const jourFavori = mots ? nomsJours[parJourSemaine.indexOf(Math.max(...parJourSemaine))] : null;
     const moisFavori = Object.entries(parMois).sort((x, y) => y[1] - x[1])[0];
-    let heures = {};
-    try { heures = JSON.parse(this.notes['seances-heures'] || '{}') || {}; } catch (e) { heures = {}; }
+    const heures = this._gardee('seances-heures', {});
     const parHeure = Object.entries(heures).filter(([k]) => k.startsWith(`${a}:`)).sort((x, y) => y[1] - x[1])[0];
     const heure = parHeure ? Number(parHeure[0].split(':')[1]) : null;
     const moment = heure === null ? null : heure < 6 ? 'la nuit' : heure < 12 ? 'le matin' : heure < 14 ? 'à midi' : heure < 18 ? 'l\'après-midi' : heure < 22 ? 'le soir' : 'tard le soir';
@@ -2787,13 +3041,13 @@ const Ecriture = {
           ${meilleur ? carte(Analyse._fr(seances[meilleur]), `mots le ${date(meilleur)}, ta meilleure journée`) : ''}
           ${record > 1 ? carte(record, 'jours d\'affilée, ta plus longue série') : ''}
           ${jourFavori ? carte(jourFavori, 'le jour où tu écris le plus') : ''}
-          ${moisFavori ? carte(nomMois(moisFavori[0]), `ton mois le plus fécond (${Analyse._fr(moisFavori[1])} mots)`) : ''}
+          ${moisFavori ? carte(nomMois(moisFavori[0]), `ton mois le plus fécond (${accorder(Analyse._fr(moisFavori[1]), 'mots')})`) : ''}
           ${moment ? carte(moment, `ton moment préféré pour écrire (vers ${heure} h)`) : ''}
           ${carte(Analyse._fr(d.versions), `versions gardées, sur ${d.episodes_touches} épisode(s)`)}
           ${d.envois ? carte(Analyse._fr(d.envois), 'épisodes envoyés à tes lecteurs') : ''}
         </div>
-        ${d.reprises.length ? `<h3 class="an-label">Les épisodes que tu as le plus repris</h3><ol class="annee-liste">${d.reprises.map(r => `<li><strong>${esc(r.code)}</strong> ${esc(r.titre || '')} <span class="an-note">${r.versions} versions</span></li>`).join('')}</ol>` : ''}
-        ${d.bavards.length ? `<h3 class="an-label">Ceux qui parlent le plus dans la série</h3><ol class="annee-liste">${d.bavards.map(b => `<li><strong>${esc(b.nom)}</strong> <span class="an-note">${Analyse._fr(b.repliques)} répliques</span></li>`).join('')}</ol>` : ''}
+        ${d.reprises.length ? `<h3 class="an-label">Les épisodes que tu as le plus repris</h3><ol class="annee-liste">${d.reprises.map(r => `<li><strong>${esc(r.code)}</strong> ${esc(r.titre || '')} <span class="an-note">${accorder(r.versions, 'versions')}</span></li>`).join('')}</ol>` : ''}
+        ${d.bavards.length ? `<h3 class="an-label">Ceux qui parlent le plus dans la série</h3><ol class="annee-liste">${d.bavards.map(b => `<li><strong>${esc(b.nom)}</strong> <span class="an-note">${accorder(Analyse._fr(b.repliques), 'répliques')}</span></li>`).join('')}</ol>` : ''}
         ${!mots && !d.versions ? '<p class="an-note">Rien d\'écrit dans le Brouillon cette année pour l\'instant : le bilan se remplit au fil des séances.</p>' : ''}
         ${heure === null && mots ? '<p class="an-note">L\'heure d\'écriture est notée depuis cette version de l\'app : ton moment préféré apparaîtra au fil des séances.</p>' : ''}
       </section>`;
@@ -2803,7 +3057,8 @@ const Ecriture = {
   async _chargerTension() {
     const d = await api.get('roman_sens').catch(() => null);
     const slot = document.getElementById('ec-tension');
-    if (!slot || !d) return;
+    if (!slot) return;
+    if (!d) { slot.innerHTML = '<p class="an-note">La tension n\'a pas pu être calculée. Rouvre cette vue pour réessayer.</p>'; return; }
     const ch = d.chapitres;
     if (ch.length < 2) { slot.innerHTML = ''; return; }
     const W = 700, H = 150, X = i => 20 + (i * (W - 40)) / (ch.length - 1), Y = v => H - 15 - (v * (H - 30)) / 100;
@@ -2811,7 +3066,7 @@ const Ecriture = {
     const plats = [];
     for (let i = 2; i < ch.length; i++) if ([0, 1, 2].every(k => ch[i - k].tension < moy * 0.6)) plats.push(ch[i].code);
     slot.innerHTML = `<div class="an-entete"><h2 class="an-titre">La tension</h2><span class="an-note">moyenne ${moy} / 100</span></div>
-      <svg class="arc-courbe" viewBox="0 0 ${W} ${H}" role="img" aria-label="Tension de chaque chapitre"><line x1="20" x2="${W - 20}" y1="${Y(moy)}" y2="${Y(moy)}" class="arc-zero"/><polyline points="${ch.map((c, i) => `${X(i)},${Y(c.tension)}`).join(' ')}"/>${ch.map((c, i) => `<circle cx="${X(i)}" cy="${Y(c.tension)}" r="3"><title>${esc(c.code)} : ${c.tension} · phrases de ${c.phrase_moyenne} mots en moyenne</title></circle>`).join('')}</svg>
+      <svg class="arc-courbe" viewBox="0 0 ${W} ${H}" role="img" aria-label="Tension de chaque chapitre"><line x1="20" x2="${W - 20}" y1="${Y(moy)}" y2="${Y(moy)}" class="arc-zero"/><polyline points="${ch.map((c, i) => `${X(i)},${Y(c.tension)}`).join(' ')}"/>${ch.map((c, i) => `<circle cx="${X(i)}" cy="${Y(c.tension)}" r="3"><title>${esc(c.code)} : ${c.tension} · phrases de ${accorder(c.phrase_moyenne, 'mots')} en moyenne</title></circle>`).join('')}</svg>
       <p class="an-note">Calculée sur le texte : la part de phrases courtes (8 mots ou moins) et le nombre de ! et de ?. Une course-poursuite monte, une description descend. ${plats.length ? `Trois chapitres calmes d'affilée jusqu'à ${plats.slice(0, 4).map(esc).join(', ')} : un temps de respiration voulu, ou un passage qui s'endort ?` : ''}</p>`;
   },
 
@@ -2843,10 +3098,10 @@ const Ecriture = {
         <div class="sens-liste">${ch.map(c => `<div class="sens-ligne"><span>${this._lien(esc(c.code), 'ouvrirEpisode', c.id)}</span><div class="sens-barres">${SENS.map(([k, l, col]) => `<i style="width:${Math.round(c.sens[k] / max * 100)}%;background:${col}" title="${l} : ${c.sens[k]} pour 1 000 mots"></i>`).join('')}</div></div>`).join('')}</div>
       </section>
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Les tics de plume</h2><span class="an-note">${Analyse._fr(totalMots)} mots lus</span></div>
+        <div class="an-entete"><h2 class="an-titre">Les tics de plume</h2><span class="an-note">${accorder(Analyse._fr(totalMots), 'mots')} lus</span></div>
         <p class="an-note">Rien d'interdit ici : seulement ce qui revient le plus. Les adverbes en -ment, les petits mots de remplissage, et le même mot répété à moins de trente mots d'intervalle.</p>
         <p><strong>${Analyse._num(Math.round(advMoy * 10) / 10)}</strong> adverbes en -ment pour 1 000 mots en moyenne. Les plus revenus : ${Object.entries(tics).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([t, n]) => `« ${esc(t)} » ${n}`).join(' · ') || 'aucun'}.</p>
-        <ul class="ec-liste">${[...ch].sort((a, b) => b.nb_proches / Math.max(1, b.mots) - a.nb_proches / Math.max(1, a.mots)).slice(0, 15).map(c => `<li class="${c.adverbes > advMoy * 1.6 ? 'ec-orange' : ''}"><span>${this._lien(esc(c.code), 'ouvrirEpisode', c.id)} ${esc(c.titre || '')}<br><span class="an-note">répétitions proches : ${Object.entries(c.proches).map(([w, n]) => `${esc(w)} (${n})`).join(', ') || 'aucune'}</span></span><span class="an-note">${c.adverbes} adv. ‰${c.adverbes > advMoy * 1.6 ? ' · beaucoup' : ''}</span></li>`).join('')}</ul>
+        <ul class="ec-liste">${[...ch].sort((a, b) => b.nb_proches / Math.max(1, b.mots) - a.nb_proches / Math.max(1, a.mots)).slice(0, 15).map(c => `<li class="${c.adverbes > advMoy * 1.6 ? 'ec-orange' : ''}"><span>${this._lien(esc(c.code), 'ouvrirEpisode', c.id)} ${esc(c.titre || '')}<br><span class="an-note">répétitions proches : ${Object.entries(c.proches).map(([w, n]) => `<span class="vo-brut">${esc(w)}</span> (${n})`).join(', ') || 'aucune'}</span></span><span class="an-note">${c.adverbes} adv. ‰${c.adverbes > advMoy * 1.6 ? ' · beaucoup' : ''}</span></li>`).join('')}</ul>
       </section>`;
   },
 
@@ -2908,9 +3163,8 @@ const Ecriture = {
   },
 
   exporterConduite() {
-    const c = v => `"${String(v).replace(/"/g, '""')}"`;
     const lignes = [['N°', 'Acte', 'Scène', 'Effet', 'Didascalie', 'Top'], ...(this._conduite?.cues || []).map(x => [x.n, x.acte, x.scene, x.type, x.texte, x.top])];
-    this._telecharger('conduite.csv', '\ufeff' + lignes.map(l => l.map(c).join(';')).join('\r\n'), 'text/csv;charset=utf-8');
+    Storyboard._telecharger(enCSV(lignes), 'conduite.csv');
   },
 
   // ─── Série : l'ouverture de chaque épisode ───
@@ -2958,7 +3212,7 @@ const Ecriture = {
       <section class="an-carte">
         <div class="an-entete"><h2 class="an-titre">Les pavés</h2><span class="an-note">${paves.length} bloc(s)</span></div>
         <p class="an-note">Un lecteur de scénario survole les blocs d'action de plus de quatre lignes (à la largeur d'une page en Courier 12). Couper un pavé en deux paragraphes, ou en garder l'essentiel, rend la page plus rapide à lire.</p>
-        ${paves.length ? `<ul class="ec-liste">${paves.sort((a, b) => b.lignes - a.lignes).slice(0, 60).map(p => `<li class="${p.lignes >= 8 ? 'ec-orange' : ''}"><span>Séq. ${p.s.g} · ${this._lien(esc(p.s.code), 'ouvrirEpisode', p.s.ep)} · <span class="vo-brut">${esc(p.s.slug)}</span><br><span class="an-note vo-brut">${esc(p.debut)}…</span></span><span>${p.lignes} lignes</span></li>`).join('')}</ul>` : '<p class="an-note">Aucun pavé : toutes les actions tiennent en quatre lignes.</p>'}
+        ${paves.length ? `<ul class="ec-liste">${paves.sort((a, b) => b.lignes - a.lignes).slice(0, 60).map(p => `<li class="${p.lignes >= 8 ? 'ec-orange' : ''}"><span>Séq. ${p.s.g} · ${this._lien(esc(p.s.code), 'ouvrirEpisode', p.s.ep)} · <span class="vo-brut">${esc(p.s.slug)}</span><br><span class="an-note vo-brut">${esc(p.debut)}…</span></span><span>${accorder(p.lignes, 'lignes')}</span></li>`).join('')}</ul>` : '<p class="an-note">Aucun pavé : toutes les actions tiennent en quatre lignes.</p>'}
       </section>
       ${Roman.film && d.debut ? this._htmlDebut(d.debut) : ''}
       <section class="an-carte">
@@ -3015,7 +3269,9 @@ const Ecriture = {
     });
     const rang = (f, part) => [...lignes.map(f)].sort((a, b) => a - b)[Math.floor(lignes.length * part)] || 0;
     const repere = part => ({ sc: rang(l => l.sc, part), d: rang(l => l.d.length, part), r: rang(l => l.roles.length, part) });
-    return { lignes, med: repere(.5), seuil: repere(.9) };
+    const med = repere(.5), haut = repere(.9);
+    // Lourd veut dire au-dessus de l'habitude : quand tous les épisodes se ressemblent, aucun ne l'est
+    return { lignes, med, seuil: { sc: Math.max(haut.sc, med.sc + 1), d: Math.max(haut.d, med.d + 1), r: Math.max(haut.r, med.r + 1) } };
   },
 
   _pointsLourds(l, s) {
@@ -3029,7 +3285,7 @@ const Ecriture = {
     const ids = new Set(this.ensemble().map(e => e.id));
     const tri = lignes.filter(l => ids.has(l.ep.id)).map(l => ({ ...l, lourds: this._pointsLourds(l, seuil) }))
       .sort((a, b) => b.lourds.length - a.lourds.length || b.d.length - a.d.length);
-    slot.previousElementSibling.textContent = `Ce que chaque épisode demande au tournage. Un point est lourd s'il dépasse ${seuil.sc - 1} scènes, ${seuil.d - 1} décors, ${seuil.r - 1} rôles en plus, s'il compte au moins 2 décors nouveaux ou un extérieur.`;
+    slot.previousElementSibling.textContent = `Ce que chaque épisode demande au tournage. Un point est lourd s'il dépasse ${accorder(seuil.sc - 1, 'scènes')}, ${accorder(seuil.d - 1, 'décors')}, ${accorder(seuil.r - 1, 'rôles')} en plus, s'il compte au moins 2 décors nouveaux ou un extérieur.`;
     if (!tri.length) {
       slot.innerHTML = '<section class="an-carte"><p class="an-note">Aucun script analysé dans ce choix.</p></section>';
       return;
@@ -3041,7 +3297,7 @@ const Ecriture = {
     if (!vus.includes(choisi)) vus.push(choisi);
     const chiffre = (label, v, ref, cle) => {
       const lourd = choisi.lourds.includes(cle);
-      return `<li class="${lourd ? 'ec-orange' : ''}"><span>${label}</span><span>${v} · médiane série ${ref}${lourd ? ' · lourd' : ''}</span></li>`;
+      return `<li class="${lourd ? 'ec-orange' : ''}"><span>${label}</span><span>${v} · médiane ${Roman.type === 'serie' ? 'série ' : ''}${ref}${lourd ? ' · lourd' : ''}</span></li>`;
     };
     slot.innerHTML = `
       <p class="an-note">${tri.length} épisode(s) · ${lourds} lourd(s) sur au moins 3 points</p>
@@ -3088,7 +3344,7 @@ const Ecriture = {
   // ─── Séquencier ──────────────────────────────────────────────────────────
 
   _cartes() {
-    try { return JSON.parse(this.notes[`sequencier:${this.epId}`] || '[]'); } catch (e) { return []; }
+    return this._gardee(`sequencier:${this.epId}`, []).filter(c => c && typeof c === 'object').map(c => ({ ...c, t: String(c.t ?? ''), lieu: String(c.lieu ?? '') }));
   },
 
   _ecrireCartes(liste, rendre = true) {
@@ -3102,8 +3358,9 @@ const Ecriture = {
 
   modifierCarte(n, cle, valeur) {
     const liste = this._cartes();
-    liste[n][cle] = cle === 'min' ? Number(valeur) || 0 : valeur;
-    this._ecrireCartes(liste, cle === 'min' || cle === 'i');
+    liste[n][cle] = cle === 'min' ? Math.max(0, Math.min(999, Number(valeur) || 0)) : valeur;
+    this._ecrireCartes(liste, false);
+    if (cle === 'min' || cle === 'i') Saisie.apres(this, 'rendreVue');
   },
 
   retirerCarte(n) {
@@ -3122,15 +3379,37 @@ const Ecriture = {
   monter(n) { this.deplacerCarte(Number(n), Number(n) - 1); },
   descendre(n) { this.deplacerCarte(Number(n), Number(n) + 1); },
 
-  deposerCarte(event, vers) {
-    event.preventDefault();
-    this.deplacerCarte(this._carteTenue, vers);
+  // Ce qu'on glisse est une carte ou une scène ; un bout de texte pris dans un champ, ou un fichier, ne déplace rien
+  tenir(event, genre, n) {
+    this._tenue = event.target === event.currentTarget ? { genre, n } : null;
   },
 
-  envoyerAuBrouillon() {
+  survoler(event, genre) {
+    if (this._tenue?.genre === genre) event.preventDefault();
+  },
+
+  deposer(event, genre, vers) {
+    const tenue = this._tenue;
+    this._tenue = null;
+    if (tenue?.genre !== genre) return;
+    event.preventDefault();
+    if (genre === 'carte') this.deplacerCarte(tenue.n, vers);
+    else this.deplacerScene(tenue.n, vers);
+  },
+
+  async envoyerAuBrouillon() {
+    if (this._envoiCartes) return;
     const texte = this._cartes().map(c => `INT. ${c.lieu.toUpperCase() || 'DÉCOR'} — JOUR\n\n/* ${c.i} : ${c.t} */\n\n`).join('');
-    const cle = `brouillon:${this.epId}`;
-    this.note(cle, `${this.notes[cle] ? `${this.notes[cle]}\n\n` : ''}${texte}`);
+    const id = this.epId, cle = `brouillon:${id}`;
+    // L'épisode a déjà un script : les cartes viennent à la suite, sinon le brouillon le cacherait
+    let debut = this.notes[cle] || '';
+    if (!debut.trim() && this.ordre[this.rang.get(id)]?.x) {
+      this._envoiCartes = true;
+      try { debut = (await api.get(`episodes/${id}`)).texte_episode || ''; } finally { this._envoiCartes = false; }
+      if (this.epId !== id || this.vue !== 'sequencier') return;
+      debut = this.notes[cle]?.trim() ? this.notes[cle] : debut;
+    }
+    this.note(cle, `${debut.trim() ? `${debut.trimEnd()}\n\n` : ''}${texte}`);
     this.aller('brouillon');
   },
 
@@ -3154,7 +3433,7 @@ const Ecriture = {
       </section>` : ''}
       <div class="ec-cartes">
         ${cartes.map((c, n) => `
-          <article class="ec-carte" draggable="true" ondragstart="Ecriture._carteTenue=${n}" ondragover="event.preventDefault()" ondrop="Ecriture.deposerCarte(event, ${n})">
+          <article class="ec-carte" draggable="true" ondragstart="Ecriture.tenir(event, 'carte', ${n})" ondragend="Ecriture._tenue = null" ondragover="Ecriture.survoler(event, 'carte')" ondrop="Ecriture.deposer(event, 'carte', ${n})">
             <span class="an-label">Scène ${n + 1}</span>
             ${champ(n, 't', 'Ce qui se passe', c.t)}
             <div class="ec-carte-ligne">${champ(n, 'lieu', 'Décor', c.lieu)}${champ(n, 'persos', 'Personnages', c.persos)}</div>
@@ -3177,13 +3456,13 @@ const Ecriture = {
   // ─── Plan de saison ──────────────────────────────────────────────────────
 
   _plan(id) {
-    try { return JSON.parse(this.notes[`plan:${id}`] || '{}'); } catch (e) { return {}; }
+    return this._gardee(`plan:${id}`, {});
   },
 
   setPlan(id, cle, valeur) {
     const plan = { ...this._plan(id), [cle]: valeur };
     this.note(`plan:${id}`, plan.centre || plan.idee ? JSON.stringify(plan) : '');
-    if (cle === 'centre') this.rendreVue();
+    if (cle === 'centre') Saisie.apres(this, 'rendreVue');
   },
 
   _centre(e) {
@@ -3254,14 +3533,14 @@ const Ecriture = {
     const retours = await api.get(`ecriture_lecteurs&episode=${this.epId}`);
     if (!slot.isConnected) return;
     slot.innerHTML = retours.map(r => `
-      <p class="ec-replique"><strong>${esc(r.nom)}${r.note != null ? ` · ${Analyse._num(r.note)}/10` : ''}${r.critere ? ` · ${esc(r.critere)}` : ''}</strong>${esc(r.commentaire || '—')}</p>
+      <p class="ec-replique vo-brut"><strong>${esc(r.nom)}${r.note != null ? ` · ${Analyse._num(r.note)}/10` : ''}${r.critere ? ` · ${esc(r.critere)}` : ''}</strong>${esc(r.commentaire || '—')}</p>
     `).join('') || '<p class="an-note">Aucun retour de lecteur sur cet épisode.</p>';
   },
 
   // ─── Gags par page ───────────────────────────────────────────────────────
 
   _gagsEpisode() {
-    try { return new Set(JSON.parse(this.notes[`gags-ep:${this.epId}`] || '[]')); } catch (e) { return new Set(); }
+    return new Set(this._gardee(`gags-ep:${this.epId}`, []));
   },
 
   marquerGag(n) {
@@ -3323,25 +3602,146 @@ const Ecriture = {
       <div class="ec-barres" role="img" aria-label="Nombre de gags par page">${parPage.map((n, i) => `<div class="ec-barre-col" title="Page ${i + 1} : ${n} gag(s)"><span style="height:${Math.round((n * 100) / max)}%"></span></div>`).join('')}</div>
       <div class="ec-barres-axe"><span class="an-note">page 1</span><span class="an-note">page ${pages}</span></div>
     `;
-    liste.innerHTML = lignes.map((l, n) => `<p class="ec-replique ec-gag-ligne">${this._lien(gags.has(l.texte) ? '★' : '☆', 'marquerGag', n, gags.has(l.texte) ? 'ec-etoile' : '')}<span><strong>${esc(l.qui)}</strong>${esc(l.texte)}</span></p>`).join('');
+    liste.innerHTML = lignes.map((l, n) => `<p class="ec-replique ec-gag-ligne">${this._lien(gags.has(l.texte) ? '★' : '☆', 'marquerGag', n, gags.has(l.texte) ? 'ec-etoile' : '')}<span><strong>${esc(l.qui)}</strong><span class="vo-brut">${esc(l.texte)}</span></span></p>`).join('');
   },
 
   // ─── Éditeur de script ───────────────────────────────────────────────────
 
   // Même découpage que le serveur, ligne par ligne, pour la mise en forme et les exports
+  // « ligne » : comme l'auteur l'a écrite ; « texte » : ce qui se lit et s'imprime, sans ce qui est mis de côté
   classerLignes(texte) {
-    let qui = false, note = false;
-    return texte.split('\n').map(brut => {
-      const ligne = brut.trim();
-      if (note || ligne.startsWith('/*')) {
-        note = !ligne.includes('*/');
-        return { type: 'note', ligne: brut };
+    const lues = marquerCote(texte).split('\n');
+    const seuls = ['serie', 'film', 'theatre'].includes(Roman.type);
+    let qui = false;
+    const type = (ligne, deCote) => {
+      if (!ligne) { if (!deCote) qui = false; return deCote ? 'note' : 'vide'; }
+      if (EN_TETE.test(ligne) || OUVRE_UNITE[Roman.type]?.test(ligne)) { qui = false; return 'scene'; }
+      if (/^\(.*\)$/.test(ligne)) return 'parenthese';
+      if (qui ? transitionSousReplique(ligne) : estTransition(ligne)) { qui = false; return 'action'; }
+      // « SILENCE » seul dans une case, un spot ou un chapitre n'est pas un nom : là, le nom est toujours devant sa réplique
+      const nom = seuls ? nomSeul(ligne) : null;
+      // « OK » sous un nom est sa réplique, sauf si quelqu'un s'appelle ainsi (« JO »)
+      if (nom && !estTransition(nom) && !(qui && /^\p{L}{1,2}$/u.test(nom) && !this._nomsFiches().has(sansAccent(nom)))) { qui = true; return 'perso'; }
+      if (repliqueEnLigne(ligne)) { qui = false; return 'action'; }
+      return qui ? 'dialogue' : 'action';
+    };
+    return String(texte).split('\n').map((ligne, i) => {
+      const deCote = lues[i].includes('\0');
+      const t = (deCote ? effacerMarques(lues[i]) : ligne).trim();
+      return { type: type(t, deCote), ligne, texte: t };
+    });
+  },
+
+  // Les noms des fiches, tels qu'on les compare : le prénom, le nom affiché (pas une seule lettre : « M », « U », « R » s'épellent), le prénom et le nom
+  _nomsFiches() {
+    if (!this._fichesLues || this._fichesLues.src !== this.personnages) {
+      const noms = (this.personnages || []).flatMap(p => [p.prenom, String(p.nom_affichage || '').trim().length > 1 ? p.nom_affichage : '', `${p.prenom || ''} ${p.nom || ''}`]);
+      this._fichesLues = { src: this.personnages, noms: new Set(noms.map(n => sansAccent(n).trim()).filter(Boolean)) };
+    }
+    return this._fichesLues.noms;
+  },
+
+  // Les lignes à imprimer (PDF, Final Draft, envoi à un lecteur, prompteur), sans ce qui est mis de côté. Dans une série ou un film, les signes
+  // de Fountain font ce qu'ils disent au lieu de s'imprimer : « @McDonald », « LÉA ^ », « !NOIR », « > FONDU », « > FIN < », « INT. CAVE #12# ».
+  // « # Acte un », « = ce qui se passe » et « === » n'aident qu'à écrire. Les mêmes règles sont dans blocsScenario (api/export.php)
+  lignesImprimees(texte) {
+    const lignes = this.classerLignes(texte).filter(l => l.type !== 'note');
+    if (!['serie', 'film'].includes(Roman.type)) return lignes;
+    let sousNom = false;
+    return lignes.flatMap((l, i) => {
+      // « PAUL », une ligne vide, « COUPE LE MOTEUR ! » : c'est lui qui le dit
+      const dit = sousNom;
+      if (!['vide', 'parenthese'].includes(l.type)) sousNom = l.type === 'perso';
+      if (l.type === 'scene') return { ...l, texte: l.texte.replace(/\s*#[\w.-]+#\s*$/, '') };
+      // « LE LENDEMAIN » en capitales, puis une ligne vide : personne n'y parle
+      if (l.type === 'perso' && (lignes[i + 1]?.type ?? 'vide') === 'vide' && !l.texte.startsWith('@') && !this._nomsFiches().has(sansAccent(nomSeul(l.texte)))) return { ...l, type: 'action' };
+      if (l.type === 'perso') return { ...l, texte: l.texte.replace(/^@/, '').replace(/\s*\^$/, '') };
+      if (l.type !== 'action') return l;
+      if (/^(?:={3,}|#{1,6}\s.*|=\s.*)$/.test(l.texte)) return [];
+      const centre = l.texte.match(/^>\s*(.*\S)\s*<$/);
+      if (centre) return { ...l, texte: centre[1] };
+      if (/^>\s*[^<]+$/.test(l.texte) || (dit ? transitionSousReplique : estTransition)(l.texte)) return { ...l, type: 'transition', texte: l.texte.replace(/^>\s*/, '') };
+      return { ...l, texte: l.texte.replace(/^!\s*(?=[^\s!])/, '') };
+    });
+  },
+
+  // Une réplique écrite derrière le nom : « PAUL : Bonjour. » dans un scénario ; « PAUL. — Bonjour. » ou « PAUL, à part : Bonjour. » au théâtre ;
+  // « Paul : Bonjour. » dans une BD, un spot ou un jeu, si ce nom a été lu dans le texte (« noms », rendus par ecriture_lire ; null tant qu'il ne l'est pas). Rend { nom, qui, dit }, ou null
+  _repliqueEnTete(ligne, noms = this._lu?.ep === this.epId ? this._lu.noms : null) {
+    let l = typoSimple(ligne).replace(/\*\*|__/g, '').replace(/^\s*#{1,6}\s+/, '').trim();
+    // « - VO : Bonjour. » dans un spot, « Bulle 2 : PAUL : Bonjour. » dans une BD, « >> Bonjour » dans un jeu
+    if (Roman.pub) l = l.replace(/^[-*•]\s+/, '').replace(/^(?:vo|off|voix[ -]off)(?=\s*[(:]|\s+\p{L}+(?:\s\d)?\s*[(:])/iu, 'VOIX OFF');
+    if (Roman.bd) l = l.replace(/^bulle\s*\d*\s*[:.—–-]?\s*\(([^()]{1,40})\)\s*:/i, '$1 :').replace(/^bulle\s*\d*\s*[:.—–-]?\s*(?=\S.*:)/i, '');
+    if (Roman.jeu) l = l.replace(/^(?:>>|»|\*|\+)\s*(?=\S)/, 'JOUEUR : ');
+    if (!Roman.theatre && !l.includes(':')) return null;
+    if (['serie', 'film'].includes(Roman.type)) {
+      const r = repliqueEnLigne(l);
+      // « TEXTE : Trois ans plus tard » : personne de ce nom ne parle
+      if (r && (!noms || noms[r[0]])) return { nom: r[0], qui: noms?.[r[0]] || [r[0]], dit: r[1] };
+    }
+    // « PAUL, MARIE. » sous le titre d'une scène : la liste des présents
+    if (Roman.actif || (Roman.theatre && l.includes(',') && /^\p{Lu}[\p{Lu}\d\s,'.-]+$/u.test(l))) return null;
+    const suite = Roman.theatre ? /^(?:\s*,\s*[^.:—]{1,60}|\s*\([^()]{1,120}\))?\s*(?:\.\s*[—–-]?|:|—|–)\s*(.*)$/u : /^\s*(?:\([^()]{1,60}\)\s*)?:\s*(.+)$/u;
+    // « Paul : Bonjour. » se lit aussi en minuscules dans une BD et un jeu, et dans un spot si Paul a sa fiche ; ailleurs, « Paul. » est une didascalie
+    const minuscules = nom => Roman.bd || Roman.jeu || (Roman.pub && this._nomsFiches().has(sansAccent(nom)));
+    for (const nom of Object.keys(noms || {}).sort((a, b) => b.length - a.length)) {
+      // Une pièce aux noms en minuscules : « Paul. — Bonjour. », ou « Paul » seul ; « Paul. Il entre. » reste une didascalie
+      if (Roman.theatre && nom !== nom.toUpperCase()) {
+        const r = l.startsWith(nom) && (l.slice(nom.length).match(/^(?:\s*\([^()]*\))?\s*[.:]?()$/u) || l.slice(nom.length).match(/^(?:\s*,\s*[^.:—]{1,60}|\s*\([^()]{1,120}\))?\s*(?:\.\s*[—–-]|:|—|–)\s*(.+)$/u));
+        if (r) return { nom, qui: noms[nom], dit: r[1] };
+        continue;
       }
-      if (!ligne) { qui = false; return { type: 'vide', ligne: brut }; }
-      if (/^(INT|EXT)\b/i.test(ligne)) { qui = false; return { type: 'scene', ligne: brut }; }
-      if (/^\(.*\)$/.test(ligne)) return { type: 'parenthese', ligne: brut };
-      if (/^([A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ\s'\-\d]{0,35})(\s*\(.*\))?$/.test(ligne)) { qui = true; return { type: 'perso', ligne: brut }; }
-      return { type: qui ? 'dialogue' : 'action', ligne: brut };
+      const m = (l.startsWith(nom) || (l.slice(0, nom.length).toUpperCase() === nom.toUpperCase() && minuscules(nom))) && l.slice(nom.length).match(suite);
+      if (m) return { nom, qui: noms[nom], dit: m[1] };
+    }
+    return null;
+  },
+
+  // Qui dit chaque ligne classée (« qui » : les personnages, par leur nom dans l'app) et ce qu'elle fait entendre (« dit »), pour l'écouter ou
+  // surligner un rôle ; « debut » marque la première ligne d'une réplique. Mêmes règles que lireLignesEpisode, lireTheatre, lireBD, lirePub et lireJeu
+  attribuer(lignes, noms) {
+    const scenario = ['serie', 'film'].includes(Roman.type);
+    // Tant que le serveur n'a pas répondu, un nom en capitales est cru sur parole ; ensuite, c'est quelqu'un s'il parle ou s'il a sa fiche
+    const revient = nom => (noms ? noms[nom] || (this._nomsFiches().has(sansAccent(nom)) ? [nom] : null) : [nom]);
+    const nomDe = l => typoSimple(l.texte).trim().replace(/\s*\^$/, '').replace(/\s*\(.*\)$/, '').replace(/^@/, '').trim();
+    // Derrière le nom, la réplique tient sur sa ligne dans un scénario et un spot ; ailleurs elle continue jusqu'à la ligne vide, ou tant qu'elle est en retrait
+    const suit = l => Roman.theatre || Roman.bd || (Roman.jeu && /^\s/.test(l.ligne));
+    let qui = null, ouverte = false, enTete = false, liste = 0;
+    const dire = (l, dit) => {
+      const debut = !ouverte && dit !== '';
+      ouverte = ouverte || debut;
+      return { ...l, qui, dit, debut };
+    };
+    return lignes.map((l, i) => {
+      // « PERSONNAGES », puis « PAUL : un jeune homme » : la liste décrit, personne n'y parle
+      if (Roman.theatre) {
+        const vide = x => !x || ['vide', 'note'].includes(x.type);
+        if (vide(l)) { if (liste === 2) liste = 0; } else if (liste || (vide(lignes[i - 1]) && THEATRE_LISTE.test(l.texte.trim()))) {
+          [liste, qui] = [liste ? 2 : 1, null];
+          return { ...l, type: l.type === 'perso' ? 'action' : l.type, qui };
+        }
+      }
+      if (l.type === 'note') return { ...l, qui: null };
+      // Une ligne vide ferme la réplique ; dans un scénario, pas celle qui suit le nom
+      if (l.type === 'vide') { if (ouverte || !scenario) qui = null; return { ...l, qui: null }; }
+      // « NOIR » dans une pièce est une indication
+      if (Roman.theatre && THEATRE_INDICATION.test(l.texte) && !(noms && revient(nomDe(l).replace(/[ .]+$/, '')))) { qui = null; return { ...l, type: 'action', qui }; }
+      // « NON » crié dans une tirade, « JE NE VEUX PAS PARTIR » sous un nom : le serveur n'y a pas lu un nom, c'est ce qui se dit
+      if (l.type === 'perso' && qui && !revient(nomDe(l)) && (Roman.theatre || !enTete)) l = { ...l, type: 'dialogue' };
+      // « M » ou « PAUL & LÉA », que l'éditeur ne prend pas seul pour un nom, en est un si le serveur l'a lu
+      const lu = scenario && ['action', 'dialogue'].includes(l.type) && noms?.[nomDe(l)] && nomDe(l) === nomDe(l).toUpperCase();
+      if (l.type === 'perso' || lu) {
+        [qui, ouverte, enTete] = [revient(nomDe(l)) || null, false, false];
+        // « LE LENDEMAIN » en capitales : personne ne parle sous ce nom, c'est une action
+        return { ...l, type: qui ? 'perso' : 'action', qui };
+      }
+      if (l.type === 'parenthese') return { ...l, qui };
+      if (l.type === 'scene' || l.type === 'transition' || (l.type === 'action' && (qui ? transitionSousReplique(l.texte) : estTransition(l.texte)))) { qui = null; return { ...l, qui: null }; }
+      const r = this._repliqueEnTete(l.texte, noms);
+      // Au milieu d'une tirade, « PAUL ET LÉA. » seul est dit : un nom suivi d'un point n'ouvre une réplique qu'après une ligne vide
+      if (r && (r.dit || !qui)) { [qui, ouverte, enTete] = [r.qui, false, true]; return r.dit ? dire(l, r.dit) : { ...l, type: 'perso', qui }; }
+      if (l.type !== 'dialogue' && ouverte && enTete && !suit(l)) qui = null;
+      return qui ? dire(l, l.texte) : { ...l, qui: null };
     });
   },
 
@@ -3350,7 +3750,17 @@ const Ecriture = {
     if (!miroir) return;
     const lignes = this.classerLignes(texte);
     const commentees = new Set(this._placerCommentaires(lignes.map(l => l.ligne)).map(c => c.ligne));
-    miroir.innerHTML = `${lignes.map((l, i) => `<span class="ec-l-${l.type}${commentees.has(i) ? ' ec-l-com' : ''}">${this._surligner(l.ligne)}</span>`).join('\n')}\n`;
+    const html = lignes.map((l, i) => `<span class="ec-l-${l.type}${commentees.has(i) ? ' ec-l-com' : ''}">${this._surligner(l.ligne)}</span>`);
+    const avant = miroir._lignes;
+    // Une lettre tapée ne change qu'une ligne : dans un long chapitre, les refaire toutes ralentirait la frappe
+    if (avant?.length === html.length && miroir.children.length === html.length) {
+      const changees = html.flatMap((h, i) => (h === avant[i] ? [] : [i]));
+      const noeuds = changees.map(i => miroir.children[i]);
+      changees.forEach((i, k) => { noeuds[k].outerHTML = html[i]; });
+    } else {
+      miroir.innerHTML = `${html.join('\n')}\n`;
+    }
+    miroir._lignes = html;
     this._suivreDefilement();
   },
 
@@ -3365,7 +3775,9 @@ const Ecriture = {
   _nomsScript() {
     if (!this._noms) {
       const parole = new Map(this.d.parleurs.map(p => [p.n, p.m]));
-      this._noms = [...this.personnages].sort((a, b) => (parole.get(b.prenom) || 0) - (parole.get(a.prenom) || 0))
+      const courts = nomsCourts(this.personnages);
+      const mots = p => parole.get(courts.get(Number(p.id))) || 0;
+      this._noms = [...this.personnages].sort((a, b) => mots(b) - mots(a))
         .map(p => `${p.prenom || ''} ${p.nom || ''}`.trim().toUpperCase()).filter(Boolean);
     }
     return this._noms;
@@ -3374,15 +3786,16 @@ const Ecriture = {
   // Ce qui est en train d'être tapé, et les propositions qui vont avec
   _proposer(champ) {
     const fin = champ.selectionStart;
-    if (fin !== champ.selectionEnd) return null;
+    if (fin !== champ.selectionEnd || Roman.actif) return null;
     const debut = champ.value.lastIndexOf('\n', fin - 1) + 1;
     const ligne = champ.value.slice(debut, fin);
-    const scene = ligne.match(/^((?:INT|EXT)\.?\s+)(.*)$/i);
-    if (scene) {
-      const q = this._plat(scene[2]);
-      return { debut: debut + scene[1].length, fin, liste: this.d.lieux.map(l => l.n.toUpperCase()).filter(n => this._plat(n).startsWith(q)).slice(0, 6) };
+    const enTete = (ligne.match(EN_TETE) || [''])[0];
+    if (enTete && /^\s/.test(ligne.slice(enTete.length))) {
+      const lieu = ligne.slice(enTete.length).trimStart();
+      const q = this._plat(lieu);
+      return { debut: fin - lieu.length, fin, liste: this.d.lieux.map(l => l.n.toUpperCase()).filter(n => this._plat(n).startsWith(q)).slice(0, 6) };
     }
-    if (!/^[A-ZÀ-Ü][A-ZÀ-Ü' -]*$/.test(ligne)) return null;
+    if (!/^\p{Lu}[\p{Lu}\d'’ .-]*$/u.test(ligne)) return null;
     const q = this._plat(ligne);
     return { debut, fin, liste: this._nomsScript().filter(n => this._plat(n).startsWith(q) && n !== ligne).slice(0, 6) };
   },
@@ -3394,7 +3807,7 @@ const Ecriture = {
     const liste = this._proposition?.liste || [];
     slot.innerHTML = liste.length
       ? liste.map((n, i) => `<button type="button" class="ec-suggestion" onmousedown="event.preventDefault();Ecriture.accepter(${i})">${esc(n)}${i ? '' : ' <span class="an-note">⇥ Tab</span>'}</button>`).join('')
-      : '<span class="an-note">Tape un nom en capitales ou INT. pour voir les propositions.</span>';
+      : `<span class="an-note">${Roman.film ? BROUILLON_AIDE.serie : BROUILLON_AIDE[Roman.type] ?? BROUILLON_AIDE.autre}</span>`;
   },
 
   accepter(i) {
@@ -3460,25 +3873,19 @@ const Ecriture = {
     this._majContraintes();
   },
 
-  // Chaque règle vérifiée sur le brouillon : tenue ou pas, avec le détail
-  _verifierContrainte(c, lignes) {
-    const repliques = [];
-    let qui = null, cour = null;
-    lignes.forEach(l => {
-      if (l.type === 'perso') { qui = l.ligne.trim().replace(/\s*\(.*\)$/, '').toUpperCase(); cour = { qui, texte: '' }; repliques.push(cour); }
-      else if (l.type === 'dialogue' && cour) cour.texte += ` ${l.ligne.trim()}`;
-      else if (l.type !== 'parenthese') cour = null;
-    });
-    const plat = t => String(t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    const nom = plat(c.valeur).toUpperCase();
-    const de = r => plat(r.qui).toUpperCase() === nom || plat(r.qui).toUpperCase().startsWith(`${nom} `);
+  // Chaque règle vérifiée sur ce que le serveur a lu du brouillon : tenue ou pas, avec le détail
+  _verifierContrainte(c, lu) {
+    const repliques = lu.lignes.filter(l => l.qui);
+    const plat = sansAccent;
+    const nom = plat(this._nomAffiche(c.valeur) || c.valeur);
+    const de = r => r.qui.some(n => plat(n) === nom || plat(n).startsWith(`${nom} `));
     switch (c.type) {
       case 'maxRepliques': { const n = repliques.length; return [n <= Number(c.valeur), `${n} réplique(s)`]; }
-      case 'maxMots': { const trop = repliques.filter(r => (r.texte.match(/\S+/g) || []).length > Number(c.valeur)); return [!trop.length, trop.length ? `${trop.length} réplique(s) trop longue(s), la plus longue : ${Math.max(...trop.map(r => (r.texte.match(/\S+/g) || []).length))} mots` : 'toutes tiennent']; }
-      case 'sansMot': { const n = (plat(lignes.map(l => l.ligne).join(' ')).match(new RegExp(`(?<![\\p{L}])${plat(c.valeur).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}])`, 'gu')) || []).length; return [!n, n ? `${n} fois` : 'jamais']; }
-      case 'questions': { const siens = repliques.filter(de); const non = siens.filter(r => r.texte.trim() && !/\?\s*[»"]?\s*$/.test(r.texte.trim())); return [!non.length, siens.length ? `${siens.length - non.length} / ${siens.length} répliques en question` : 'ne parle pas encore']; }
+      case 'maxMots': { const trop = repliques.filter(r => (r.texte.match(/\S+/g) || []).length > Number(c.valeur)); return [!trop.length, trop.length ? `${trop.length} réplique(s) trop longue(s), la plus longue : ${accorder(Math.max(...trop.map(r => (r.texte.match(/\S+/g) || []).length)), 'mots')}` : 'toutes tiennent']; }
+      case 'sansMot': { const n = (plat(sansCote(this._texteBrouillon())).match(new RegExp(`(?<![\\p{L}])${plat(c.valeur).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}])`, 'gu')) || []).length; return [!n, n ? `${n} fois` : 'jamais']; }
+      case 'questions': { const siens = repliques.filter(de); const non = siens.filter(r => r.texte.trim() && !/\?\s*[»"]?\s*$/.test(r.texte.trim())); return [!non.length, siens.length ? `${siens.length - non.length} / ${accorder(siens.length, 'répliques')} en question` : 'ne parle pas encore']; }
       case 'muet': { const n = repliques.filter(de).length; return [!n, n ? `${n} réplique(s)` : 'silencieux']; }
-      case 'minScenes': { const n = lignes.filter(l => l.type === 'scene').length; return [n >= Number(c.valeur), `${n} scène(s)`]; }
+      case 'minScenes': { const n = lu.scenes.length; return [n >= Number(c.valeur), `${n} scène(s)`]; }
       default: return [true, ''];
     }
   },
@@ -3487,12 +3894,13 @@ const Ecriture = {
     const slot = document.getElementById('ec-contraintes');
     if (!slot) return;
     const liste = this._contraintes();
-    const lignes = this.classerLignes(this._texteBrouillon());
-    const resultats = liste.map(c => this._verifierContrainte(c, lignes));
+    // Tant que le brouillon n'a pas été lu, aucune règle n'est dite tenue ou non
+    const lu = this._lu?.ep === this.epId ? this._lu : null;
+    const resultats = liste.map(c => (lu ? this._verifierContrainte(c, lu) : [null, '…']));
     const tenues = resultats.filter(r => r[0]).length;
     slot.innerHTML = `<details ${liste.length || this._contraintesOuvert ? 'open' : ''} ontoggle="Ecriture._contraintesOuvert = this.open">
       <summary class="an-label">Contraintes${liste.length ? ` (${tenues}/${liste.length} tenues)` : ''}</summary>
-      ${liste.length ? `<ul class="ec-liste">${liste.map((c, i) => `<li class="${resultats[i][0] ? '' : 'ec-orange'}"><span>${resultats[i][0] ? '✓' : '✗'} ${esc(this.CONTRAINTES[c.type][0].replace('N ', `${c.valeur} `).replace('…', ` « ${c.valeur} »`).replace('Ce personnage', c.valeur))}<br><span class="an-note">${esc(resultats[i][1])}</span></span><button type="button" class="ec-lien" onclick="Ecriture.retirerContrainte(${i})">retirer</button></li>`).join('')}</ul>` : '<p class="an-note">Des règles à se donner pour cet épisode, comme un jeu : l\'app vérifie à mesure que tu écris.</p>'}
+      ${liste.length ? `<ul class="ec-liste">${liste.map((c, i) => `<li class="${resultats[i][0] === false ? 'ec-orange' : ''}"><span>${resultats[i][0] === null ? '○' : resultats[i][0] ? '✓' : '✗'} ${esc(this.CONTRAINTES[c.type][0].replace('N ', `${c.valeur} `).replace('…', ` « ${c.valeur} »`).replace('Ce personnage', c.valeur))}<br><span class="an-note">${esc(resultats[i][1])}</span></span><button type="button" class="ec-lien" onclick="Ecriture.retirerContrainte(${i})">retirer</button></li>`).join('')}</ul>` : '<p class="an-note">Des règles à se donner pour cet épisode, comme un jeu : l\'app vérifie à mesure que tu écris.</p>'}
       <div class="an-ligne"><select id="ec-ct-type" aria-label="Règle">${Object.entries(this.CONTRAINTES).map(([k, [l]]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select>
         <input id="ec-ct-valeur" type="text" maxlength="60" placeholder="Nombre, mot ou nom" aria-label="Valeur de la règle">
         <button type="button" class="btn btn-ghost btn-sm" onclick="Ecriture.ajouterContrainte()">Ajouter</button></div>
@@ -3503,8 +3911,8 @@ const Ecriture = {
 
   _majAtelier() {
     this._majScenes();
-    this._majCommentaires();
-    this._majContraintes();
+    // Un commentaire ou une règle en cours de frappe reste dans son champ
+    Saisie.garder(() => { this._majCommentaires(); this._majContraintes(); });
     if (this.rechQ) this._majRecherche();
   },
 
@@ -3513,7 +3921,7 @@ const Ecriture = {
   },
 
   _scenesDe(texte) {
-    return this.classerLignes(texte).map((l, i) => ({ ...l, i })).filter(l => l.type === 'scene').map(l => ({ debut: l.i, titre: l.ligne.trim() }));
+    return this.classerLignes(texte).map((l, i) => ({ ...l, i })).filter(l => l.type === 'scene' && EN_TETE.test(l.texte)).map(l => ({ debut: l.i, titre: l.texte }));
   },
 
   // ─── Révisions en couleur d'un épisode : comme sur un tournage, chaque scène garde la couleur de la version
@@ -3526,8 +3934,9 @@ const Ecriture = {
     return (h >>> 0).toString(36);
   },
 
+  // Sans ce qui est mis de côté : Beat y range la place du curseur, la dernière scène aurait l'air changée à chaque reprise
   _scenesEmpreintes(texte) {
-    const lignes = String(texte).split('\n');
+    const lignes = lignesHorsCote(texte);
     const scenes = this._scenesDe(texte);
     return scenes.map((s, n) => ({ ...s, h: this._hashTexte(lignes.slice(s.debut, n + 1 < scenes.length ? scenes[n + 1].debut : lignes.length).join('\n')) }));
   },
@@ -3549,9 +3958,7 @@ const Ecriture = {
     const derniere = revs[revs.length - 1];
     if (derniere && derniere.h.length === h.length && derniere.h.every((x, i) => x === h[i])) return { revs, nouvelle: false };
     revs.push({ couleur: REVISION_COULEURS[revs.length % REVISION_COULEURS.length][0], note: String(note).slice(0, 200), date: new Date().toISOString(), h });
-    const valeur = JSON.stringify(revs.slice(-30));
-    if (this.notes) this.notes[cle] = valeur;
-    await api.put('analyse_notes', { cle, valeur });
+    await this.note(cle, JSON.stringify(revs.slice(-30)));
     return { revs, nouvelle: true };
   },
 
@@ -3576,7 +3983,7 @@ const Ecriture = {
     const prochaine = REVISION_COULEURS[revs.length % REVISION_COULEURS.length][0].toLowerCase();
     if (!derniere) return `<p class="an-note ec-rev-ligne"><button type="button" class="ec-lien" onclick="Ecriture.figerRevisionBrouillon()">Figer cette version</button> : les suivantes marqueront en couleur les scènes changées.</p>`;
     const changees = scenes.filter(s => !derniere.h.includes(s.h)).length;
-    const quand = new Date(derniere.date).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
+    const quand = dateLocale(derniere.date).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
     return `<p class="an-note ec-rev-ligne"><span class="ec-rev" style="background:${this._couleurRev(derniere.couleur)}"></span>Version ${esc(derniere.couleur.toLowerCase())} du ${esc(quand)}${derniere.note ? ` (${esc(derniere.note)})` : ''} · ${changees ? `<strong class="ec-orange">${changees} scène(s) changée(s) depuis</strong>` : 'rien de changé depuis'}
       · <button type="button" class="ec-lien" onclick="Ecriture.figerRevisionBrouillon()">Figer (${esc(prochaine)})</button> · <button type="button" class="ec-lien" onclick="Ecriture.retirerRevisionBrouillon()">retirer</button></p>`;
   },
@@ -3585,6 +3992,8 @@ const Ecriture = {
     const slot = document.getElementById('ec-scenes');
     if (!slot) return;
     const scenes = this._scenesEmpreintes(this._texteBrouillon());
+    // Hors d'un scénario, les scènes ne s'ouvrent pas par INT. ou EXT.
+    if (!scenes.length && !['serie', 'film'].includes(Roman.type)) { slot.innerHTML = ''; return; }
     const revs = this._revisionsEp();
     const derniere = revs[revs.length - 1];
     const marque = s => {
@@ -3598,7 +4007,7 @@ const Ecriture = {
       <p class="an-label">Scènes (${scenes.length})</p>
       ${scenes.length ? this._htmlRevisions(scenes) : ''}
       ${scenes.length ? `<ol class="ec-scenes">${scenes.map((s, n) => `
-        <li draggable="true" data-debut="${s.debut}" ondragstart="Ecriture._sceneTiree = ${n}" ondragover="event.preventDefault()" ondrop="event.preventDefault(); Ecriture.deplacerScene(Ecriture._sceneTiree, ${n})">
+        <li draggable="true" data-debut="${s.debut}" ondragstart="Ecriture.tenir(event, 'scene', ${n})" ondragend="Ecriture._tenue = null" ondragover="Ecriture.survoler(event, 'scene')" ondrop="Ecriture.deposer(event, 'scene', ${n})">
           <button type="button" class="ec-lien" title="${esc(s.titre)}" onclick="Ecriture.allerLigne(${s.debut})">${marque(s)}${n + 1}. ${esc(s.titre)}</button>
           <span class="ec-scene-fleches">
             <button type="button" class="ec-lien" aria-label="Monter la scène ${n + 1}" ${n ? '' : 'disabled'} onclick="Ecriture.deplacerScene(${n}, ${n - 1})">↑</button>
@@ -3633,13 +4042,10 @@ const Ecriture = {
     const depuis = champ.value.slice(0, champ.selectionStart).split('\n').length - 1;
     // Une sélection : seulement elle ; sinon, du curseur jusqu'à la fin
     const jusqua = champ.selectionEnd > champ.selectionStart ? champ.value.slice(0, champ.selectionEnd).split('\n').length - 1 : Infinity;
-    let qui = null;
     const lignes = [];
-    this.classerLignes(champ.value).forEach((l, i) => {
-      if (l.type === 'perso') { qui = l.ligne.trim().replace(/\s*\(.*\)$/, ''); return; }
-      if (l.type === 'vide' || l.type === 'scene') qui = null;
-      if (i < depuis || i > jusqua || ['vide', 'note', 'parenthese', 'perso'].includes(l.type) || !l.ligne.trim()) return;
-      lignes.push({ qui: l.type === 'dialogue' ? qui : null, texte: l.ligne.trim(), ligne: i });
+    this.attribuer(this.classerLignes(champ.value), this._lu?.ep === this.epId ? this._lu.noms : null).forEach((l, i) => {
+      if (i < depuis || i > jusqua || ['vide', 'note', 'parenthese', 'perso'].includes(l.type) || l.dit === '') return;
+      lignes.push({ qui: l.qui?.join(' et ') ?? null, texte: l.dit ?? l.texte, ligne: i });
     });
     if (!lignes.length) { toast('Rien à lire après le curseur.', 'info'); return; }
     Lecture.lignes = lignes;
@@ -3664,9 +4070,12 @@ const Ecriture = {
   // Une scène va de son en-tête jusqu'à l'en-tête suivant ; ce qui précède la première ne bouge pas
   async deplacerScene(de, vers) {
     const texte = this._texteBrouillon();
-    const scenes = this._scenesDe(texte);
+    // Les réglages de Beat restent à la fin : ils ne suivent pas la dernière scène
+    const beat = texte.match(new RegExp(`(${BLOC_BEAT})\\s*$`));
+    const corps = beat ? texte.slice(0, beat.index) : texte;
+    const scenes = this._scenesDe(corps);
     if (de === vers || !scenes[de] || !scenes[vers]) return;
-    const lignes = texte.split('\n');
+    const lignes = corps.split('\n');
     const intro = lignes.slice(0, scenes[0].debut);
     const blocs = scenes.map((s, n) => {
       const bloc = lignes.slice(s.debut, scenes[n + 1]?.debut ?? lignes.length);
@@ -3674,15 +4083,30 @@ const Ecriture = {
       return bloc;
     });
     await this.instantane('Avant déplacement de scène', texte);
+    if (this._texteBrouillon() !== texte) return;
     blocs.splice(vers, 0, blocs.splice(de, 1)[0]);
-    const nouveau = [...intro, ...blocs.flatMap(b => [...b, ''])].join('\n');
+    const nouveau = [...intro, ...blocs.flatMap(b => [...b, '']), ...(beat ? [beat[1], ''] : [])].join('\n');
     this._poserTexte(nouveau);
     this._defiler(this._scenesDe(nouveau)[vers].debut);
   },
 
+  // Posé comme une frappe, là où ça change : Annuler rend le texte d'avant
   _poserTexte(texte) {
     const champ = document.getElementById('ec-brouillon');
-    champ.value = texte;
+    const ancien = champ.value;
+    const court = Math.min(ancien.length, texte.length);
+    let d = 0, f = 0;
+    while (d < court && ancien[d] === texte[d]) d++;
+    while (f < court - d && ancien[ancien.length - 1 - f] === texte[texte.length - 1 - f]) f++;
+    const milieu = texte.slice(d, texte.length - f);
+    const avant = document.activeElement;
+    if (ancien !== texte) {
+      champ.focus({ preventScroll: true });
+      champ.setSelectionRange(d, ancien.length - f);
+      insererTexte(champ, milieu);
+      if (avant && avant !== document.body && avant !== champ) avant.focus({ preventScroll: true });
+    }
+    if (champ.value !== texte) champ.value = texte;
     this.ecrire(texte);
     this._majAtelier();
   },
@@ -3705,20 +4129,26 @@ const Ecriture = {
     this._majRecherche();
   },
 
-  setRecherche(cle, valeur) {
+  setRechBrouillon(cle, valeur) {
     this[cle] = valeur;
     this._majRecherche();
   },
 
   _motifRecherche() {
     if (!this.rechQ || !this._rechActive) return null;
-    const texte = this.rechQ.replace(/[.*+?^\${}()|[\]\\]/g, '\\$&');
+    const texte = motifCherche(this.rechQ, this.rechR);
     return new RegExp(this.rechMot ? `(?<![\\p{L}\\p{N}])${texte}(?![\\p{L}\\p{N}])` : texte, this.rechCasse ? 'gu' : 'giu');
+  },
+
+  // Ce que la recherche trouve dans le brouillon ; les réglages de Beat, à la fin, ne sont pas du texte
+  _trouvailles(texte, motif) {
+    const reglages = [...texte.matchAll(new RegExp(BLOC_BEAT, 'g'))].map(m => [m.index, m.index + m[0].length]);
+    return [...texte.matchAll(motif)].filter(m => !reglages.some(([a, b]) => m.index < b && m.index + m[0].length > a));
   },
 
   _surligner(ligne) {
     const motif = this._motifRecherche();
-    if (!motif) return esc(ligne);
+    if (!motif || /^\s*\/\*[^*{]*BEAT:/.test(ligne)) return esc(ligne);
     let sortie = '', dernier = 0;
     for (const m of ligne.matchAll(motif)) {
       sortie += `${esc(ligne.slice(dernier, m.index))}<mark>${esc(m[0])}</mark>`;
@@ -3731,21 +4161,24 @@ const Ecriture = {
     const texte = this._texteBrouillon();
     const motif = this._motifRecherche();
     const compte = document.getElementById('ec-rech-compte');
-    if (compte) compte.textContent = motif ? `${[...texte.matchAll(motif)].length} fois` : '';
+    if (compte) compte.textContent = motif ? `${this._trouvailles(texte, motif).length} fois` : '';
     this._miroir(texte);
   },
 
-  // Sans casse exacte, MARC devient PAUL et Marc devient Paul
+  // Sans casse exacte, MARC devient PAUL et Marc devient Paul. L'apostrophe suit celle du texte
   _adapter(trouve) {
-    if (this.rechCasse || trouve !== trouve.toUpperCase() || trouve === trouve.toLowerCase()) return this.rechR;
-    return this.rechR.toUpperCase();
+    const courbe = trouve.includes('’');
+    const par = courbe === trouve.includes("'") || typoSimple(this.rechQ) === typoSimple(this.rechR) || !/[\p{L}\p{N}]/u.test(this.rechQ)
+      ? this.rechR : (courbe ? this.rechR.replace(/'/g, '’') : this.rechR.replace(/’/g, "'"));
+    if (this.rechCasse || trouve !== trouve.toUpperCase() || trouve === trouve.toLowerCase()) return par;
+    return par.toUpperCase();
   },
 
   rechercheSuivante() {
     const motif = this._motifRecherche();
     const champ = document.getElementById('ec-brouillon');
     if (!motif) return false;
-    const trouves = [...champ.value.matchAll(motif)];
+    const trouves = this._trouvailles(champ.value, motif);
     if (!trouves.length) return false;
     const m = trouves.find(x => x.index >= champ.selectionEnd) || trouves[0];
     champ.focus();
@@ -3771,21 +4204,25 @@ const Ecriture = {
   async remplacerTout() {
     const motif = this._motifRecherche();
     const texte = this._texteBrouillon();
-    const nombre = motif ? [...texte.matchAll(motif)].length : 0;
+    const trouves = motif ? this._trouvailles(texte, motif) : [];
+    const nombre = trouves.length;
     if (!nombre) { toast('Rien à remplacer.', 'info'); return; }
     await this.instantane('Avant remplacement', texte);
-    this._poserTexte(texte.replace(motif, m => this._adapter(m)));
+    if (this._texteBrouillon() !== texte) return;
+    let lu = 0;
+    this._poserTexte(trouves.map(m => { const t = texte.slice(lu, m.index) + this._adapter(m[0]); lu = m.index + m[0].length; return t; }).join('') + texte.slice(lu));
     toast(`${nombre} remplacement(s). L'ancien texte est dans les Versions.`);
   },
 
-  _commentaires() {
-    try { return JSON.parse(this.notes[`commentaires:${this.epId}`] || '[]'); } catch (e) { return []; }
+  _commentaires(id = this.epId) {
+    return this._gardee(`commentaires:${id}`, []).filter(c => c && typeof c === 'object').map(c => ({ ...c, t: String(c.t ?? ''), a: String(c.a ?? '') }));
   },
 
   async _ecrireCommentaires(liste) {
-    await this.note(`commentaires:${this.epId}`, liste.length ? JSON.stringify(liste) : '');
+    const envoi = this.note(`commentaires:${this.epId}`, liste.length ? JSON.stringify(liste) : '');
     this._miroir(this._texteBrouillon());
     this._majCommentaires();
+    await envoi;
   },
 
   // Un commentaire suit sa ligne par son contenu : le texte du brouillon n'est jamais touché
@@ -3808,7 +4245,7 @@ const Ecriture = {
         <button type="button" class="btn btn-secondary btn-sm" onclick="Ecriture.ajouterCommentaire()">Sur cette ligne</button>
       </div>
       <ul class="ec-liste">${places.map(c => `<li>
-        <span>${c.ligne >= 0 ? `<button type="button" class="ec-lien" title="${esc(c.a)}" onclick="Ecriture.allerLigne(${c.ligne})">${esc(c.t)}</button>` : `${esc(c.t)} <span class="an-note">(ligne modifiée : ${esc(c.a)})</span>`}</span>
+        <span>${c.ligne >= 0 ? `<button type="button" class="ec-lien vo-brut" title="${esc(c.a)}" onclick="Ecriture.allerLigne(${c.ligne})">${esc(c.t)}</button>` : `<span class="vo-brut">${esc(c.t)}</span> <span class="an-note">(ligne modifiée : <span class="vo-brut">${esc(c.a)}</span>)</span>`}</span>
         ${this._lien('Fait', 'retirerCommentaire', c.rang)}
       </li>`).join('')}</ul>
     `;
@@ -3832,9 +4269,8 @@ const Ecriture = {
   _majFocus() {
     const slot = document.getElementById('ec-focus-info');
     if (!slot) return;
-    const texte = document.getElementById('ec-brouillon')?.value || '';
     const b = this._bilanObjectifs();
-    slot.textContent = `${Analyse._fr(this.lireBrouillon(texte).parleurs.reduce((a, p) => a + p.mots, 0))} mots · ${Analyse._fr(b.aujourdhui)}${b.objectif ? ` / ${Analyse._fr(b.objectif)}` : ''} aujourd'hui · Échap pour sortir`;
+    slot.textContent = `${accorder(Analyse._fr(this._lu?.ep === this.epId ? this._lu.mots : 0), 'mots')} · ${Analyse._fr(b.aujourdhui)}${b.objectif ? ` / ${Analyse._fr(b.objectif)}` : ''} aujourd'hui · Échap pour sortir`;
   },
 
   // ─── Fiche du personnage en écrivant ─────────────────────────────────────
@@ -3842,15 +4278,16 @@ const Ecriture = {
   _majFiche(nom) {
     const slot = document.getElementById('ec-fiche');
     if (!slot) return;
-    const connu = nom ? this._persoConnu(nom) : null;
-    if (!connu) { slot.hidden = true; return; }
-    const f = this.personnages.find(p => p.prenom === connu.n) || {};
-    const a = this.absences(this.ecritsAvant()).find(p => p.nom === connu.n);
-    const faits = this._faits().filter(x => this._plat(x.t).includes(this._plat(connu.n)));
+    const n = nom ? this._nomAffiche(nom) : null;
+    if (!n) { slot.hidden = true; return; }
+    const courts = nomsCourts(this.personnages);
+    const f = this.personnages.find(p => courts.get(Number(p.id)) === n) || {};
+    const a = this.absences(this.ecritsAvant()).find(p => p.nom === n);
+    const faits = this._faits().filter(x => this._plat(x.t).includes(this._plat(n)));
     const infos = [f.profession, f.age ? `${f.age} ans` : '', f.caracteristiques].filter(Boolean);
     slot.hidden = false;
     slot.innerHTML = `
-      <p class="an-label">${this._puceNom(connu.n)} ${esc(connu.n)}</p>
+      <p class="an-label">${this._puceNom(n)} ${esc(n)}</p>
       ${infos.length ? `<p class="an-note">${infos.map(esc).join(' · ')}</p>` : '<p class="an-note">Fiche à compléter dans Persos.</p>'}
       ${a ? `<p class="an-note">${a.eps} épisode(s), dernier en ${esc(this._code(a.ep))}</p>` : ''}
       ${faits.map(x => `<p class="an-note">${esc(x.t)}</p>`).join('')}
@@ -3863,16 +4300,23 @@ const Ecriture = {
 
   // ─── Versions ────────────────────────────────────────────────────────────
 
-  async instantane(motif, texte) {
+  // Lève une erreur si la copie n'a pas pu être faite : l'action qui en avait besoin s'arrête avant de rien remplacer
+  async instantane(motif, texte, id = this.epId) {
     if (!texte?.trim()) return;
-    await api.post('ecriture_versions', { episode_id: this.epId, texte, motif });
-    this._dernierInstantane = Date.now();
+    await api.post('ecriture_versions', { episode_id: id, texte, motif });
+    this._instantanes.set(id, Date.now());
   },
 
-  _instantaneAuto(texte) {
-    if (Date.now() - (this._dernierInstantane || 0) < 600000) return;
-    this._dernierInstantane = Date.now();
-    this.instantane('Automatique', texte);
+  _instantanes: new Map(),
+
+  // Toutes les 10 minutes pour chaque épisode, et toujours juste avant qu'un gros morceau disparaisse
+  _instantaneAuto(texte, nouveau) {
+    const id = this.epId;
+    const efface = texte.length > 300 && nouveau.length < texte.length * 0.6;
+    if (!efface && Date.now() - (this._instantanes.get(id) || 0) < 600000) return;
+    const avant = this._instantanes.get(id);
+    this._instantanes.set(id, Date.now());
+    this.instantane(efface ? 'Avant un gros effacement' : 'Automatique', texte, id).catch(() => { this._instantanes.set(id, avant || 0); });
   },
 
   async ouvrirVersions() {
@@ -3890,32 +4334,15 @@ const Ecriture = {
 
   // Lignes retirées et ajoutées entre deux textes
   differences(avant, apres) {
-    // Les scripts importés finissent leurs lignes par \r\n, pas le brouillon
-    const a = avant.replace(/\r/g, '').split('\n'), b = apres.replace(/\r/g, '').split('\n');
-    let debut = 0, finA = a.length, finB = b.length;
-    while (debut < finA && debut < finB && a[debut] === b[debut]) debut++;
-    while (finA > debut && finB > debut && a[finA - 1] === b[finB - 1]) { finA--; finB--; }
-    const x = a.slice(debut, finA), y = b.slice(debut, finB);
-    if (x.length * y.length > 4000000) return [...x.map(t => ({ s: '-', t })), ...y.map(t => ({ s: '+', t }))];
-    const t = Array.from({ length: x.length + 1 }, () => new Uint16Array(y.length + 1));
-    for (let i = x.length - 1; i >= 0; i--) {
-      for (let j = y.length - 1; j >= 0; j--) t[i][j] = x[i] === y[j] ? t[i + 1][j + 1] + 1 : Math.max(t[i + 1][j], t[i][j + 1]);
-    }
-    const sortie = [];
-    let i = 0, j = 0;
-    while (i < x.length || j < y.length) {
-      if (i < x.length && j < y.length && x[i] === y[j]) { i++; j++; }
-      else if (j < y.length && (i === x.length || t[i][j + 1] >= t[i + 1][j])) sortie.push({ s: '+', t: y[j++] });
-      else sortie.push({ s: '-', t: x[i++] });
-    }
-    return sortie.filter(l => l.t.trim());
+    // Les scripts importés finissent leurs lignes par \r\n, pas le brouillon ; les réglages de Beat ne sont pas une ligne de texte
+    return comparerSuites(sansBeat(avant).replace(/\r/g, '').split('\n'), sansBeat(apres).replace(/\r/g, '').split('\n')).filter(l => l.s !== '=' && l.t.trim());
   },
 
   _htmlDiff(lignes) {
     const ajouts = lignes.filter(l => l.s === '+').length;
     return `
       <p class="an-label">${ajouts} ligne(s) ajoutée(s), ${lignes.length - ajouts} retirée(s)</p>
-      <div class="ec-diff">${lignes.slice(0, 300).map(l => `<div class="${l.s === '+' ? 'ec-ajout' : 'ec-retrait'}">${l.s} ${esc(l.t)}</div>`).join('') || '<p class="an-note">Aucune différence.</p>'}</div>
+      <div class="ec-diff vo-brut">${lignes.slice(0, 300).map(l => `<div class="${l.s === '+' ? 'ec-ajout' : 'ec-retrait'}">${l.s} ${esc(l.t)}</div>`).join('') || '<p class="an-note">Aucune différence.</p>'}</div>
       ${lignes.length > 300 ? `<p class="an-note">${lignes.length - 300} ligne(s) de plus non affichées.</p>` : ''}
     `;
   },
@@ -3927,9 +4354,12 @@ const Ecriture = {
 
   async restaurerVersion(id) {
     const v = await api.get(`ecriture_versions&id=${id}`);
-    const cle = `brouillon:${this.epId}`;
-    await this.instantane('Avant restauration', this.notes[cle] || '');
-    await this.note(cle, v.texte);
+    const ep = this.epId;
+    const cle = `brouillon:${ep}`;
+    clearTimeout(this._notesAttente[cle]);
+    delete this._notesAttente[cle];
+    await this.instantane('Avant restauration', this.notes[cle] || '', ep);
+    await this.note(cle, String(v.texte || '').replace(/\r\n?/g, '\n'));
     modal.close();
     this.rendreVue();
     toast('Version restaurée');
@@ -3940,7 +4370,9 @@ const Ecriture = {
   async validerScript() {
     const texte = document.getElementById('ec-brouillon')?.value || '';
     if (!texte.trim()) { toast('Le brouillon est vide.', 'info'); return; }
-    this.note(`brouillon:${this.epId}`, texte);
+    clearTimeout(this._notesAttente[`brouillon:${this.epId}`]);
+    delete this._notesAttente[`brouillon:${this.epId}`];
+    await this.note(`brouillon:${this.epId}`, texte);
     const f = await api.get(`episodes/${this.epId}`);
     const lignes = this.differences(f.texte_episode || '', texte);
     modal.open(`
@@ -3956,16 +4388,17 @@ const Ecriture = {
   },
 
   async confirmerScript() {
-    const texte = this.notes[`brouillon:${this.epId}`] || '';
-    const f = await api.get(`episodes/${this.epId}`);
-    await this.instantane('Script avant remplacement', f.texte_episode || '');
+    const id = this.epId;
+    const texte = this.notes[`brouillon:${id}`] || '';
+    const f = await api.get(`episodes/${id}`);
+    await this.instantane('Script avant remplacement', f.texte_episode || '', id);
     const fd = new FormData();
     fd.append('texte', texte);
-    fd.append('episode_id', this.epId);
+    fd.append('episode_id', id);
     toast('Analyse en cours…', 'info');
     const res = await api.upload(fd);
     modal.close();
-    toast(`Script enregistré : ${res.nb_repliques_total} répliques.`);
+    toast(`Script enregistré : ${accorder(res.nb_repliques_total, 'répliques')}.`);
     await this.init();
   },
 
@@ -3984,18 +4417,18 @@ const Ecriture = {
     const texte = document.getElementById('ec-brouillon')?.value || '';
     if (!texte.trim()) { toast('Le brouillon est vide.', 'info'); return; }
     const e = this.ordre[this.rang.get(this.epId)];
-    const nom = `${this._code(e)}${e.t ? ` ${e.t}` : ''}`.replace(/[^\p{L}\p{N} _-]/gu, '');
-    const lignes = this.classerLignes(texte).filter(l => l.type !== 'note');
-    if (format === 'fountain') this._telecharger(`${nom}.fountain`, texte.replace(/\/\*[\s\S]*?\*\/\n*/g, ''), 'text/plain;charset=utf-8');
+    const nom = `${this._codeDit(e)}${e.t ? ` ${e.t}` : ''}`.replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ {2,}/g, ' ');
+    const lignes = this.lignesImprimees(texte);
+    if (format === 'fountain') this._telecharger(`${nom}.fountain`, sansCote(texte, false), 'text/plain;charset=utf-8');
     if (format === 'fdx') this._telecharger(`${nom}.fdx`, this._fdx(lignes), 'application/xml;charset=utf-8');
     if (format === 'pdf') this._imprimerScript(e, lignes);
     document.getElementById('ec-export').value = '';
   },
 
   _fdx(lignes) {
-    const types = { scene: 'Scene Heading', perso: 'Character', dialogue: 'Dialogue', parenthese: 'Parenthetical', action: 'Action' };
+    const types = { scene: 'Scene Heading', perso: 'Character', dialogue: 'Dialogue', parenthese: 'Parenthetical', action: 'Action', transition: 'Transition' };
     const xml = t => t.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const corps = lignes.filter(l => types[l.type]).map(l => `    <Paragraph Type="${types[l.type]}"><Text>${xml(l.ligne)}</Text></Paragraph>`).join('\n');
+    const corps = lignes.filter(l => types[l.type]).map(l => `    <Paragraph Type="${types[l.type]}"><Text>${xml(l.texte)}</Text></Paragraph>`).join('\n');
     return `<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n<FinalDraft DocumentType="Script" Template="No" Version="5">\n  <Content>\n${corps}\n  </Content>\n</FinalDraft>\n`;
   },
 
@@ -4010,11 +4443,12 @@ const Ecriture = {
       .action { margin-top: 1em; }
       .perso { margin: 1em 0 0 5.5cm; break-after: avoid; }
       .parenthese { margin-left: 4.5cm; }
-      .dialogue { margin: 0 2cm 0 3cm; }`,
+      .dialogue { margin: 0 2cm 0 3cm; }
+      .transition { margin-top: 1em; text-align: right; text-transform: uppercase; }`,
 
   htmlScript(titre, lignes) {
     return `<section><h1>${esc(titre)}</h1>
-      ${lignes.filter(l => l.type !== 'vide' && l.type !== 'note').map(l => `<p class="${l.type}">${esc(l.ligne.trim())}</p>`).join('')}</section>`;
+      ${lignes.filter(l => l.type !== 'vide').map(l => `<p class="${l.type}">${esc(l.texte)}</p>`).join('')}</section>`;
   },
 
   documentScript(titre, sections, filigrane = '') {
@@ -4052,7 +4486,7 @@ const Ecriture = {
     const ancre = i => `ep-${i + 1}`;
     const sommaire = episodes.length > 1 ? `<nav aria-label="Sommaire"><ol>${episodes.map((e, i) => `<li><a href="#${ancre(i)}">${esc(e.titre)}</a></li>`).join('')}</ol></nav>` : '';
     const corps = episodes.map((e, i) => `<section id="${ancre(i)}"><h2>${esc(e.titre)}</h2>
-      ${e.lignes.filter(l => l.type !== 'vide' && l.type !== 'note').map(l => `<p class="${esc(l.type)}">${esc(l.ligne.trim())}</p>`).join('\n')}
+      ${e.lignes.filter(l => l.type !== 'vide').map(l => `<p class="${esc(l.type)}">${esc(l.texte)}</p>`).join('\n')}
       ${episodes.length > 1 ? '<a class="haut" href="#haut">↑ Sommaire</a>' : ''}</section>`).join('\n');
     return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(titre)}</title><style>${this.LECTURE_STYLE}</style></head>
@@ -4062,8 +4496,8 @@ const Ecriture = {
   _imprimerScript(e, lignes) {
     const page = window.open('', '_blank');
     if (!page) { toast('Autorise les fenêtres pour imprimer.', 'info'); return; }
-    const titre = `${this._code(e)} — ${e.t || 'Sans titre'}`;
-    page.document.write(this.documentScript(`${this._code(e)} ${e.t || ''}`.trim(), [this.htmlScript(titre, lignes)]));
+    const titre = `${this._codeDit(e)} — ${e.t || 'Sans titre'}`;
+    page.document.write(this.documentScript(`${this._codeDit(e)} ${e.t || ''}`.trim(), [this.htmlScript(titre, lignes)], MiseEnPage.lire().filigrane));
     page.document.close();
     page.focus();
     page.print();
@@ -4077,11 +4511,12 @@ const Ecriture = {
   },
 
   async setDate(id, date) {
-    const res = await api.post('ecriture_date', { id, date });
+    const res = await api.essai.post('ecriture_date', { id, date });
     if (res.error) { toast(res.error, 'error'); return; }
-    this.fiches.get(id).date_diege = date;
+    if (this.fiches.has(id)) this.fiches.get(id).date_diege = date;
     window.DataStore?.invalidateForMutation('episodes');
-    this.rendreVue();
+    // Le temps du récit se redessine sans relire les chapitres : au clavier, on passe à la date suivante
+    Saisie.apres(this, this.vue === 'temps' ? '_rendreRoman' : 'rendreVue');
   },
 
   choisirSaisonPlan(numero) {
@@ -4105,10 +4540,11 @@ const Ecriture = {
       if (i && this._dateEp(e) < this._dateEp(dates[i - 1])) sauts.push({ e, avant: dates[i - 1] });
     });
     const dernier = dates[dates.length - 1];
+    const courts = nomsCourts(this.personnages);
     const ages = this.personnages.filter(p => p.date_naissance && dernier).map(p => ({
-      nom: p.prenom, naissance: p.date_naissance, age: p.age,
-      calcul: Math.floor((new Date(this._dateEp(dernier)) - new Date(p.date_naissance)) / 31557600000),
-    }));
+      nom: courts.get(Number(p.id)), naissance: p.date_naissance, age: p.age,
+      calcul: ageLe(p.date_naissance, this._dateEp(dernier)),
+    })).filter(a => a.calcul !== null);
     const nbDates = eps.filter(e => this._dateEp(e)).length;
     const nbAecrire = eps.filter(e => e.sa === this.planSaison && !e.x).length;
 
@@ -4124,7 +4560,7 @@ const Ecriture = {
             return `<div class="ec-plan-ligne ${s.n === this.planSaison ? 'actif' : ''}">
               <button type="button" class="ec-lien" aria-pressed="${s.n === this.planSaison}" aria-label="Saison ${s.n}" onclick="Ecriture.choisirSaisonPlan(${s.n})">S${s.n}</button>
               <div class="ec-plan-cases">${l.map(e => `<button type="button" tabindex="-1" class="ec-plan-case ${e.x ? (this._dateEp(e) ? 'dat' : 'ecr') : ''}" aria-label="${esc(this._code(e))}" title="${esc(this._code(e))} ${esc(e.t || 'Sans titre')}${this._dateEp(e) ? ` · ${esc(this._dateEp(e))}` : ''}" data-a="ouvrirEpisode" data-v="${e.id}" onclick="Ecriture.agir(this)"></button>`).join('')}</div>
-              <span class="an-note">${ecrits === l.length ? `${ecrits} écrits` : `${ecrits} / ${l.length} écrits`}</span>
+              <span class="an-note">${ecrits === l.length ? `${accorder(ecrits, 'écrits')}` : `${ecrits} / ${accorder(l.length, 'écrits')}`}</span>
             </div>`;
           }).join('')}
         </div>
@@ -4154,7 +4590,7 @@ const Ecriture = {
         <aside class="ec-colonne">
           <section class="an-carte">
             <h2 class="an-titre">Le temps</h2>
-            <div class="ec-rep-chiffre">${nbDates} <small>/ ${eps.length} datés</small></div>
+            <div class="ec-rep-chiffre">${nbDates} <small>/ ${accorder(eps.length, 'datés')}</small></div>
             ${sauts.length ? `<p class="an-note ec-orange">${sauts.length} date(s) qui reculent, hors flashbacks :</p><ul class="ec-liste">${sauts.map(x => `<li><span>${this._lien(esc(this._code(x.e)), 'ouvrirEpisode', x.e.id)} : ${esc(this._dateEp(x.e))}</span><span class="an-note">après ${esc(this._code(x.avant))}</span></li>`).join('')}</ul>` : '<p class="an-note">Aucune date ne recule.</p>'}
             ${ages.length ? `<ul class="ec-liste">${ages.map(a => `<li><span>${esc(a.nom)}</span><span class="an-note">${a.calcul} ans en ${esc(this._code(dernier))} (noté : ${esc(a.age ?? '—')})</span></li>`).join('')}</ul>` : '<p class="an-note">Aucune date de naissance notée dans Persos.</p>'}
           </section>
@@ -4170,7 +4606,7 @@ const Ecriture = {
   // ─── Rappels par épisode ─────────────────────────────────────────────────
 
   _rappels(id = this.epId) {
-    try { return JSON.parse(this.notes[`rappels:${id}`] || '[]'); } catch (e) { return []; }
+    return this._gardee(`rappels:${id}`, []);
   },
 
   async placer(texte) {
@@ -4196,3 +4632,5 @@ const Ecriture = {
     return this._lien(`→ ${esc(this._code(this.ordre[this.rang.get(this.epId)]))}`, 'placer', texte);
   },
 };
+
+window.addEventListener('focus', () => Ecriture._resynchroniser().catch(() => {}));

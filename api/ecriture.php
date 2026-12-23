@@ -9,10 +9,15 @@ const ECRITURE_REPETITION_MIN = 25;
 
 // Crée la saison et l'épisode au besoin ; un script déjà présent n'est jamais écrasé
 function importerScript(PDO $db, array $body): array {
+    $texte = texteLisible(texteCorps($body['texte'] ?? ''));
+    if (trim($texte) === '') return ['statut' => 'vide'];
+    // Deux imports du même épisode en même temps le créaient en double
+    return toutOuRien($db, fn() => importerScriptTexte($db, $body, $texte));
+}
+
+function importerScriptTexte(PDO $db, array $body, string $texte): array {
     $numeroSaison = max(1, (int)($body['saison'] ?? 1));
     $numero = max(1, (int)($body['numero'] ?? 1));
-    $texte = texteCorps($body['texte'] ?? '');
-    if (trim($texte) === '') return ['statut' => 'vide'];
 
     $st = $db->prepare('SELECT id FROM saisons WHERE numero = ?');
     $st->execute([$numeroSaison]);
@@ -30,7 +35,11 @@ function importerScript(PDO $db, array $body): array {
     if ($episode && trim((string)$episode['texte_episode']) !== '') {
         // Le dossier surveillé reprend un script modifié : l'ancien texte part dans les Versions
         if (empty($body['remplacer'])) return ['statut' => 'existe', 'id' => (int)$episode['id']];
-        if (trim((string)$episode['texte_episode']) === trim($texte)) return ['statut' => 'identique', 'id' => (int)$episode['id']];
+        if (memeTexte((string)$episode['texte_episode'], $texte)) {
+            // Seuls les réglages de Beat ont pu changer : on les garde, sans refaire une version ni relire le script
+            $db->prepare('UPDATE episodes SET texte_episode = ? WHERE id = ?')->execute([$texte, (int)$episode['id']]);
+            return ['statut' => 'identique', 'id' => (int)$episode['id']];
+        }
         versionsBrouillon($db, 'POST', ['episode_id' => (int)$episode['id'], 'texte' => (string)$episode['texte_episode'], 'motif' => mb_substr(texteCorps($body['motif'] ?? '') ?: 'Avant la reprise du fichier', 0, 200)]);
         ob_start();
         handleUpload($db, ['episode_id' => (int)$episode['id'], 'texte' => $texte]);
@@ -89,9 +98,13 @@ function handleEcriture(PDO $db, string $resource, string $method, array $body):
         echo json_encode(importerScript($db, $body), JSON_UNESCAPED_UNICODE);
         return;
     }
+    if ($resource === 'ecriture_lire') {
+        echo json_encode(lireBrouillon($db, texteCorps($body['texte'] ?? '')), JSON_UNESCAPED_UNICODE);
+        return;
+    }
     if ($resource === 'ecriture_date') {
         $date = texteCorps($body['date'] ?? '');
-        if ($date !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+        if ($date !== '' && !dateReelle($date)) {
             http_response_code(422);
             echo json_encode(['error' => 'Date invalide']);
             return;
@@ -126,23 +139,23 @@ function handleEcriture(PDO $db, string $resource, string $method, array $body):
 
 // Même lecture que analyserTexte(), mais en gardant le texte et l'ordre des répliques
 function lireLignesEpisode(string $texte): array {
-    $texte = normaliserScript($texte);
-    $texte = preg_replace('/\/\*.*?\*\//s', '', $texte);
-    if (preg_match('/^(INT\.|EXT\.|INT |EXT )/im', $texte, $m, PREG_OFFSET_CAPTURE)) {
-        $texte = substr($texte, $m[0][1]);
-    }
+    $texte = scriptSansCote(normaliserScript($texte));
+    $texte = depuisPremiereScene($texte);
 
     $scenes = [['', '']];
     $lignes = [];
     $courant = null;
     $ouvert = false;
-    $nomEnCapitales = '/^([A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ\s\'\-\d]{0,35})(\s*\(.*\))?$/u';
 
-    foreach (explode("\n", $texte) as $ligne) {
+    // Les noms écrits au-dessus d'une réplique, même s'ils n'ont encore rien dit
+    $noms = [];
+    $toutes = explode("\n", $texte);
+    $ecarte = nomsEcartes($toutes);
+    foreach ($toutes as $ligne) {
         $ligne = trim($ligne);
         if ($ligne === '') { if ($ouvert) $courant = null; $ouvert = false; continue; }
 
-        if (preg_match('/^(INT\.|EXT\.|INT |EXT |INT$|EXT$)/iu', $ligne) || preg_match('/^[-=]{3,}\s*$/', $ligne)) {
+        if (ouvreScene($ligne) || preg_match('/^[-=]{3,}\s*$/', $ligne)) {
             $scenes[] = [$ligne, extraireLieuSlugline($ligne)];
             $courant = null;
             $ouvert = false;
@@ -151,22 +164,22 @@ function lireLignesEpisode(string $texte): array {
         if (preg_match('/^\(.*\)$/', $ligne)) continue;
 
         $scene = count($scenes) - 1;
-        if (preg_match($nomEnCapitales, $ligne, $m)) {
-            $nom = trim($m[1]);
-            if (!estFauxPersonnage($nom)) {
+        if (($nom = nomEnTeteDeReplique($ligne)) !== null) {
+            if (!$ecarte($nom)) {
+                $noms[$nom] = true;
                 $courant = $nom;
                 $ouvert = false;
                 continue;
             }
-            if ($courant === null || estTransition($ligne)) {
+            if ($courant === null || transitionSousReplique($ligne)) {
                 $courant = null;
                 $lignes[] = [$scene, null, $ligne];
                 $ouvert = false;
                 continue;
             }
         }
-        if (preg_match('/^([A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-Za-zÀ-ÿ\s\-\']{0,25})\s*:\s*(.+)/u', $ligne, $m) && estNomEnLigne(trim($m[1]))) {
-            $lignes[] = [$scene, trim($m[1]), trim($m[2])];
+        if ($enLigne = repliqueEnLigne($ligne)) {
+            $lignes[] = [$scene, ...$enLigne];
             $courant = null;
             $ouvert = false;
             continue;
@@ -175,7 +188,7 @@ function lireLignesEpisode(string $texte): array {
             $lignes[] = [$scene, null, $ligne];
             continue;
         }
-        if (estTransition($ligne)) {
+        if (transitionSousReplique($ligne)) {
             $lignes[] = [$scene, null, $ligne];
             $courant = null;
             $ouvert = false;
@@ -188,7 +201,8 @@ function lireLignesEpisode(string $texte): array {
             $ouvert = true;
         }
     }
-    return ['scenes' => $scenes, 'lignes' => $lignes];
+    if (!estScenario()) foreach ($lignes as &$l) $l[2] = str_replace(TEXTE_LU, '', $l[2]);
+    return ['scenes' => $scenes, 'lignes' => $lignes, 'noms' => array_map('strval', array_keys($noms))];
 }
 
 function texteDesRepliques(string $script): string {
@@ -199,7 +213,7 @@ function texteDesRepliques(string $script): string {
 function lignesEcriture(PDO $db): array {
     $chemin = dirname(DB_PATH) . '/ecriture-lignes.json';
     $ancien = is_file($chemin) ? (json_decode((string)file_get_contents($chemin), true) ?: []) : [];
-    $regles = md5('v2' . json_encode(reglesNoms()) . empreinteProse());
+    $regles = md5('v4' . json_encode([reglesNoms(), nomsDesFiches()]) . empreinteProse());
     $resultat = [];
     $change = false;
 
@@ -234,18 +248,19 @@ function lignesEcriture(PDO $db): array {
 // Les noms du script ramenés aux fiches personnages, comme dans l'Analyse
 function nommeurEcriture(PDO $db): callable {
     $personnages = $db->query('SELECT * FROM personnages')->fetchAll();
+    $courts = nomsCourts($personnages);
     $connus = [];
-    return function (string $nom) use (&$connus, $personnages): string {
+    return function (string $nom) use (&$connus, $personnages, $courts): string {
         if (!isset($connus[$nom])) {
             $m = matcherPersonnageDepuisNom($nom, $personnages);
-            $connus[$nom] = $m ? ($m['prenom'] ?: personnageLabel($m)) : mb_convert_case($nom, MB_CASE_TITLE, 'UTF-8');
+            $connus[$nom] = $m ? $courts[(int)$m['id']] : mb_convert_case($nom, MB_CASE_TITLE, 'UTF-8');
         }
         return $connus[$nom];
     };
 }
 
 function texteComparable(string $texte): string {
-    $texte = str_replace(['’', '‘'], "'", mb_strtolower($texte, 'UTF-8'));
+    $texte = str_replace('‘', "'", mb_strtolower(typoSimple($texte), 'UTF-8'));
     return normaliserMotAnalyse($texte);
 }
 
@@ -254,11 +269,61 @@ function motsDe(string $texte): array {
     return $m[0];
 }
 
+// À qui revient chaque nom écrit dans un texte : « PAUL MARTIN » est Paul, « PAUL ET LÉA » sont Paul et Léa
+function aQuiReviennent(PDO $db, array $noms): array {
+    $nommer = nommeurEcriture($db);
+    $a = [];
+    foreach (array_unique(array_filter($noms, fn($n) => $n !== null)) as $nom) {
+        $a[$nom] = array_map($nommer, (isset(nomsDesFiches()[normaliserNomPersoPourMatch((string)$nom)]) ? [] : nomsReunis((string)$nom)) ?: [(string)$nom]);
+    }
+    return $a;
+}
+
+// Un brouillon lu comme le sera le texte validé : une pièce, un roman, une planche, un spot, un jeu ne s'écrivent pas comme un scénario,
+// et un nom s'y rattache à sa fiche comme dans l'analyse
+function lireBrouillon(PDO $db, string $texte): array {
+    $lu = ['mots' => 0, 'duree' => 0, 'secondes' => null, 'repliques' => 0, 'sansNom' => 0, 'scenes' => [], 'parleurs' => [], 'noms' => (object)[], 'lignes' => []];
+    if (trim(sansCote($texte)) === '') return $lu;
+    $stats = analyserTexte($texte);
+    $personnages = $db->query('SELECT * FROM personnages')->fetchAll();
+    $nommer = nommeurEcriture($db);
+    // Dans un roman, on ne sait pas toujours qui parle
+    $lu['sansNom'] = (int)($stats['repliques_par_perso']['INCONNU']['nb_repliques'] ?? 0);
+    unset($stats['repliques_par_perso']['INCONNU']);
+    foreach ($stats['repliques_par_perso'] as $nom => $r) {
+        $n = $nommer((string)$nom);
+        $lu['parleurs'][$n] ??= ['n' => $n, 'connu' => false, 'repliques' => 0, 'mots' => 0];
+        $lu['parleurs'][$n]['repliques'] += (int)$r['nb_repliques'];
+        $lu['parleurs'][$n]['mots'] += (int)$r['nb_mots'];
+        // Une fiche, un nom gardé dans Config → Noms détectés, ou une voix qui n'a pas de fiche à avoir
+        $lu['parleurs'][$n]['connu'] = $lu['parleurs'][$n]['connu'] || matcherPersonnageDepuisNom((string)$nom, $personnages)
+            || (reglesNoms()[normaliserNomPersoPourMatch((string)$nom)]['regle'] ?? '') === 'garder' || in_array($nom, ['NARRATEUR', 'JOUEUR'], true) || str_starts_with((string)$nom, 'VOIX OFF');
+    }
+    usort($lu['parleurs'], fn($a, $b) => $b['mots'] <=> $a['mots']);
+
+    // Toutes les scènes, même muettes ; ce qui précède la première n'en est une que si quelqu'un y parle
+    $script = lireLignesEpisode($texte);
+    $scenes = array_fill(0, count($script['scenes']), ['mots' => 0, 'repliques' => 0]);
+    $noms = aQuiReviennent($db, [...array_column($script['lignes'], 1), ...$script['noms']]);
+    foreach ($script['lignes'] as [$sc, $nom, $t]) {
+        if ($nom !== null) {
+            $scenes[$sc]['repliques']++;
+            $scenes[$sc]['mots'] += compterMots($t);
+        }
+        $lu['lignes'][] = ['qui' => $nom === null ? null : $noms[$nom], 'texte' => $t];
+    }
+    if (!$scenes[0]['repliques']) array_shift($scenes);
+    return [
+        'mots' => (int)$stats['nb_mots'], 'duree' => (int)$stats['duree_estimee_min'], 'secondes' => estPub() ? (int)lirePub($texte)['total'] : null,
+        'repliques' => (int)$stats['nb_repliques_total'], 'scenes' => $scenes, 'noms' => (object)$noms,
+    ] + $lu;
+}
+
 function donneesEcriture(PDO $db): array {
     $parEpisode = lignesEcriture($db);
     $chemin = dirname(DB_PATH) . '/ecriture-cache.json';
     $meilleurs = $db->query("SELECT id FROM episodes WHERE etat_episode = 'excellent'")->fetchAll(PDO::FETCH_COLUMN);
-    $empreinte = md5('v2' . json_encode(array_column($parEpisode, 'h')) . json_encode($meilleurs));
+    $empreinte = md5('v3' . json_encode([array_keys($parEpisode), array_column($parEpisode, 'h'), $meilleurs, $db->query('SELECT id, prenom, nom, nom_affichage FROM personnages ORDER BY id')->fetchAll(PDO::FETCH_NUM)]));
 
     if (is_file($chemin)) {
         $cache = json_decode((string)file_get_contents($chemin), true);
@@ -277,7 +342,7 @@ function donneesEcriture(PDO $db): array {
         foreach ($e['lignes'] as [$sc, $nom, $texte]) {
             if ($sc !== $scene) { $scene = $sc; $precedent = null; }
             if ($nom === null) {
-                if (preg_match('/^G[ÉE]N[ÉE]RIQUE/u', $texte)) $vuGenerique = true;
+                if (preg_match('/^G[ÉE]N[ÉE]RIQUE\b(?!\s+(?:DE\s+)?FIN)/u', $texte)) $vuGenerique = true;
                 continue;
             }
             if (!$vuGenerique) $avantGenerique += count(motsDe($texte));
@@ -374,23 +439,27 @@ function detecterRepetitions(array $parEpisode): array {
 }
 
 // Copies du brouillon : à part des notes, pour ne pas alourdir leur chargement
-function versionsBrouillon(PDO $db, string $method, array $body): array {
+function garderVersion(PDO $db, int $id, string $texte, string $motif): bool {
+    assurerVersions($db);
+    $st = $db->prepare('SELECT texte FROM brouillon_versions WHERE episode_id = ? ORDER BY id DESC LIMIT 1');
+    $st->execute([$id]);
+    if (!$id || trim($texte) === '' || $st->fetchColumn() === $texte) return false;
+    $db->prepare('INSERT INTO brouillon_versions (episode_id, texte, motif, mots) VALUES (?, ?, ?, ?)')->execute([$id, $texte, $motif, count(motsDe(sansCote($texte)))]);
+    $db->prepare('DELETE FROM brouillon_versions WHERE episode_id = ? AND id NOT IN (SELECT id FROM brouillon_versions WHERE episode_id = ? ORDER BY id DESC LIMIT 30)')
+        ->execute([$id, $id]);
+    return true;
+}
+
+function assurerVersions(PDO $db): void {
     $db->exec('CREATE TABLE IF NOT EXISTS brouillon_versions (
         id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL, texte TEXT NOT NULL,
         motif TEXT NOT NULL, mots INTEGER NOT NULL, cree_le TEXT NOT NULL DEFAULT (datetime(\'now\', \'localtime\'))
     )');
-    if ($method === 'POST') {
-        $id = (int)($body['episode_id'] ?? 0);
-        $texte = texteCorps($body['texte'] ?? '');
-        $st = $db->prepare('SELECT texte FROM brouillon_versions WHERE episode_id = ? ORDER BY id DESC LIMIT 1');
-        $st->execute([$id]);
-        if (!$id || trim($texte) === '' || $st->fetchColumn() === $texte) return ['ok' => false];
-        $db->prepare('INSERT INTO brouillon_versions (episode_id, texte, motif, mots) VALUES (?, ?, ?, ?)')
-            ->execute([$id, $texte, texteCorps($body['motif'] ?? ''), count(motsDe($texte))]);
-        $db->prepare('DELETE FROM brouillon_versions WHERE episode_id = ? AND id NOT IN (SELECT id FROM brouillon_versions WHERE episode_id = ? ORDER BY id DESC LIMIT 30)')
-            ->execute([$id, $id]);
-        return ['ok' => true];
-    }
+}
+
+function versionsBrouillon(PDO $db, string $method, array $body): array {
+    assurerVersions($db);
+    if ($method === 'POST') return ['ok' => garderVersion($db, (int)($body['episode_id'] ?? 0), texteCorps($body['texte'] ?? ''), texteCorps($body['motif'] ?? ''))];
     if (isset($_GET['id'])) {
         $st = $db->prepare('SELECT texte FROM brouillon_versions WHERE id = ?');
         $st->execute([(int)$_GET['id']]);
@@ -563,7 +632,7 @@ function depouillementSerie(PDO $db): array {
         $eps[$id] ??= ['sc' => 0, 'ch' => 0, 'e' => 0, 'd' => [], 'r' => [], 'avant' => null];
         $e = &$eps[$id];
         $e['sc']++;
-        if (stripos(ltrim((string)$s['slugline']), 'EXT') === 0) $e['e']++;
+        if (lireEnTete((string)$s['slugline'])['ext']) $e['e']++;
         $ids = array_values(array_filter(json_decode($s['lieux_detectes_json'] ?? '[]', true) ?: [], fn($l) => isset($fiches[$l])));
         $brut = trim((string)$s['lieu_raw']);
         $lieux = [];

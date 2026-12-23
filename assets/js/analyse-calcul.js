@@ -149,8 +149,10 @@
       const repl = new Map(presents.map((x) => [d.persos[x[0]].n, x[1]]));
       const noms = [...repl.keys()].sort();
       const scenes = e.sc.map((s) => new Set(s[3].map((pi) => d.persos[pi].n)));
+      // Une foule de trente personnes ferait des centaines de milliers de groupes : au-delà de deux, les douze qui parlent le plus
+      const bavards = noms.length > 12 ? [...noms].sort((a, b) => repl.get(b) - repl.get(a)).slice(0, 12).sort() : noms;
       for (let t = 2; t <= Math.min(noms.length, 6); t++) {
-        for (const c of combinaisons(noms, t)) {
+        for (const c of combinaisons(t > 2 ? bavards : noms, t)) {
           const cle = c.join('||');
           if (!combos.has(cle)) combos.set(cle, { persos: c, taille: t, nb_episodes: 0, nb_repliques: 0, nb_scenes: 0, duree_min: 0 });
           const x = combos.get(cle);

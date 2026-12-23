@@ -13,7 +13,8 @@ function extraireTexte(string $nom, string $octets): string {
         case 'rtf': return texteRtf($octets);
         case 'htm': case 'html': case 'xhtml': return texteHtml(decoderTexte($octets));
         case 'zip': return texteScrivener($octets);
-        case 'fdx': return texteFdx(decoderTexte($octets));
+        // Le texte est déjà en UTF-8 : l'encodage annoncé dans la première ligne n'est plus le bon
+        case 'fdx': return texteFdx(preg_replace('/^(\s*<\?xml[^>]*?)\s+encoding=(["\'])[^"\']*\2/i', '$1', decoderTexte($octets)) ?? '');
         case 'twee': case 'tw': case 'tw3': return texteTwee(decoderTexte($octets));
         case 'yarn': return texteYarn(decoderTexte($octets));
         case 'ink': return texteInk(decoderTexte($octets));
@@ -34,18 +35,28 @@ function extraireTexte(string $nom, string $octets): string {
 }
 
 function decoderTexte(string $octets): string {
-    if (str_starts_with($octets, "\xEF\xBB\xBF")) $octets = substr($octets, 3);
-    if (mb_check_encoding($octets, 'UTF-8')) return $octets;
-    return mb_convert_encoding($octets, 'UTF-8', 'Windows-1252');
+    return texteLisible($octets);
 }
 
 function ouvrirZip(string $octets): ZipArchive {
+    // Word enferme un document protégé dans un autre genre de fichier
+    if (str_starts_with($octets, "\xD0\xCF\x11\xE0")) throw new RuntimeException('Ce document est protégé par un mot de passe : enlève-le dans Word, puis réessaie.');
     $chemin = tempnam(sys_get_temp_dir(), 'lemenu');
     file_put_contents($chemin, $octets);
+    register_shutdown_function(fn() => @unlink($chemin));
     $zip = new ZipArchive();
     if ($zip->open($chemin) !== true) throw new RuntimeException('Fichier abîmé ou qui n\'est pas une archive.');
-    register_shutdown_function(fn() => @unlink($chemin));
     return $zip;
+}
+
+// Un fichier d'une archive. Une archive piégée tient en quelques Ko et se déplie en plusieurs Go : on s'arrête avant.
+function lireDansZip(ZipArchive $zip, string|int $lequel) {
+    static $total = 0;
+    $infos = is_int($lequel) ? $zip->statIndex($lequel) : $zip->statName($lequel);
+    if (!$infos) return false;
+    $total += $infos['size'];
+    if ($infos['size'] > 80 * 1048576 || $total > 200 * 1048576) throw new RuntimeException('Ce fichier est trop gros une fois déplié : il est abîmé ou piégé.');
+    return $zip->getFromIndex($infos['index']);
 }
 
 function lireXml(string $xml): DOMDocument {
@@ -69,13 +80,13 @@ function assemblerParagraphes(array $paragraphes): string {
 
 function texteDocx(string $octets): string {
     $zip = ouvrirZip($octets);
-    $xml = $zip->getFromName('word/document.xml');
+    $xml = lireDansZip($zip, 'word/document.xml');
     if ($xml === false) throw new RuntimeException('Ce fichier Word ne contient pas de texte.');
     $w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 
     // Un style compte comme titre par son nom (Heading 1, Titre 2…) ou par son niveau de plan
     $niveaux = [];
-    $styles = $zip->getFromName('word/styles.xml');
+    $styles = lireDansZip($zip, 'word/styles.xml');
     if ($styles !== false) {
         $xp = new DOMXPath(lireXml($styles));
         $xp->registerNamespace('w', $w);
@@ -90,20 +101,34 @@ function texteDocx(string $octets): string {
 
     $xp = new DOMXPath(lireXml($xml));
     $xp->registerNamespace('w', $w);
+    $xp->registerNamespace('mc', 'http://schemas.openxmlformats.org/markup-compatibility/2006');
     $lire = function (DOMNode $p) use ($xp, $w): string {
         $texte = '';
-        foreach ($xp->query('.//w:t | .//w:tab | .//w:br | .//w:noBreakHyphen', $p) as $n) {
+        // Une zone de texte est écrite deux fois (pour les vieux Word), un passage déplacé aussi : on n'en lit qu'un
+        foreach ($xp->query('.//*[self::w:t or self::w:tab[not(parent::w:tabs)] or self::w:br or self::w:cr or self::w:noBreakHyphen or self::w:p][not(ancestor::mc:Fallback) and not(ancestor::w:moveFrom)]', $p) as $n) {
             // Le texte des notes de bas de page et des commentaires n'est pas dans le corps
-            $texte .= match ($n->localName) { 't' => $n->textContent, 'tab' => "\t", 'br' => $n->getAttributeNS($w, 'type') === 'page' ? ' ' : "\n", default => '-' };
+            $texte .= match ($n->localName) { 'p' => $texte === '' ? '' : "\n", 't' => $n->textContent, 'tab' => "\t", 'br' => $n->getAttributeNS($w, 'type') === 'page' ? ' ' : "\n", 'cr' => "\n", default => '-' };
         }
         return $texte;
     };
     $paragraphes = [];
-    foreach ($xp->query('//w:body/*') as $bloc) {
+    // Les blocs du corps, y compris ceux rangés dans un contrôle de contenu (modèles, pages de titre) ; la table des matières reste dehors
+    $aplatir = function (DOMNode $n) use (&$aplatir, $xp): array {
+        $blocs = [];
+        foreach ($n->childNodes as $c) {
+            if (!$c instanceof DOMElement) continue;
+            if (in_array($c->localName, ['p', 'tbl'], true)) $blocs[] = $c;
+            elseif ($c->localName === 'sdt' && !str_contains((string)$xp->evaluate('string(w:sdtPr/w:docPartObj/w:docPartGallery/@w:val)', $c), 'Table of Contents')) foreach ($xp->query('w:sdtContent', $c) as $s) array_push($blocs, ...$aplatir($s));
+            elseif (in_array($c->localName, ['customXml', 'ins', 'moveTo', 'smartTag'], true)) array_push($blocs, ...$aplatir($c));
+        }
+        return $blocs;
+    };
+    $corps = $xp->query('//w:body')->item(0);
+    foreach ($corps ? $aplatir($corps) : [] as $bloc) {
         // Un script de pub en tableau : une colonne IMAGE, une colonne SON, une ligne par plan
         if ($bloc->localName === 'tbl') {
             $lignes = [];
-            foreach ($xp->query('w:tr', $bloc) as $tr) $lignes[] = array_map(fn($tc) => trim(implode("\n", array_map($lire, iterator_to_array($xp->query('.//w:p', $tc))))), iterator_to_array($xp->query('w:tc', $tr)));
+            foreach ($xp->query('w:tr', $bloc) as $tr) $lignes[] = array_map(fn($tc) => trim(implode("\n", array_map($lire, iterator_to_array($xp->query('.//w:p[not(ancestor::w:txbxContent)]', $tc))))), iterator_to_array($xp->query('w:tc', $tr)));
             $entete = array_map(fn($c) => mb_strtolower($c, 'UTF-8'), $lignes[0] ?? []);
             $colImage = array_key_first(array_filter($entete, fn($c) => preg_match('/^(image|visuel|vid[ée]o)/u', $c)));
             $colSon = array_key_first(array_filter($entete, fn($c) => preg_match('/^(son|audio|texte|voix)/u', $c)));
@@ -116,7 +141,7 @@ function texteDocx(string $octets): string {
                 }
                 continue;
             }
-            foreach ($xp->query('.//w:p', $bloc) as $p) $paragraphes[] = [0, $lire($p)];
+            foreach ($xp->query('.//w:p[not(ancestor::w:txbxContent)]', $bloc) as $p) $paragraphes[] = [0, $lire($p)];
             continue;
         }
         if ($bloc->localName !== 'p') continue;
@@ -132,7 +157,7 @@ function texteDocx(string $octets): string {
 // ─── LibreOffice ────────────────────────────────────────────────────────────
 
 function texteOdt(string $octets): string {
-    $xml = ouvrirZip($octets)->getFromName('content.xml');
+    $xml = lireDansZip(ouvrirZip($octets), 'content.xml');
     if ($xml === false) throw new RuntimeException('Ce fichier LibreOffice ne contient pas de texte.');
     $doc = lireXml($xml);
     $t = 'urn:oasis:names:tc:opendocument:xmlns:text:1.0';
@@ -141,11 +166,13 @@ function texteOdt(string $octets): string {
         $s = '';
         foreach ($n->childNodes as $c) {
             if ($c instanceof DOMText) { $s .= $c->data; continue; }
-            if (!$c instanceof DOMElement || $c->namespaceURI !== $t) { $s .= $c->textContent; continue; }
+            // Les commentaires de LibreOffice et les notes de bas de page ne sont pas dans le corps
+            if (!$c instanceof DOMElement || in_array($c->localName, ['note', 'annotation', 'annotation-end'], true)) continue;
+            if ($c->namespaceURI !== $t) { $s .= ($s === '' ? '' : "\n") . $c->textContent; continue; }
             $s .= match ($c->localName) {
-                's' => str_repeat(' ', max(1, (int)$c->getAttributeNS($t, 'c'))),
+                's' => str_repeat(' ', min(100, max(1, (int)$c->getAttributeNS($t, 'c')))),
                 'tab' => "\t", 'line-break' => "\n",
-                'note', 'annotation', 'bookmark', 'bookmark-start', 'bookmark-end' => '',
+                'bookmark', 'bookmark-start', 'bookmark-end' => '',
                 default => $enLigne($c),
             };
         }
@@ -168,28 +195,47 @@ function texteOdt(string $octets): string {
 
 function paragraphesHtml(string $html): array {
     $doc = new DOMDocument();
-    @$doc->loadHTML('<?xml encoding="UTF-8">' . $html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+    @$doc->loadHTML('<?xml encoding="UTF-8">' . $html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING | LIBXML_PARSEHUGE);
     $paragraphes = [];
-    $blocs = ['p', 'div', 'li', 'blockquote', 'pre', 'section', 'article', 'td', 'dd', 'dt', 'figcaption'];
-    $parcourir = function (DOMNode $n) use (&$parcourir, &$paragraphes, $blocs): void {
-        foreach ($n->childNodes as $c) {
-            if (!$c instanceof DOMElement) continue;
-            $tag = strtolower($c->localName);
-            if (in_array($tag, ['script', 'style', 'nav', 'head', 'aside', 'sup'], true)) continue;
-            if (preg_match('/^h([1-6])$/', $tag, $m)) { $paragraphes[] = [(int)$m[1], $c->textContent]; continue; }
-            if ($tag === 'hr') { $paragraphes[] = [0, '***']; continue; }
-            if (in_array($tag, $blocs, true)) {
-                // Un bloc qui contient d'autres blocs est parcouru, sinon il forme un paragraphe
-                $interieur = false;
-                foreach ($c->childNodes as $e) if ($e instanceof DOMElement && (in_array(strtolower($e->localName), $blocs, true) || preg_match('/^h[1-6]$/', strtolower($e->localName)))) { $interieur = true; break; }
-                if ($interieur) { $parcourir($c); continue; }
-                $texte = '';
-                foreach ($c->childNodes as $e) $texte .= $e instanceof DOMElement && strtolower($e->localName) === 'br' ? "\n" : $e->textContent;
-                $paragraphes[] = [0, $texte];
-                continue;
-            }
-            $parcourir($c);
+    $blocs = ['p', 'div', 'li', 'ul', 'ol', 'dl', 'blockquote', 'pre', 'section', 'article', 'main', 'table', 'tbody', 'thead', 'tr', 'td', 'th', 'dd', 'dt', 'figure', 'figcaption', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+    $ignores = ['script', 'style', 'nav', 'head', 'aside'];
+    $aBloc = function (DOMElement $n) use (&$aBloc, $blocs): bool {
+        foreach ($n->childNodes as $c) if ($c instanceof DOMElement && (in_array(strtolower($c->localName), $blocs, true) || $aBloc($c))) return true;
+        return false;
+    };
+    // Le texte d'un passage sans bloc : un retour à la ligne du fichier n'en est pas un, seul <br> compte (sauf dans <pre>)
+    $enLigne = function (DOMNode $n, bool $brut) use (&$enLigne, $ignores): string {
+        if ($n instanceof DOMCharacterData) return $n instanceof DOMText ? ($brut ? $n->data : preg_replace('/\s*\n\s*/', ' ', $n->data)) : '';
+        $tag = strtolower((string)$n->localName);
+        if ($tag === 'br') return "\n";
+        if (in_array($tag, $ignores, true)) return '';
+        // Un appel de note ne se lit pas ; « 10e » ou « Mme » gardent leurs lettres
+        if ($tag === 'sup') {
+            $haut = trim($n->textContent);
+            $devant = (string)$n->previousSibling?->textContent;
+            if (in_array($haut, ['2', '3'], true) && preg_match('/(?<!\p{L})[cmkdh]?m$/u', $devant)) return $haut === '2' ? '²' : '³';
+            if (!preg_match('/^\p{L}{1,4}$/u', $haut) || (mb_strlen($haut) === 1 && preg_match('/\p{Ll}{3}$/u', $devant))) return '';
         }
+        $s = '';
+        foreach ($n->childNodes as $c) $s .= $enLigne($c, $brut || $tag === 'pre');
+        return $s;
+    };
+    $parcourir = function (DOMNode $n) use (&$parcourir, &$paragraphes, $blocs, $ignores, $aBloc, $enLigne): void {
+        // Du texte posé à côté des paragraphes compte aussi : il forme son propre paragraphe
+        $nu = '';
+        foreach ($n->childNodes as $c) {
+            $tag = $c instanceof DOMElement ? strtolower($c->localName) : '';
+            if (in_array($tag, $ignores, true)) continue;
+            $bloc = in_array($tag, $blocs, true);
+            if (!$bloc && !($c instanceof DOMElement && $aBloc($c))) { $nu .= $enLigne($c, false); continue; }
+            $paragraphes[] = [0, $nu];
+            $nu = '';
+            if (preg_match('/^h([1-6])$/', $tag, $m)) $paragraphes[] = [(int)$m[1], preg_replace('/\s+/u', ' ', $enLigne($c, false))];
+            elseif ($tag === 'hr') $paragraphes[] = [0, '***'];
+            elseif ($aBloc($c)) $parcourir($c);
+            else $paragraphes[] = [0, $enLigne($c, false)];
+        }
+        $paragraphes[] = [0, $nu];
     };
     $corps = $doc->getElementsByTagName('body')->item(0) ?? $doc;
     $parcourir($corps);
@@ -202,10 +248,10 @@ function texteHtml(string $html): string {
 
 function texteEpub(string $octets): string {
     $zip = ouvrirZip($octets);
-    $conteneur = $zip->getFromName('META-INF/container.xml');
+    $conteneur = lireDansZip($zip, 'META-INF/container.xml');
     if ($conteneur === false) throw new RuntimeException('Ce fichier ePub n\'a pas de table des matières.');
     $opfChemin = (string)(new DOMXPath(lireXml($conteneur)))->evaluate('string(//*[local-name()="rootfile"]/@full-path)');
-    $opf = $zip->getFromName($opfChemin);
+    $opf = lireDansZip($zip, $opfChemin);
     if ($opf === false) throw new RuntimeException('Ce fichier ePub est incomplet.');
     $xp = new DOMXPath(lireXml($opf));
     $dossier = str_contains($opfChemin, '/') ? dirname($opfChemin) . '/' : '';
@@ -217,7 +263,7 @@ function texteEpub(string $octets): string {
     $parties = [];
     foreach ($xp->query('//*[local-name()="spine"]/*[local-name()="itemref"]') as $ref) {
         $chemin = $fichiers[$ref->getAttribute('idref')] ?? null;
-        $html = $chemin ? $zip->getFromName($chemin) : false;
+        $html = $chemin ? lireDansZip($zip, $chemin) : false;
         if ($html === false) continue;
         $p = paragraphesHtml($html);
         if (!array_filter($p, fn($x) => trim($x[1]) !== '')) continue;
@@ -238,7 +284,7 @@ function texteEpub(string $octets): string {
 // ─── RTF ────────────────────────────────────────────────────────────────────
 
 function texteRtf(string $rtf): string {
-    $ignorees = ['fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'header', 'headerl', 'headerr', 'headerf', 'footer', 'footerl', 'footerr', 'footerf', 'footnote', 'listtable', 'listoverridetable', 'rsidtbl', 'generator', 'xmlnstbl', 'themedata', 'colorschememapping', 'latentstyles', 'datastore', 'filetbl', 'revtbl', 'object', 'fldinst', 'annotation', 'atnid', 'atnauthor', 'bkmkstart', 'bkmkend', 'field'];
+    $ignorees = ['fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'header', 'headerl', 'headerr', 'headerf', 'footer', 'footerl', 'footerr', 'footerf', 'footnote', 'listtable', 'listoverridetable', 'rsidtbl', 'generator', 'xmlnstbl', 'themedata', 'colorschememapping', 'latentstyles', 'datastore', 'filetbl', 'revtbl', 'object', 'fldinst', 'annotation', 'atnid', 'atnauthor', 'bkmkstart', 'bkmkend'];
     $speciaux = ['emdash' => '—', 'endash' => '–', 'lquote' => '‘', 'rquote' => "'", 'ldblquote' => '“', 'rdblquote' => '”', 'bullet' => '•', 'tab' => "\t", 'line' => "\n"];
     $pile = [];
     $ignorer = false;
@@ -248,14 +294,19 @@ function texteRtf(string $rtf): string {
     $courant = '';
     $niveau = 0;
     $octets = '';
-    $vider = function () use (&$octets, &$courant) {
-        if ($octets !== '') { $courant .= mb_convert_encoding($octets, 'UTF-8', 'Windows-1252'); $octets = ''; }
+    $haut = 0;
+    // Un fichier peut annoncer un autre alphabet : le cyrillique, le turc, ou celui des vieux Mac
+    $page = preg_match('/\\\\ansicpg(\d+)/', substr($rtf, 0, 2000), $m) ? (int)$m[1] : (preg_match('/^\{\\\\rtf\d*\s*\\\\mac\b/', $rtf) ? 10000 : 1252);
+    $vider = function () use (&$octets, &$courant, $page) {
+        if ($octets === '') return;
+        $courant .= $page === 10000 ? depuisMacRoman($octets) : mb_convert_encoding($octets, 'UTF-8', in_array($page, [1251, 1254], true) ? "Windows-$page" : 'Windows-1252');
+        $octets = '';
     };
     $n = strlen($rtf);
     for ($i = 0; $i < $n; $i++) {
         $c = $rtf[$i];
-        if ($c === '{') { $pile[] = [$ignorer, $uc]; continue; }
-        if ($c === '}') { [$ignorer, $uc] = array_pop($pile) ?? [false, 1]; continue; }
+        if ($c === '{') { $pile[] = [$ignorer, $uc]; $sauter = 0; continue; }
+        if ($c === '}') { $sauter = 0; [$ignorer, $uc] = array_pop($pile) ?? [false, 1]; continue; }
         if ($c === "\r" || $c === "\n") continue;
         if ($c !== '\\') {
             if ($sauter > 0) { $sauter--; continue; }
@@ -266,7 +317,8 @@ function texteRtf(string $rtf): string {
         if ($suivant === "'") {
             $i += 3;
             if ($sauter > 0) { $sauter--; continue; }
-            if (!$ignorer) $octets .= chr(hexdec(substr($rtf, $i - 1, 2)));
+            $hexa = substr($rtf, $i - 1, 2);
+            if (!$ignorer && strlen($hexa) === 2 && ctype_xdigit($hexa)) $octets .= chr(hexdec($hexa));
             continue;
         }
         if ($suivant === '*') { $ignorer = true; $i++; continue; }
@@ -280,16 +332,24 @@ function texteRtf(string $rtf): string {
         preg_match('/\G([a-z]+)(-?\d+)? ?/i', $rtf, $m, 0, $i + 1);
         $i += strlen($m[0]);
         [$mot, $param] = [$m[1], isset($m[2]) ? (int)$m[2] : null];
+        // Des octets bruts (une image) : une accolade dedans n'en est pas une
+        if ($mot === 'bin') { $i += max(0, (int)$param); continue; }
         if (in_array($mot, $ignorees, true)) { $ignorer = true; continue; }
+        // Un lien garde son texte ; une table des matières, non : elle répéterait chaque titre
+        if ($mot === 'field' && preg_match('/^[^}]*\\\\fldinst[^}]*\bTOC\b/', substr($rtf, $i, 400))) { $ignorer = true; continue; }
         if ($ignorer) continue;
         if ($mot === 'uc') { $uc = $param ?? 1; continue; }
         if ($mot === 'u') {
             $vider();
-            $courant .= mb_chr($param < 0 ? $param + 65536 : $param, 'UTF-8');
             $sauter = $uc;
+            $code = ($param ?? 0) < 0 ? $param + 65536 : (int)$param;
+            // Un emoji s'écrit en deux moitiés qui n'ont de sens qu'ensemble
+            if ($code >= 0xD800 && $code <= 0xDBFF) { $haut = $code; continue; }
+            if ($code >= 0xDC00 && $code <= 0xDFFF) { $code = $haut ? 0x10000 + (($haut - 0xD800) << 10) + $code - 0xDC00 : 0; $haut = 0; }
+            if ($code > 0) $courant .= mb_chr($code, 'UTF-8') ?: '';
             continue;
         }
-        if ($mot === 'par' || $mot === 'sect' || $mot === 'page') {
+        if (in_array($mot, ['par', 'sect', 'page', 'cell', 'row', 'nestcell'], true)) {
             $vider();
             $paragraphes[] = [$niveau, $courant];
             $courant = '';
@@ -315,13 +375,13 @@ function texteScrivener(string $octets): string {
     }
     if ($scrivx === null) throw new RuntimeException('Cette archive ne contient pas de projet Scrivener (.scrivx).');
     $racine = str_contains($scrivx, '/') ? dirname($scrivx) . '/' : '';
-    $xp = new DOMXPath(lireXml($zip->getFromName($scrivx)));
+    $xp = new DOMXPath(lireXml(lireDansZip($zip, $scrivx)));
     $brouillon = $xp->query('//BinderItem[@Type="DraftFolder"]')->item(0);
     if (!$brouillon) throw new RuntimeException('Le projet Scrivener n\'a pas de dossier Manuscrit.');
 
     $contenu = function (DOMElement $item) use ($zip, $racine): string {
         foreach ([$racine . 'Files/Data/' . $item->getAttribute('UUID') . '/content.rtf', $racine . 'Files/Docs/' . $item->getAttribute('ID') . '.rtf'] as $chemin) {
-            $rtf = $zip->getFromName($chemin);
+            $rtf = lireDansZip($zip, $chemin);
             if ($rtf !== false) return texteRtf($rtf);
         }
         return '';

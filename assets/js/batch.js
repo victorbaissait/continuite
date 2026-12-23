@@ -20,13 +20,22 @@ const Batch = {
       DataStore.get('lieux'),
       DataStore.get('themes'),
     ]);
+    // Un épisode supprimé entre-temps ne reste pas sélectionné
+    const ids = new Set(this.episodes.map(e => e.id));
+    this.selectedIds.forEach(id => { if (!ids.has(id)) this.selectedIds.delete(id); });
     this.render();
   },
 
   // ── Rendu principal ────────────────────────────────────────────────────────
+  // Cocher un épisode ou ajouter une opération redessine tout : une date ou un nombre commencés restent dans leur champ
   render() {
+    Saisie.garder(() => this._dessiner());
+  },
+
+  _dessiner() {
     const tab = document.getElementById('tab-batch');
     if (!tab) return;
+    const avancement = document.getElementById('batch-av-range')?.value ?? 100;
 
     tab.innerHTML = `
       <div class="section-header">
@@ -75,13 +84,13 @@ const Batch = {
                 const eps = this.episodes.filter(e => e.saison_id == s.id);
                 if (!eps.length) return '';
                 return `
-                  <div style="font-size:10px;color:${s.couleur};font-family:var(--font-display);font-weight:700;
+                  <div style="font-size:10px;color:${Analyse._encre(s.couleur)};font-family:var(--font-display);font-weight:700;
                       letter-spacing:0.08em;text-transform:uppercase;margin:8px 0 4px;padding-left:4px">
                     ${this._escape(s.nom || 'Saison ' + s.numero)}
                   </div>
                   ${eps.map(ep => `
                     <div class="ep-select-item ${this.selectedIds.has(ep.id) ? 'selected' : ''}"
-                      onclick="Batch.toggleEp(${ep.id})">
+                      tabindex="0" data-clavier onclick="Batch.toggleEp(${ep.id})">
                       <div class="ep-checkbox">${this.selectedIds.has(ep.id) ? '✓' : ''}</div>
                       <span class="ep-select-label">
                         E${String(ep.numero_episode).padStart(2,'0')}
@@ -150,8 +159,8 @@ const Batch = {
               <div class="batch-card-title"><span>⟳</span>Réanalyser le texte des épisodes</div>
               <div class="js-style-500a61ef">
                 <div class="js-style-06680393">
-                  Relance l'analyse sur le texte déjà uploadé pour chaque épisode sélectionné.
-                  Sélectionnez les épisodes dans la colonne gauche, puis cliquez.
+                  Relance l'analyse sur le texte déjà importé de chaque épisode sélectionné.
+                  Sélectionne les épisodes dans la colonne de gauche, puis clique.
                 </div>
                 <div class="js-style-7b96d8b6" id="reanalyse-progress"></div>
                 <button class="btn btn-secondary js-style-a9efa544" onclick="Batch.reanalyserSelection()">
@@ -168,8 +177,8 @@ const Batch = {
                   return `<button class="btn btn-ghost btn-sm"
                     style="justify-content:flex-start;border-left:3px solid ${bg};padding-left:8px;font-size:11px;text-align:left"
                     onclick="Batch.addOp({type:'champ_simple',champ:'etat_episode',valeur:${this._escape(JSON.stringify(v))}})"
-                    title="${v}">
-                    ${v}
+                    title="${etatDit(v)}">
+                    ${etatDit(v)}
                   </button>`;
                 }).join('')}
               </div>
@@ -177,7 +186,7 @@ const Batch = {
 
             ${this.renderCard('Jet', '⊞', `
               <div class="js-style-f67b86e0">
-                ${['1er jet','2ème jet','3ème jet','4ème jet','Final'].map(v => `
+                ${JETS.map(v => `
                   <button class="btn btn-ghost btn-sm js-style-07e09bd5"
                     onclick="Batch.addOp({type:'champ_simple',champ:'jet',valeur:'${v}'})">
                     ${v}
@@ -189,10 +198,10 @@ const Batch = {
             ${this.renderCard('Avancement', '▸', `
               <div class="js-style-f67b86e0">
                 <div class="js-style-e3f61041">
-                  <input class="js-style-06731f2b" type="range" min="0" max="100" step="5" value="100" id="batch-av-range"
+                  <input class="js-style-06731f2b" type="range" min="0" max="100" step="5" value="${avancement}" id="batch-av-range"
                     oninput="document.getElementById('batch-av-val').textContent=this.value+'%'"
                    >
-                  <span class="js-style-a1cc13f5" id="batch-av-val">100%</span>
+                  <span class="js-style-a1cc13f5" id="batch-av-val">${avancement}%</span>
                 </div>
                 <button class="btn btn-secondary btn-sm"
                   onclick="Batch.addOp({type:'champ_simple',champ:'avancement',valeur:document.getElementById('batch-av-range').value})">
@@ -366,7 +375,7 @@ const Batch = {
                    >
                 </div>
                 <div class="js-style-765974c5" id="batch-create-preview">
-                  Saisissez une saison et une plage de numéros
+                  Saisis une saison et une plage de numéros
                 </div>
                 <button class="btn btn-secondary btn-sm"
                   onclick="Batch.addOpCreerEpisodes()">
@@ -441,7 +450,7 @@ const Batch = {
   },
 
   _saveDiagnosticStore(store) {
-    localStorage.setItem(cleProjet('lemenu_batch_diagnostics_v1'), JSON.stringify(store || {}));
+    retenir(cleProjet('lemenu_batch_diagnostics_v1'), JSON.stringify(store || {}));
   },
 
   _setDiagnosticStatus(key, status) {
@@ -641,7 +650,7 @@ const Batch = {
     [...active, ...ignored].forEach(i => { this.diagnosticIssueCache[i.key] = i; });
     const addLabel = kind === 'personnages' ? 'Personnage à mettre' : 'Décor à mettre';
     const empty = !selectedCount
-      ? 'Sélectionnez des épisodes à gauche pour lancer le contrôle.'
+      ? 'Sélectionne des épisodes à gauche pour lancer le contrôle.'
       : 'Aucune incohérence active dans la sélection.';
 
     return `
@@ -712,7 +721,7 @@ const Batch = {
 
   async applyDiagnosticFix(key) {
     const issue = this.diagnosticIssueCache[key];
-    if (!issue) { toast('Incohérence introuvable, relancez le contrôle', 'error'); return; }
+    if (!issue) { toast('Incohérence introuvable, relance le contrôle', 'error'); return; }
 
     const op = issue.kind === 'personnages'
       ? { type: 'ajouter_personnage', personnage_id: issue.entity_id, present: 1, _label: issue.entity_label }
@@ -728,12 +737,12 @@ const Batch = {
         this._setDiagnosticStatus(key, null);
         this.episodes = await api.get('stats/batch');
         this.render();
-        toast(`${this._escape(issue.entity_label)} ajouté dans ${issue.episode_label}`, 'success');
+        toast(`${issue.entity_label} ajouté dans ${issue.episode_label}`, 'success');
       } else {
         toast(res.erreurs?.join('\n') || 'Correction impossible', 'error');
       }
     } catch(e) {
-      toast('Erreur réseau pendant la correction', 'error');
+      toast(e.message || 'Erreur réseau pendant la correction', 'error');
     }
   },
 
@@ -766,12 +775,12 @@ const Batch = {
 
   addOpPagesUniform() {
     const v = document.getElementById('batch-pages-uniform')?.value;
-    if (!v || isNaN(v)) { toast('Entrez un nombre de pages', 'error'); return; }
+    if (!v || isNaN(v)) { toast('Entre un nombre de pages', 'error'); return; }
     this.addOp({ type: 'champ_simple', champ: 'nb_pages', valeur: parseInt(v) });
   },
 
   addOpPagesIndividuelles() {
-    if (!this.selectedIds.size) { toast('Sélectionnez des épisodes d\'abord', 'error'); return; }
+    if (!this.selectedIds.size) { toast('Sélectionne d\'abord des épisodes', 'error'); return; }
     // Initialiser pagesMap depuis les valeurs actuelles des épisodes
     for (const epId of this.selectedIds) {
       const ep = this.episodes.find(e => e.id === epId);
@@ -782,7 +791,7 @@ const Batch = {
       this.operations.push({ type: 'pages_individuelles', valeurs: [] });
     }
     this.render();
-    toast('Renseignez les pages pour chaque épisode ci-dessus', 'success');
+    toast('Indique les pages de chaque épisode ci-dessus', 'success');
   },
 
   setPages(epId, val) {
@@ -796,7 +805,7 @@ const Batch = {
 
   addOpPersonnage(action) {
     const pId = parseInt(document.getElementById('batch-perso-id')?.value);
-    if (!pId) { toast('Sélectionnez un personnage', 'error'); return; }
+    if (!pId) { toast('Sélectionne un personnage', 'error'); return; }
     const p = this.personnages.find(x => x.id === pId);
     this.addOp({ type: action + '_personnage', personnage_id: pId, present: 1, _label: p?.prenom });
   },
@@ -804,7 +813,7 @@ const Batch = {
   addOpLieu(action) {
     const lId    = parseInt(document.getElementById('batch-lieu-id')?.value);
     const statut = document.getElementById('batch-lieu-statut')?.value || 'present';
-    if (!lId) { toast('Sélectionnez un lieu', 'error'); return; }
+    if (!lId) { toast('Sélectionne un lieu', 'error'); return; }
     const l = this.lieux.find(x => x.id === lId);
     this.addOp({ type: action + '_lieu', lieu_id: lId, statut, _label: l?.nom });
   },
@@ -812,19 +821,19 @@ const Batch = {
   addOpTheme(action) {
     const tId      = parseInt(document.getElementById('batch-theme-id')?.value);
     const intensite = document.getElementById('batch-theme-intensite')?.value || 'mention';
-    if (!tId) { toast('Sélectionnez un thème', 'error'); return; }
+    if (!tId) { toast('Sélectionne un thème', 'error'); return; }
     const t = this.themes.find(x => x.id === tId);
     this.addOp({ type: action + '_theme', theme_id: tId, intensite, _label: t?.nom });
   },
 
   // ── Réanalyse en masse ────────────────────────────────────────────────────
   async reanalyserSelection() {
-    if (!this.selectedIds.size) { toast('Sélectionnez des épisodes d\'abord', 'error'); return; }
+    if (!this.selectedIds.size) { toast('Sélectionne d\'abord des épisodes', 'error'); return; }
 
     const ids = [...this.selectedIds];
     const nb  = ids.length;
 
-    if (!confirm(`Réanalyser le texte de ${nb} épisode(s) ?\nSeuls les épisodes avec un texte déjà uploadé seront traités.`)) return;
+    if (!confirm(`Réanalyser le texte de ${nb} épisode(s) ?\nCe qui n'a pas encore de texte est laissé de côté.`)) return;
 
     const progEl = document.getElementById('reanalyse-progress');
     if (progEl) { progEl.style.display = 'block'; progEl.textContent = `0 / ${nb} traités…`; }
@@ -833,7 +842,7 @@ const Batch = {
 
     for (let i = 0; i < ids.length; i++) {
       const epId = ids[i];
-      if (progEl) progEl.textContent = `${i + 1} / ${nb} — épisode #${epId}…`;
+      if (progEl) progEl.textContent = `${i + 1} / ${nb} — ${this._episodeLabel(this.episodes.find(e => e.id === epId))}…`;
 
       try {
         const res = await api.post('reanalyse', { episode_id: epId });
@@ -860,8 +869,8 @@ const Batch = {
     const epDebut  = parseInt(document.getElementById('batch-create-ep-debut')?.value);
     const epFin    = parseInt(document.getElementById('batch-create-ep-fin')?.value);
 
-    if (!saisonId) { toast('Sélectionnez une saison', 'error'); return; }
-    if (!epDebut || !epFin) { toast('Indiquez les numéros d\'épisode de début et de fin', 'error'); return; }
+    if (!saisonId) { toast('Sélectionne une saison', 'error'); return; }
+    if (!epDebut || !epFin) { toast('Indique les numéros d\'épisode de début et de fin', 'error'); return; }
     if (epDebut > epFin) { toast('Le numéro de début doit être ≤ au numéro de fin', 'error'); return; }
     if (epFin - epDebut > 200) { toast('Plage trop grande (max 200 épisodes)', 'error'); return; }
 
@@ -899,11 +908,11 @@ const Batch = {
           nb_pages: 'Pages', date_diege: 'Date diég.', code: 'Code',
           date_debut_ecriture: 'Début écriture', date_fin_ecriture: 'Fin écriture',
         };
-        return `<strong>${labels[op.champ] || op.champ}</strong> → ${this._escape(op.valeur)}`;
+        return `<strong>${labels[op.champ] || op.champ}</strong> → ${this._escape(Journal.valeur(op.champ, op.valeur))}`;
       }
       case 'dates_sequentielles': {
         const labels = { date_diege: 'Date diég.', date_debut_ecriture: 'Début écriture', date_fin_ecriture: 'Fin écriture' };
-        return `<strong>${labels[op.champ] || op.champ}</strong> séquentiel depuis <em>${op.date_debut}</em>, +${op.pas_jours}j`;
+        return `<strong>${labels[op.champ] || op.champ}</strong> à la suite depuis le <em>${fmtDate(op.date_debut)}</em>, tous les ${op.pas_jours} jours`;
       }
       case 'pages_individuelles':
         return `<strong>Pages</strong> individuelles (${Object.keys(this.pagesMap).length} valeurs)`;
@@ -912,7 +921,7 @@ const Batch = {
       case 'retirer_personnage':
         return `<strong>− Personnage</strong> ${this._escape(op._label || '#'+op.personnage_id)}`;
       case 'ajouter_lieu':
-        return `<strong>+ Lieu</strong> ${this._escape(op._label || '#'+op.lieu_id)} (${op.statut})`;
+        return `<strong>+ Lieu</strong> ${this._escape(op._label || '#'+op.lieu_id)} (${op.statut === 'present' ? 'présent' : op.statut})`;
       case 'retirer_lieu':
         return `<strong>− Lieu</strong> ${this._escape(op._label || '#'+op.lieu_id)}`;
       case 'ajouter_theme':
@@ -928,11 +937,11 @@ const Batch = {
 
   // ── Exécution ──────────────────────────────────────────────────────────────
   async run() {
-    if (!this.operations.length) { toast('Ajoutez au moins une opération', 'error'); return; }
+    if (!this.operations.length) { toast('Ajoute au moins une opération', 'error'); return; }
 
     const toutesCreations = this.operations.every(o => o.type === 'creer_episodes');
     if (!toutesCreations && !this.selectedIds.size) {
-      toast('Sélectionnez au moins un épisode', 'error'); return;
+      toast('Sélectionne au moins un épisode', 'error'); return;
     }
 
     const nb = this.selectedIds.size;
@@ -959,13 +968,16 @@ const Batch = {
 
     try {
       const res = await api.post('batch', {
-        episode_ids: [...this.selectedIds],
+        // Dans l'ordre de la série, pas dans celui des clics : les dates à la suite en dépendent
+        episode_ids: this.episodes.map(e => e.id).filter(id => this.selectedIds.has(id)),
         operations:  opsStandard,
       });
 
       if (res.ok || res.resultats?.length) {
         const msgs = res.resultats?.join('\n') || 'Opérations appliquées';
         toast(msgs, 'success');
+        // Ce qui a été refusé se dit aussi, même si le reste est passé
+        if (res.erreurs?.length) toast(res.erreurs.join('\n'), 'error');
         // Réinitialiser opérations + pages
         this.operations = [];
         this.pagesMap   = {};
@@ -976,9 +988,10 @@ const Batch = {
         toast(res.erreurs?.join('\n') || 'Erreur inconnue', 'error');
       }
     } catch(e) {
-      toast('Erreur réseau', 'error');
+      toast(e.message || 'Erreur réseau', 'error');
     } finally {
       this.running = false;
+      this.render();
     }
   },
 };

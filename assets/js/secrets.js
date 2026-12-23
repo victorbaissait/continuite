@@ -37,7 +37,9 @@ const Secrets = {
   _moment(q) {
     if (q === 'depart') return 'dès le départ';
     const e = this._ep(q.ep);
-    return e ? `${e.code} · sc. ${q.i}` : 'épisode supprimé';
+    if (!e) return 'épisode supprimé';
+    // Une scène retirée du script attend de côté (api/storyboard.php, SB_RESERVE)
+    return q.i >= 1000000 ? `${e.code} · scène retirée du script` : `${e.code} · sc. ${q.i}`;
   },
 
   _couleur(nom) {
@@ -92,7 +94,8 @@ const Secrets = {
     const s = this._secret();
     if (!s) return '<section class="ct-bloc"><p class="an-note">Choisis un secret.</p></section>';
     const a = this.d.analyse?.[s.id] || { alertes: [], suggestions: [], absents: [], mentions: 0 };
-    const lieu = x => `${esc(x.code)} · sc. ${x.i}${x.slug ? ` <span class="an-note">${esc(x.slug)}</span>` : ''}`;
+    const lieu = x => `${esc(x.code)} · sc. ${x.i}${lieuScene(x.slug) ? ` <span class="an-note">${esc(lieuScene(x.slug))}</span>` : ''}`;
+    const scene = x => `sc. ${x.i}${lieuScene(x.slug) ? ` · ${esc(lieuScene(x.slug).slice(0, 50))}` : ''}`;
     const json = v => esc(JSON.stringify(v));
     const savent = Object.entries(s.savent);
     const ep = this._ep(this.ajout.ep);
@@ -115,7 +118,7 @@ const Secrets = {
             <option value="" ${this.epPublic === '' ? 'selected' : ''}>Dès le départ</option>
             ${this.d.episodes.filter(e => e.scenes.length).map(e => `<option value="${e.id}" ${+this.epPublic === e.id ? 'selected' : ''}>${esc(e.code)}${e.titre ? ` · ${esc(e.titre.slice(0, 40))}` : ''}</option>`).join('')}
           </select>
-          ${this._ep(this.epPublic) ? `<select id="sc-pub-scene" aria-label="Scène">${this._ep(this.epPublic).scenes.map(x => `<option value="${x.i}">sc. ${x.i} · ${esc(x.slug.slice(0, 50))}</option>`).join('')}</select>` : ''}
+          ${this._ep(this.epPublic) ? `<select id="sc-pub-scene" aria-label="Scène">${this._ep(this.epPublic).scenes.map(x => `<option value="${x.i}">${scene(x)}</option>`).join('')}</select>` : ''}
           <div class="an-ligne">
             <button type="button" class="btn btn-primary btn-sm" onclick="Secrets.noterPublic()">Noter</button>
             ${s.public ? '<button type="button" class="btn btn-ghost btn-sm" onclick="Secrets.public(null)">Le public ne le sait pas</button>' : ''}
@@ -135,7 +138,7 @@ const Secrets = {
             <option value="">Dès le départ</option>
             ${this.d.episodes.filter(e => e.scenes.length).map(e => `<option value="${e.id}" ${+this.ajout.ep === e.id ? 'selected' : ''}>${esc(e.code)}${e.titre ? ` · ${esc(e.titre.slice(0, 40))}` : ''}</option>`).join('')}
           </select>
-          ${ep ? `<select id="sc-scene" aria-label="Scène">${ep.scenes.map(x => `<option value="${x.i}">sc. ${x.i} · ${esc(x.slug.slice(0, 50))}${this.ajout.nom && !x.qui.includes(this.ajout.nom) ? ' (absent)' : ''}</option>`).join('')}</select>` : ''}
+          ${ep ? `<select id="sc-scene" aria-label="Scène">${ep.scenes.map(x => `<option value="${x.i}">${scene(x)}${this.ajout.nom && !x.qui.includes(this.ajout.nom) ? ' (absent)' : ''}</option>`).join('')}</select>` : ''}
           <button type="button" class="btn btn-primary btn-sm" onclick="Secrets.noter()">Noter</button>
         </div>
       </section>
@@ -178,7 +181,7 @@ const Secrets = {
       <div class="ct-entete"><h3 class="an-label">Ironie dramatique</h3><span class="an-note">${plats} épisode${plats > 1 ? 's' : ''} sans aucune scène où le public en sait plus</span></div>
       <div class="sc-courbe" role="group" aria-label="Part des scènes sous tension, épisode par épisode">${barres}</div>
       ${ep ? `<h4 class="an-label">${esc(ep.code)}${ep.titre ? ` · ${esc(ep.titre)}` : ''} : ${choisi.scenes.length} scène${choisi.scenes.length > 1 ? 's' : ''} sur ${choisi.total}</h4>
-        ${choisi.scenes.length ? `<ul class="sc-liste sc-tension">${choisi.scenes.map(sc => `<li><strong>sc. ${sc.i}</strong> <span class="an-note">${esc(sc.slug)}</span>${sc.ecarts.map(([id, noms]) => `<br>${esc(noms.join(', '))} ${noms.length > 1 ? 'ne savent' : 'ne sait'} pas que « ${esc(texte(id))} »`).join('')}</li>`).join('')}</ul>` : '<p class="an-note">Ici, le public n\'en sait jamais plus que les personnages : un secret à lui confier plus tôt ?</p>'}` : ''}
+        ${choisi.scenes.length ? `<ul class="sc-liste sc-tension">${choisi.scenes.map(sc => `<li><strong>sc. ${sc.i}</strong> <span class="an-note">${esc(lieuScene(sc.slug))}</span>${sc.ecarts.map(([id, noms]) => `<br>${esc(noms.join(', '))} ${noms.length > 1 ? 'ne savent' : 'ne sait'} pas que « ${esc(texte(id))} »`).join('')}</li>`).join('')}</ul>` : '<p class="an-note">Ici, le public n\'en sait jamais plus que les personnages : un secret à lui confier plus tôt ?</p>'}` : ''}
       <p class="an-note">Chaque barre : la part des scènes de l'épisode où le public connaît un secret qu'un personnage présent ignore. Clique pour voir lesquelles.</p>
     </section>`;
   },
@@ -192,6 +195,7 @@ const Secrets = {
     const ep = document.getElementById('sc-pub-ep')?.value;
     const quand = ep ? { ep: +ep, i: +(document.getElementById('sc-pub-scene')?.value || 0) } : 'depart';
     this.epPublic = '';
+    Saisie.vider('sc-pub-ep', 'sc-pub-scene');
     this.public(quand);
   },
 
@@ -202,17 +206,18 @@ const Secrets = {
     this.rendre();
   },
 
-  async _envoyer(corps) {
-    if (this._occupe) return null;
-    this._occupe = true;
-    try {
-      const r = await api.post('secrets', corps).catch(() => ({ error: 'Le serveur ne répond pas.' }));
+  // Deux réglages rapprochés s'enregistrent l'un après l'autre, aucun n'est ignoré
+  _envoyer(corps) {
+    this._file = (this._file || Promise.resolve()).then(async () => {
+      const r = await api.essai.post('secrets', corps);
       if (r.error) { toast(r.error, 'error'); return null; }
-      await this.charger();
+      const d = await api.get('secrets').catch(() => null);
+      if (d) this.d = d;
+      if (!this.d.secrets.some(s => s.id === this.choisi)) this.choisi = this.d.secrets[0]?.id || null;
+      Saisie.apres(this);
       return r;
-    } finally {
-      this._occupe = false;
-    }
+    }).catch(() => null);
+    return this._file;
   },
 
   async creer() {
@@ -249,6 +254,7 @@ const Secrets = {
     const ep = document.getElementById('sc-ep')?.value;
     const quand = ep ? { ep: +ep, i: +(document.getElementById('sc-scene')?.value || 0) } : 'depart';
     this.ajout = { nom: '', ep: '' };
+    Saisie.vider('sc-nom', 'sc-ep', 'sc-scene');
     this.savoir(nom, quand);
   },
 };
@@ -312,7 +318,7 @@ const Reperes = {
       slot.innerHTML = `<div class="empty-state"><div class="empty-icon">⊷</div><div class="empty-title">Aucun épisode daté</div><div class="empty-sub">Donne une date dans l'histoire aux épisodes (dans leur fiche) : l’app vérifiera les fêtes, les jours de la semaine, les âges et les anniversaires.</div></div>`;
       return;
     }
-    const groupes = [['anachronisme', 'Anachronismes'], ['fete', 'Fêtes et saisons hors de leur moment'], ['jour', 'Jour de la semaine'], ['chevauche', 'Deux épisodes au même moment'], ['age', 'Âges qui ne suivent pas le temps']];
+    const groupes = [['anachronisme', 'Anachronismes'], ['fete', 'Fêtes et météo hors de leur moment'], ['jour', 'Jour de la semaine'], ['chevauche', 'Deux épisodes au même moment'], ['age', 'Âges qui ne suivent pas le temps']];
     const json = v => esc(JSON.stringify(v));
     slot.innerHTML = `
       <div class="ct-grille">
@@ -338,7 +344,7 @@ const Reperes = {
   },
 
   async ecarter(cle, tout = false) {
-    const r = await api.post('calendrier', tout ? { tout: true } : { cle }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
+    const r = await api.essai.post('calendrier', tout ? { tout: true } : { cle }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
     if (r.error) { toast(r.error, 'error'); return; }
     await this.monter(this.slot);
   },

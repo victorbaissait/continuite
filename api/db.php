@@ -1,16 +1,68 @@
 <?php
 // api/db.php — Connexion et initialisation de la base SQLite
 
+/**
+ * Lire une seule ligne (fetch, fetchColumn) laisse la lecture ouverte tant que personne ne la ferme. La base refuse alors
+ * aussitôt (« database is locked »), sans attendre son tour, l'écriture qui suit si un autre enregistrement est passé
+ * entre-temps. Ici, une ligne lue referme la lecture : pour parcourir plusieurs lignes, foreach ou fetchAll.
+ */
+class LectureUneLigne extends PDOStatement {
+    protected function __construct() {}
+
+    public function fetch(int $mode = PDO::FETCH_DEFAULT, int $cursorOrientation = PDO::FETCH_ORI_NEXT, int $cursorOffset = 0): mixed {
+        $ligne = parent::fetch($mode, $cursorOrientation, $cursorOffset);
+        $this->closeCursor();
+        return $ligne;
+    }
+
+    public function fetchColumn(int $column = 0): mixed {
+        $valeur = parent::fetchColumn($column);
+        $this->closeCursor();
+        return $valeur;
+    }
+}
+
 function getDB(): PDO {
     $pdo = new PDO('sqlite:' . DB_PATH);
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+    $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [LectureUneLigne::class]);
     // Plusieurs requêtes arrivent ensemble (l'app de bureau en traite plusieurs à la fois) : on attend son tour
-    $pdo->exec('PRAGMA busy_timeout = 5000');
+    $pdo->exec('PRAGMA busy_timeout = 20000');
     $pdo->exec('PRAGMA foreign_keys = ON');
+    // En WAL, une coupure ne peut pas abîmer la base ; attendre le disque à chaque ligne rendait l'import très lent
+    $pdo->exec('PRAGMA synchronous = NORMAL');
 
     mettreAJourSchema($pdo, DB_PATH);
     return $pdo;
+}
+
+/**
+ * Commence une écriture en plusieurs étapes en prenant tout de suite la main sur la base. Une transaction qui lit d'abord
+ * et n'écrit qu'ensuite échoue aussitôt (« database is locked ») si un autre enregistrement est passé entre-temps.
+ */
+function debuterEcriture(PDO $db): void {
+    $db->beginTransaction();
+    try {
+        $db->exec('UPDATE app_meta SET value = value WHERE key = \'\'');
+    } catch (Throwable $e) {
+        $db->rollBack();
+        throw $e;
+    }
+}
+
+// Tout ou rien : si une étape échoue, rien n'est à moitié enregistré. Dans une écriture déjà commencée, on s'y joint.
+function toutOuRien(PDO $db, callable $faire) {
+    if ($db->inTransaction()) return $faire();
+    debuterEcriture($db);
+    try {
+        $r = $faire();
+        $db->commit();
+        return $r;
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        throw $e;
+    }
 }
 
 // L'empreinte du code qui décrit la base : quand un fichier de l'API change, les migrations repassent une fois
@@ -45,11 +97,253 @@ function mettreAJourSchema(PDO $pdo, string $chemin): void {
         foreach (['ensureEpisodesSchema', 'ensureFriseSchema', 'ensurePersonnageEditorialSchema', 'ensureBibleNotes', 'ensurePromessesNarratives', 'ensureAnalyseNotes', 'ensureStatsTablesBackfilled'] as $f) {
             if (function_exists($f)) $f($pdo);
         }
+        assainirBase($pdo);
         $pdo->exec('CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)');
         $pdo->prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('schema_version', ?)")->execute([versionSchema()]);
     } finally {
         if ($verrou) { flock($verrou, LOCK_UN); fclose($verrou); }
     }
+}
+
+// Une couleur va telle quelle dans la page : jamais de guillemet, de chevron ni d'adresse
+const COULEUR_SURE = '/^[\p{L}\p{N}#(),.% -]{0,60}$/u';
+
+// Un nom seul sur sa ligne, en capitales : « PAUL », « ŒDIPE », « M. DUPONT ». Le même motif est dans assets/js/api.js
+const TITRES_NOM = "(?:(?:LE |LA |L')?(?:MMES|MME|MM|MLLE|MRS|MR|MS|M|DR|PR|ME|STE|ST)\\.\\s*)?";
+const NOM_CAPITALES = TITRES_NOM . "\\p{Lu}[\\p{Lu}\\s'\\-\\d]{0,35}";
+// Un en-tête de scène : « INT. », « EXT. », « INT/EXT. », « I/E. », même numéroté (« 12. INT. », « SÉQ. 12 - INT. »). Le même motif est dans assets/js/api.js
+const NUMERO_SCENE = '(?:(?:S[ÉE]Q(?:UENCE)?|SC[ÈE]NE)\\.?\\s*)?\\d{1,4}[A-Z]?\\s*[.):\\-–—]*\\s*';
+const INT_EXT = '(?:(?:INT|EXT)\\.?\\s*[\\/-]\\s*(?:INT|EXT)(?!\\p{L})\\.?|I\\s*\\/\\s*E(?!\\p{L})\\.?|(?:INT|EXT)(?:\\.|(?=[\\s:–—-]|$)))';
+const EN_TETE = '/^(?:' . NUMERO_SCENE . ')?' . INT_EXT . '/iu';
+// Et devant sa réplique : « PAUL : Bonjour » (repliqueEnLigne)
+const NOM_EN_LIGNE = TITRES_NOM . "\\p{Lu}[\\p{L}\\s'\\-]{0,25}(?:(?<=\\p{L})\\s?\\d{1,2})?";
+
+// Le jour qu'il est chez l'utilisateur. PHP compte en temps universel : après minuit, il en serait encore à la veille
+function aujourdhui(): string {
+    static $jour = null;
+    return $jour ??= (string)(new PDO('sqlite::memory:'))->query("SELECT date('now', 'localtime')")->fetchColumn();
+}
+
+function dateReelle($valeur): ?DateTime {
+    if (!is_string($valeur) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $valeur, $m)) return null;
+    return checkdate((int)$m[2], (int)$m[3], (int)$m[1]) ? new DateTime($valeur) : null;
+}
+
+/**
+ * Une base peut venir de n'importe où (projet reçu, vieille version). SQLite accepte du texte dans une colonne de nombres :
+ * on n'y laisse rien qui puisse devenir du code dans la page, et un script au mauvais encodage redevient lisible.
+ * Ce qui est ordinaire (« 30 environ » dans un âge) n'est pas touché.
+ */
+// Ces colonnes sont des nombres, quel que soit le type annoncé par le fichier reçu : la page les affiche tels quels
+const COLONNES_NOMBRES = ['age', 'arc_partie', 'arc_total', 'avancement', 'duree_estimee_min', 'duree_min', 'mots', 'numero', 'numero_episode', 'ordre', 'position', 'present', 'scene', 'scene_index', 'taille', 'note_generale'];
+
+// Un projet n'a ni déclencheur ni vue : ceux d'un fichier reçu n'ont rien à faire ici, et s'en vont avant toute lecture
+function retirerVues(PDO $pdo): void {
+    foreach ($pdo->query("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')")->fetchAll(PDO::FETCH_ASSOC) as $o) {
+        $pdo->exec("DROP {$o['type']} \"" . str_replace('"', '""', $o['name']) . '"');
+    }
+}
+
+function assainirBase(PDO $pdo): void {
+    $q = fn($n) => '"' . str_replace('"', '""', $n) . '"';
+    // Les signes qui sortiraient d'un champ de la page s'en vont, les mots restent : « vers l'été 1980 » devient « vers l’été 1980 »
+    $sansSignes = fn($col) => "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE($col, '''', '’'), '\"', ''), '<', ''), '>', ''), '&', ''), ';', ''), '`', '')";
+    $aRelire = [];
+    foreach ($pdo->query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")->fetchAll(PDO::FETCH_COLUMN) as $table) {
+        foreach ($pdo->query('PRAGMA table_info(' . $q($table) . ')')->fetchAll(PDO::FETCH_ASSOC) as $c) {
+            $col = $q($c['name']);
+            $nombre = in_array(strtolower($c['name']), COLONNES_NOMBRES, true) || preg_match('/^(nb_|est_)|(^|_)id$/i', $c['name']) || ($table === 'lecteur_episodes' && $c['name'] === 'note');
+            if (preg_match('/^date(_|$)|_date$/i', $c['name'])) {
+                $pdo->exec('UPDATE OR IGNORE ' . $q($table) . " SET $col = " . $sansSignes($col) . " WHERE $col GLOB '*[\"''<>&;`]*'");
+            } elseif (preg_match('/^couleur/i', $c['name'])) {
+                $pdo->exec('UPDATE ' . $q($table) . " SET $col = '#888888' WHERE $col GLOB '*[\"''<>&;:{}/\\`]*'");
+            } elseif (!$nombre && preg_match('/TEXT|CHAR|CLOB/i', (string)$c['type'])) {
+                // Des accents écrits en deux signes : un même nom doit s'écrire partout pareil
+                $lignes = $pdo->query('SELECT rowid, ' . $col . ' FROM ' . $q($table) . " WHERE $col GLOB '*[" . mb_chr(0x300) . '-' . mb_chr(0x36F) . "]*'")->fetchAll(PDO::FETCH_NUM);
+                $entier = $lignes ? $pdo->prepare('UPDATE OR IGNORE ' . $q($table) . " SET $col = ? WHERE rowid = ?") : null;
+                foreach ($lignes as [$id, $t]) {
+                    $n = accentsEntiers((string)$t);
+                    if ($n === (string)$t) continue;
+                    $entier->execute([$n, $id]);
+                    if ($table === 'episodes' && $c['name'] === 'texte_episode') $aRelire[] = (int)$id;
+                }
+            } elseif ($nombre || preg_match('/INT|REAL|NUM|FLOA|DOUB/i', (string)$c['type'])) {
+                $ou = preg_match('/(^|_)id$/i', $c['name']) ? '' : " AND $col GLOB '*[\"''<>&;`]*'";
+                $pdo->exec('UPDATE OR IGNORE ' . $q($table) . " SET $col = " . ($c['name'] === 'age' ? $sansSignes($col) : "CAST($col AS NUMERIC)") . " WHERE typeof($col) IN ('text', 'blob')$ou");
+            }
+        }
+    }
+    $maj = $pdo->prepare('UPDATE episodes SET texte_episode = ? WHERE id = ?');
+    $autre = null;
+    foreach ($pdo->query('SELECT id FROM episodes WHERE texte_episode IS NOT NULL')->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $texte = (string)$pdo->query('SELECT CAST(texte_episode AS BLOB) FROM episodes WHERE id = ' . (int)$id)->fetchColumn();
+        if (mb_check_encoding($texte, 'UTF-8')) continue;
+        $lu = texteLisible($texte);
+        // Un signe abîmé dans un texte sain : une seule lecture possible
+        if (reparerUtf8($texte) === null) {
+            // L'encodage d'origine se devine : l'autre lecture attend dans les Versions, au cas où
+            $seconde = texteLisible($lu === texteLisible(depuisMacRoman($texte)) ? mb_convert_encoding($texte, 'UTF-8', 'Windows-1252') : depuisMacRoman($texte));
+            if ($autre === null) {
+                $pdo->exec("CREATE TABLE IF NOT EXISTS brouillon_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL, texte TEXT NOT NULL, motif TEXT NOT NULL, mots INTEGER NOT NULL, cree_le TEXT NOT NULL DEFAULT (datetime('now', 'localtime')))");
+                $autre = $pdo->prepare('INSERT INTO brouillon_versions (episode_id, texte, motif, mots) VALUES (?, ?, ?, ?)');
+            }
+            $autre->execute([$id, $seconde, 'Même texte, accents lus autrement', preg_match_all('/\p{L}+/u', $seconde)]);
+        }
+        $maj->execute([$lu, $id]);
+        $aRelire[] = (int)$id;
+    }
+    if (!$aRelire) return;
+    // Leurs répliques ont été comptées sur le texte d'avant : à recompter à la prochaine ouverture (relireScripts)
+    $pdo->exec('CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)');
+    $pdo->prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('scripts_a_relire', ?)")->execute([json_encode(array_values(array_unique($aRelire)))]);
+}
+
+// Les scripts réparés par assainirBase sont relus une fois ; tous le sont quand la façon de lire a changé (LECTURE)
+function relireScripts(PDO $db): void {
+    $meta = fn(string $cle) => (string)$db->query('SELECT value FROM app_meta WHERE key = ' . $db->quote($cle))->fetchColumn();
+    $lire = fn() => json_decode($meta('scripts_a_relire'), true);
+    $fini = fn(): bool => !$lire() && (int)$meta('lecture') >= LECTURE;
+    if ($fini()) return;
+    @set_time_limit(180);
+    // Une requête à la fois : les suivantes attendent, puis trouvent le travail fait
+    $verrou = fopen(DB_PATH . '.verrou', 'c');
+    if ($verrou) flock($verrou, LOCK_EX);
+    try {
+        if ($fini()) return;
+        if ((int)$meta('lecture') < LECTURE && $db->query("SELECT 1 FROM episodes WHERE TRIM(COALESCE(texte_episode, '')) <> '' LIMIT 1")->fetchColumn()) {
+            // Des notes et des plans vont changer de scène : le projet d'avant reste dans les sauvegardes
+            try { copieAvantSuppression($db); } catch (Throwable $e) { error_log("Pas de copie avant la relecture : $e"); }
+        }
+        contexteNoms($db);
+        toutOuRien($db, function () use ($db, $lire, $meta) {
+            $texte = $db->prepare('SELECT texte_episode FROM episodes WHERE id = ?');
+            foreach ($lire() ?: [] as $id) {
+                $texte->execute([(int)$id]);
+                $t = (string)$texte->fetchColumn();
+                if (trim($t) === '') continue;
+                // Un script qui ne se relit pas garde ses anciens chiffres : il ne doit pas empêcher d'ouvrir le projet
+                try { enregistrerScriptEpisode($db, (int)$id, $t); }
+                catch (Throwable $e) { if (panneBase($e)) throw $e; error_log("Script $id non relu : $e"); }
+            }
+            $db->exec("DELETE FROM app_meta WHERE key = 'scripts_a_relire'");
+            if ((int)$meta('lecture') < LECTURE) {
+                adopterLecture($db);
+                $db->prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('lecture', ?)")->execute([LECTURE]);
+            }
+        });
+    } finally {
+        if ($verrou) { flock($verrou, LOCK_UN); fclose($verrou); }
+    }
+}
+
+// La façon de lire un script a changé : à augmenter quand analyserTexte() ou lireLignesEpisode() comptent autrement
+const LECTURE = 2;
+
+// Le dernier jet : « Terminé » dans la fiche d'un épisode, « Final » dans les projets où l'édition groupée l'a noté ainsi
+const JETS_FINIS = ['Terminé', 'Final'];
+
+/**
+ * Une seule fois par projet : « INT/EXT. VOITURE », « 12. INT. SALON » n'ouvraient pas de scène avant la version 0.1.2, et une scène
+ * où seul « M. DUPONT » parle ne comptait pas. Tous les scripts sont relus ; là où les scènes ne sont plus les mêmes, leurs plans,
+ * notes, intrigues et secrets passent au nouveau rang de leur scène.
+ */
+function adopterLecture(PDO $db): void {
+    // Les scènes du storyboard, celles que compte l'analyse et, dans une série (où une scène muette n'y est pas), celles où quelqu'un parle
+    $scenes = function (string $t, bool $ancienne): array {
+        ancienneLecture($ancienne);
+        try {
+            $s = scenesStoryboard($t);
+            $parlees = PROJET_TYPE === 'serie' ? array_filter($s, fn($x) => array_filter(array_column($x['lignes'], 'qui'), fn($q) => $q !== null)) : [];
+            return [array_column($s, 'slug', 'i'), array_column($parlees, 'i'), array_column(analyserTexte($t)['scenes'], 'slugline')];
+        } finally { ancienneLecture(false); }
+    };
+    foreach ($db->query("SELECT id FROM episodes WHERE TRIM(COALESCE(texte_episode, '')) <> ''")->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $avant = (string)$db->query('SELECT texte_episode FROM episodes WHERE id = ' . (int)$id)->fetchColumn();
+        // Un script reçu avant avec des fins de ligne ou des signes invisibles d'un autre logiciel est repris au passage
+        $t = preg_match(SIGNES_ETRANGERS, $avant) ? texteLisible($avant) : $avant;
+        try {
+            suiviSuspendu(true);
+            garderScriptEpisode($db, (int)$id, $t, analyserTexte($t));
+            suiviSuspendu(false);
+            if ($scenes($avant, true) !== $scenes($t, false)) suivreScenes($db, [(int)$id => $avant], [(int)$id => $t], true);
+        } catch (Throwable $e) {
+            if (panneBase($e)) throw $e;
+            error_log("Script $id non relu : $e");
+        } finally {
+            suiviSuspendu(false);
+        }
+    }
+    // Un brouillon collé depuis Pages : plusieurs lignes à l'écran, une seule pour l'app
+    ensureAnalyseNotes($db);
+    $maj = $db->prepare('UPDATE analyse_notes SET valeur = ? WHERE cle = ?');
+    foreach ($db->query("SELECT cle, valeur FROM analyse_notes WHERE cle GLOB 'brouillon:*'")->fetchAll(PDO::FETCH_ASSOC) as $n) {
+        if (preg_match(SIGNES_ETRANGERS, (string)$n['valeur'])) $maj->execute([texteLisible((string)$n['valeur']), $n['cle']]);
+    }
+}
+
+/**
+ * Un accent peut s'écrire en un signe (« é ») ou en deux (« e » suivi de l'accent), comme dans un texte copié d'un PDF ou un nom de
+ * fichier du Mac. À l'écran c'est pareil, mais « ANDRÉ » ne serait plus reconnu : l'app garde toujours la forme en un signe.
+ */
+function accentsEntiers(string $t): string {
+    if (!preg_match('/\xCC[\x80-\xBF]|\xCD[\x80-\xAF]/', $t)) return $t;
+    static $table = null;
+    if ($table === null) {
+        $table = [];
+        foreach ([
+            0x300 => ['AEIOUNWYaeiounwy', 'ÀÈÌÒÙǸẀỲàèìòùǹẁỳ'], 0x301 => ['AEIOUYCLNRSZaeiouyclnrsz', 'ÁÉÍÓÚÝĆĹŃŔŚŹáéíóúýćĺńŕśź'],
+            0x302 => ['AEIOUCGHJSWYaeioucghjswy', 'ÂÊÎÔÛĈĜĤĴŜŴŶâêîôûĉĝĥĵŝŵŷ'], 0x303 => ['ANOIUanoiu', 'ÃÑÕĨŨãñõĩũ'],
+            0x304 => ['AEIOUaeiou', 'ĀĒĪŌŪāēīōū'], 0x306 => ['AGUagu', 'ĂĞŬăğŭ'], 0x307 => ['CEGIZcegz', 'ĊĖĠİŻċėġż'],
+            0x308 => ['AEIOUYaeiouy', 'ÄËÏÖÜŸäëïöüÿ'], 0x30A => ['AUau', 'ÅŮåů'], 0x30B => ['OUou', 'ŐŰőű'],
+            0x30C => ['CDENRSTZcdenrstz', 'ČĎĚŇŘŠŤŽčďěňřšťž'], 0x327 => ['CGKLNRSTcgklnrst', 'ÇĢĶĻŅŖŞŢçģķļņŗşţ'], 0x328 => ['AEIUaeiu', 'ĄĘĮŲąęįų'],
+        ] as $signe => [$lettres, $entieres]) {
+            foreach (mb_str_split($entieres) as $i => $e) $table[$lettres[$i] . mb_chr($signe)] = $e;
+        }
+    }
+    return preg_replace_callback('/[A-Za-z](?:\xCC[\x80-\xBF]|\xCD[\x80-\xAF])/', fn($m) => $table[$m[0]] ?? $m[0], $t) ?? $t;
+}
+
+// Ce que texteLisible retire ou remplace dans un texte en UTF-8, hors fins de ligne de Windows : utile pour ne reprendre que les scripts concernés
+const SIGNES_ETRANGERS = '/[\x00\x0B\x0C]|\xC2[\x80-\x9F\xAD]|\xE2\x80[\x8B\xA8\xA9]|\xE2\x81[\xA0\xA3]|\xEF\xAC[\x80-\x86]|\xEF\xBB\xBF/';
+
+/**
+ * Un texte venu d'ailleurs, tel que l'app le garde. Toujours en UTF-8 : un seul octet de travers rendrait l'épisode et l'analyse illisibles.
+ * Une seule façon d'aller à la ligne (Windows, vieux Mac, Maj+Entrée dans Pages, saut de page d'un PDF converti) : sinon un script semble changé, ou tient sur une ligne.
+ * Sans signe invisible (césure, espace nul) ni lettres collées (« ﬁ ») : ils couperaient un mot ou un nom en deux. Même règle que textePropre dans assets/js/api.js
+ */
+function texteLisible(string $texte): string {
+    if (str_starts_with($texte, "\xFF\xFE") || str_starts_with($texte, "\xFE\xFF")) $texte = mb_convert_encoding(substr($texte, 2), 'UTF-8', $texte[0] === "\xFF" ? 'UTF-16LE' : 'UTF-16BE');
+    elseif (!mb_check_encoding($texte, 'UTF-8')) $texte = reparerUtf8($texte) ?? depuisAncienEncodage($texte);
+    $texte = str_replace(["\0", "\u{AD}", "\u{200B}", "\u{2060}", "\u{2063}", "\u{FEFF}"], '', $texte);
+    $texte = str_replace(["\r\n", "\r", "\v", "\u{2028}", "\u{2029}", "\n\f", "\f\n", "\f"], "\n", $texte);
+    $texte = str_replace(['ﬀ', 'ﬁ', 'ﬂ', 'ﬃ', 'ﬄ', 'ﬅ', 'ﬆ'], ['ff', 'fi', 'fl', 'ffi', 'ffl', 'st', 'st'], $texte);
+    // « ’ » ou « … » de Windows recopiés sans conversion : des signes qui ne s'affichent pas
+    $texte = preg_replace_callback('/\xC2([\x80-\x9F])/', fn($m) => str_contains("\x81\x8D\x8F\x90\x9D", $m[1]) ? '' : mb_convert_encoding($m[1], 'UTF-8', 'Windows-1252'), $texte) ?? $texte;
+    return accentsEntiers($texte);
+}
+
+// Un fichier coupé au milieu d'un signe, un octet étranger collé dedans : le reste est de l'UTF-8, et n'a pas à en souffrir
+function reparerUtf8(string $o): ?string {
+    $signe = '[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}';
+    $bons = preg_match_all("/$signe/", $o);
+    if ($bons <= preg_match_all('/[\x80-\xFF]/', (string)preg_replace("/$signe/", '', $o))) return null;
+    // Le dernier signe, s'il est coupé, est perdu ; un octet isolé se lit comme du Windows
+    $o = preg_replace('/(?:[\xC2-\xDF]|[\xE0-\xEF][\x80-\xBF]?|[\xF0-\xF4][\x80-\xBF]{0,2})$/D', '', $o);
+    return preg_replace_callback("/($signe)|[\x80-\xFF]/", fn($m) => isset($m[1]) ? $m[0] : mb_convert_encoding($m[0], 'UTF-8', 'Windows-1252'), $o);
+}
+
+// Windows-1252 le plus souvent ; les vieux logiciels Mac écrivaient en MacRoman, où « é » est un autre octet
+function depuisAncienEncodage(string $o): string {
+    // Des octets que Windows n'emploie pas, ou qui n'auraient pas de sens à cette place (« Ž » au milieu de minuscules)
+    $mac = preg_match_all('/[\x81\x88\x8D\x8F\x90\x9D]|[\x8A\x8E\x9F\xD5](?=[a-z])|(?<=[a-z])[\x8A\x8E\x9F]|\x83(?=[A-Z])|(?<=[A-Z])\x83/', $o);
+    $win = preg_match_all('/[\xE9\xE8\xE0\xEA\xF9\xE7\xF4\xFB\xEE\xE2\x92]/', $o);
+    return $mac > $win ? depuisMacRoman($o) : mb_convert_encoding($o, 'UTF-8', 'Windows-1252');
+}
+
+function depuisMacRoman(string $o): string {
+    static $table = null;
+    $table ??= mb_str_split("ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…\u{00A0}ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\u{F8FF}ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ");
+    return preg_replace_callback('/[\x80-\xFF]/', fn($m) => $table[ord($m[0]) - 128] ?? '', $o);
 }
 
 function migrateSchema(PDO $pdo): void {
@@ -74,6 +368,8 @@ function migrateSchema(PDO $pdo): void {
     if (!in_array('est_recurrent', $colsP)) $pdo->exec("ALTER TABLE personnages ADD COLUMN est_recurrent INTEGER DEFAULT 0");
 
     ensureStatsTables($pdo);
+    // Les groupes de trois à huit personnages n'ont jamais été lus : ils pouvaient peser plus que tout le reste
+    $pdo->exec('DELETE FROM episode_stat_copresences WHERE taille > 2');
     ensureLecteursTables($pdo);
     ensureNomsRegles($pdo);
     ensureAnalyseNotes($pdo);

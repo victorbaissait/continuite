@@ -28,6 +28,26 @@ const Projets = {
     return this.liste.find(p => p.slug === PROJET);
   },
 
+  // Le projet ouvert ne se lit pas (fichier abîmé, dossier protégé) : la raison, et de quoi continuer
+  rendrePanne() {
+    const p = this.actuel();
+    const autres = this.liste.filter(x => !x.panne);
+    document.querySelectorAll('.nav-btn').forEach(b => { b.disabled = true; b.classList.remove('active'); });
+    document.getElementById('content').innerHTML = `
+      <section class="an-carte" role="alert" style="max-width: 860px; margin: 32px auto">
+        <h2 class="an-titre">« ${esc(p.nom)} » ne s'ouvre pas</h2>
+        <p>${esc(p.panne)}</p>
+        <div class="an-ligne">
+          <button type="button" class="btn btn-primary btn-sm" onclick="location.reload()">Réessayer</button>
+          ${autres.map(x => `<button type="button" class="btn btn-ghost btn-sm" onclick="Projets.changer('${esc(x.slug)}')">Ouvrir « ${esc(x.nom)} »</button>`).join('')}
+        </div>
+        <p class="an-note">Pour reprendre une sauvegarde, dépose son fichier .continuite ci-dessous, puis choisis « Remplacer » : la version abîmée part dans la corbeille des projets, elle n'est pas effacée.</p>
+        <div id="portable-panel"></div>
+      </section>`;
+    Portable.mode = 'remplacer';
+    return Portable.rendrePanel();
+  },
+
   // Chaque projet se décrit avec ses propres mots, même ouvert depuis un autre
   _resume(p) {
     const [unite, texte] = { roman: ['chapitre', 'texte'], film: ['acte', 'scénario'], bd: ['planche', 'scénario'], theatre: ['scène', 'texte'], pub: ['spot', 'script'], jeu: ['lieu', 'script'] }[p.type] || ['épisode', 'script'];
@@ -40,6 +60,7 @@ const Projets = {
       film: p.forme === 'court' ? 'Court métrage' : 'Long métrage',
       bd: `${p.livres === 'plusieurs' ? 'Série de BD' : 'BD'} ${BD_FORMATS_NOMS[p.format] || ''}`.trim(),
     }[p.type] || 'Série TV';
+    if (p.panne) return `${genre} · ne s'ouvre pas`;
     if (!p.episodes) return `${genre} · 0 ${unite}`;
     return `${genre} · ${p.episodes} ${unite === 'lieu' && p.episodes > 1 ? 'lieux' : unite + (p.episodes > 1 ? 's' : '')} · ${p.scripts} ${texte}${p.scripts > 1 ? 's' : ''}${p.storyboard ? ' · storyboard' : ''}`;
   },
@@ -77,7 +98,7 @@ const Projets = {
   async gerer() {
     this.fermerMenu();
     switchTab('settings');
-    localStorage.setItem(cleProjet(TAB_STORAGE_KEY), 'settings');
+    retenir(cleProjet(TAB_STORAGE_KEY), 'settings');
     await initTab('settings');
     document.getElementById('projets-panel')?.scrollIntoView({ block: 'start' });
     document.getElementById('projet-nom')?.focus();
@@ -85,7 +106,7 @@ const Projets = {
 
   // Le texte en attente part d'abord dans le projet ouvert, puis la page repart sur le nouveau
   async changer(slug) {
-    if (typeof Ecriture !== 'undefined') await Ecriture.viderNotes();
+    if (!await peutPartir()) return;
     try {
       if (slug) localStorage.setItem('lemenu_projet', slug);
       else localStorage.removeItem('lemenu_projet');
@@ -99,6 +120,15 @@ const Projets = {
     this.corbeille = await api.get('projets/corbeille');
     this.modelesPerso = await api.get('projets/modeles').catch(() => []);
     if (!Array.isArray(this.modelesPerso)) this.modelesPerso = [];
+    if (!panel.isConnected) return;
+    Saisie.garder(() => this._dessinerPanel(panel));
+    // Les choix repris par le redessin (« Roman ») remettent leurs options et leurs modèles
+    this.choisirType();
+  },
+
+  _dessinerPanel(panel) {
+    // Un nouveau projet commencé reste en place quand la liste change au-dessus de lui
+    const commence = panel.querySelector('#projet-nom')?.value.trim() ? panel.querySelector('.projets-formulaire') : null;
     panel.innerHTML = `
       <div class="projets-config">
         <div class="projets-colonne">
@@ -190,7 +220,7 @@ const Projets = {
         }[Roman.type]} Ce qui a déjà un texte n'est jamais écrasé.</p>
         <div class="an-ligne">
           <input id="import-fichiers" type="file" multiple aria-label="Choisir les fichiers" onchange="Projets.choisirManuscrit(this.files)">
-          <label class="an-label" for="import-saison">Premier ${Roman.haut.s}</label><input id="import-saison" class="an-nombre" type="number" min="1" value="1" onchange="Projets.numeroterManuscrit()">
+          <label class="an-label" for="import-saison">Première saison</label><input id="import-saison" class="an-nombre" type="number" min="1" value="1" onchange="Projets.numeroterManuscrit()">
         </div>` : Roman.actif || Roman.bd ? `
         <p class="an-label">Importer ${Roman.bd ? 'le scénario' : 'le manuscrit'} dans ${esc(this.actuel()?.nom || '')}</p>
         <p class="an-note vo-brut">Formats : Word, LibreOffice, ePub, RTF, PDF, HTML, Markdown, texte, Fountain, et Scrivener compressé en .zip. Pages et Google Docs : exporte d'abord en Word. Un autre format : l'app regarde ce que contient le fichier et en tire le texte, à vérifier dans l'aperçu.</p>
@@ -199,14 +229,14 @@ const Projets = {
           : `Un titre « Chapitre 3 » ou un titre de niveau 1 ou 2 ouvre un chapitre${Roman.plusieurs ? ', « Livre 2 » ou « Tome 2 » ouvre un livre' : ''}. Une ligne *** coupe une scène. Un fichier sans titre devient un chapitre. Un chapitre qui a déjà un texte n'est jamais écrasé.`}</p>
         <div class="an-ligne">
           <input id="import-fichiers" type="file" multiple aria-label="Choisir le manuscrit" onchange="Projets.choisirManuscrit(this.files)">
-          ${Roman.plusieurs ? `<label class="an-label" for="import-saison">Premier ${Roman.bd ? 'album' : 'livre'}</label><input id="import-saison" class="an-nombre" type="number" min="1" value="1" onchange="Projets.numeroterManuscrit()">` : ''}
+          ${Roman.plusieurs ? `<label class="an-label" for="import-saison">Première saison</label><input id="import-saison" class="an-nombre" type="number" min="1" value="1" onchange="Projets.numeroterManuscrit()">` : ''}
         </div>` : `
         <p class="an-label">Importer des scripts dans ${esc(this.actuel()?.nom || '')}</p>
-        <p class="an-note">Formats : .txt, .fountain, .md, .pdf, Final Draft, Montage, Celtx, Word, LibreOffice, RTF et HTML ; un autre format, l'app y cherche le texte. Un nom comme S2E05, 2x05 ou « Saison 2 épisode 5 » place le script tout seul. Un épisode qui a déjà un script n'est jamais écrasé.</p>
+        <p class="an-note">Formats : .txt, .fountain, .md, .pdf, Final Draft, Montage, Celtx, Word, LibreOffice, RTF et HTML ; un autre format, l'app y cherche le texte. Un nom comme <span class="vo-brut">S2E05</span>, 2x05 ou « Saison 2 épisode 5 » place le script tout seul. Un épisode qui a déjà un script n'est jamais écrasé.</p>
         <div class="an-ligne">
           <input id="import-fichiers" type="file" multiple aria-label="Choisir les scripts" onchange="Projets.choisirFichiers(this.files)">
           <label class="btn btn-secondary btn-sm ct-fichier">Choisir un dossier<input type="file" webkitdirectory multiple aria-label="Choisir le dossier de la série" onchange="Projets.choisirDossier(this.files); this.value = ''"></label>
-          <label class="an-label" for="import-saison">Saison si le nom ne la donne pas</label>
+          <label class="an-label" for="import-saison">Saison, quand le nom ne dit rien</label>
           <input id="import-saison" class="an-nombre" type="number" min="1" value="1" onchange="Projets.renumeroter()">
         </div>`}
         <div id="import-apercu"></div>
@@ -214,14 +244,30 @@ const Projets = {
         <div id="import-roles"></div>
       </div>
     `;
-    this._typeParDefaut();
+    if (commence) this._reprendreFormulaire(panel, commence);
+    else this._typeParDefaut();
     if (Roman.actif || Roman.bd || Roman.genre) this._rendreManuscrit();
-    else if (!Roman.film) this._rendreApercu();
+    else if (Roman.film) this.apercuScenario();
+    else this._rendreApercu();
     this._rendreNoms();
   },
 
+  // Le formulaire commencé, avec les projets et les modèles d'aujourd'hui
+  _reprendreFormulaire(panel, commence) {
+    const neuf = panel.querySelector('.projets-formulaire');
+    const depart = commence.querySelector('#projet-depart'), choix = depart.value;
+    depart.innerHTML = neuf.querySelector('#projet-depart').innerHTML;
+    if ([...depart.options].some(o => o.value === choix)) depart.value = choix;
+    const modele = commence.querySelector('input[name="projet-modele"]:checked')?.value;
+    neuf.replaceWith(commence);
+    delete commence.querySelector('#projet-modele').dataset.type;
+    this.choisirType();
+    const garde = [...commence.querySelectorAll('input[name="projet-modele"]')].find(r => r.value === modele);
+    if (garde) garde.checked = true;
+  },
+
   async restaurer(dossier) {
-    const res = await api.post('projets/restaurer', { dossier });
+    const res = await api.essai.post('projets/restaurer', { dossier });
     if (res.error) { toast(res.error, 'error'); return; }
     toast('Projet restauré', 'success');
     await this._rafraichir();
@@ -230,8 +276,8 @@ const Projets = {
   // ─── Import de scripts ───────────────────────────────────────────────────
 
   _lireNomFichier(nom) {
-    const base = nom.replace(/\.[^.]+$/, '');
-    const motifs = [/S(\d{1,2})\s*[-_ ]?\s*[EX]\s*(\d{1,3})/i, /(?<!\d)(\d{1,2})x(\d{1,3})(?!\d)/i, /saison\s*(\d{1,2}).*?[ée]p(?:isode)?\s*(\d{1,3})/i];
+    const base = nom.normalize('NFC').replace(/\.[^.]+$/, '');
+    const motifs = [/S(\d{1,2})\s*[-_ ]?\s*[EX]\s*(\d{1,3})/i, /(?<!\d)(\d{1,2})x(\d{1,3})(?!\d)/i, /(?:saison|partie|volume)\s*(\d{1,2}).*?(?:[ée]p(?:isode)?|chapitre)\s*(\d{1,3})/i];
     for (const motif of motifs) {
       const m = base.match(motif);
       if (m) return { saison: Number(m[1]), numero: Number(m[2]), titre: base.replace(m[0], '').replace(/^[\s_.-]+|[\s_.-]+$/g, '').replace(/_/g, ' ') };
@@ -239,19 +285,21 @@ const Projets = {
     return { saison: 0, numero: 0, titre: base.replace(/_/g, ' ') };
   },
 
-  // Le texte brut et le PDF se lisent ici ; Word, ePub, RTF et les autres passent par le serveur
+  // Le texte en UTF-8 et le PDF se lisent ici ; Word, ePub, RTF, les autres formats et les autres encodages (Windows, vieux Mac, « Unicode » du Bloc-notes) passent par le serveur
   async _lireTexte(fichier, garderTitres = false) {
-    const octets = await fichier.arrayBuffer();
+    let octets;
+    try { octets = await fichier.arrayBuffer(); }
+    catch (e) { throw new Error('Ce fichier ne peut pas être lu. Si c\'est un dossier, passe par l\'import d\'un dossier.'); }
     if (/\.pdf$/i.test(fichier.name)) return this._lirePdf(octets);
-    // Un fichier sans extension ou d'un format inconnu passe par le serveur, qui regarde son contenu
-    if (ROMAN_FORMATS_TEXTE.test(fichier.name)) {
-      try { return new TextDecoder('utf-8', { fatal: true }).decode(octets); }
-      catch (e) { return new TextDecoder('windows-1252').decode(octets); }
+    // Un fichier sans extension ou d'un format inconnu passe aussi par le serveur, qui regarde son contenu
+    const brut = ROMAN_FORMATS_TEXTE.test(fichier.name);
+    if (brut) {
+      try { return textePropre(new TextDecoder('utf-8', { fatal: true }).decode(octets)); } catch (e) { /* pas de l'UTF-8 */ }
     }
     let binaire = '';
     const vue = new Uint8Array(octets);
     for (let i = 0; i < vue.length; i += 0x8000) binaire += String.fromCharCode(...vue.subarray(i, i + 0x8000));
-    const res = await api.post('ecriture_extraire', { nom: fichier.name, donnees: btoa(binaire) });
+    const res = await api.essai.post('ecriture_extraire', { nom: fichier.name, donnees: btoa(binaire) });
     if (res.error) throw new Error(res.error);
     // Les rôles d'un fichier Montage, et leurs notes, sont gardés pour les proposer aux fiches personnages
     if (Array.isArray(res.roles)) for (const r of res.roles) {
@@ -259,26 +307,220 @@ const Projets = {
       const avant = this.rolesTrouves.get(cle);
       if (!avant || String(r.notes).length > String(avant.notes).length) this.rolesTrouves.set(cle, { nom: r.nom, notes: r.notes || '' });
     }
-    return garderTitres ? res.texte : res.texte.replace(/^#{1,6}\s+/gm, '');
+    return garderTitres || brut ? res.texte : res.texte.replace(/^#{1,6}\s+/gm, '');
   },
 
   async _lirePdf(octets) {
     const pdfjsLib = window['pdfjs-dist/build/pdf'];
     pdfjsLib.GlobalWorkerOptions.workerSrc = 'assets/vendor/pdfjs/pdf.worker.min.js';
-    const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(octets) }).promise;
-    const lignes = [];
+    let pdf;
+    try { pdf = await pdfjsLib.getDocument({ data: new Uint8Array(octets) }).promise; }
+    catch (e) { throw new Error(e?.name === 'PasswordException' ? 'Ce PDF est protégé par un mot de passe : enlève-le, puis réessaie.' : 'Ce PDF est abîmé ou illisible.'); }
+    const pages = [];
     for (let p = 1; p <= pdf.numPages; p++) {
-      const contenu = await (await pdf.getPage(p)).getTextContent();
-      const parY = new Map();
-      contenu.items.filter(i => i.str.trim()).forEach(i => {
-        const y = Math.round(i.transform[5]);
-        parY.set(y, [...(parY.get(y) || []), i]);
-      });
-      [...parY.keys()].sort((a, b) => b - a).forEach(y => {
-        lignes.push(parY.get(y).sort((a, b) => a.transform[4] - b.transform[4]).map(i => i.str).join(' ').trim());
-      });
+      const page = await pdf.getPage(p);
+      const vue = page.getViewport({ scale: 1 });
+      const poses = (await page.getTextContent()).items.filter(i => i.str).map(i => ({ i, m: pdfjsLib.Util.transform(vue.transform, i.transform) }));
+      // Un texte de travers est un filigrane
+      pages.push({ haut: vue.height, mots: poses.filter(({ m }) => Math.abs(m[1]) < 0.01).map(({ i, m }) => ({ t: i.str, x: m[4], y: vue.height - m[5], l: i.width, h: Math.hypot(m[2], m[3]) || 12 })) });
     }
-    return lignes.join('\n');
+    const texte = textePropre(this._pdfEnTexte(pages)).trim();
+    if (!texte) throw new Error('Aucun texte dans ce PDF : ce sont sans doute des pages scannées.');
+    return texte;
+  },
+
+  // Un PDF pose ses mots un à un sur la page, sans dire où finit un paragraphe : leur place le dit. Un écart plus grand que l'interligne est une ligne vide,
+  // une ligne pleine (le mot suivant n'y tenait pas) continue dessous
+  _pdfEnTexte(pages) {
+    // La plus petite des valeurs qui reviennent
+    const courante = valeurs => {
+      const n = new Map();
+      valeurs.forEach(v => n.set(v, (n.get(v) || 0) + 1));
+      return Math.min(...[...n].filter(([, k]) => k >= valeurs.length / 10).map(([v]) => v));
+    };
+    const ecart = (a, b) => Math.round(a.y - b.y);
+    const lues = this._pdfLignes(pages);
+    const interligne = courante(lues.flatMap(l => l.slice(1).map((x, i) => ecart(l[i], x))));
+    const corps = this._pdfSansBords(lues, interligne);
+    // Un livre décale une page sur deux, du côté de la reliure
+    const [paire, impaire] = [0, 1].map(k => courante(corps.filter((_, p) => p % 2 === k).flat().map(l => Math.round(l.x))));
+    const reliure = impaire - paire;
+    if (Math.abs(reliure) > 2 && Math.abs(reliure) < 45) corps.forEach((l, p) => p % 2 && l.forEach(x => { x.x -= reliure; x.fin -= reliure; }));
+    // Une réplique coupée par la page : « (SUITE) » en bas, puis « PAUL (SUITE) » en haut de la suivante
+    const coupure = /\((?:MORE|SUITE|PLUS|À SUIVRE|CONT(?:INUED|['’]D|\.)?)\)$/i;
+    corps.forEach((l, p) => {
+      const [bas, haut] = [l[l.length - 1], corps[p + 1]?.[0]];
+      if (l.length < 2 || !haut || bas.t.search(coupure) !== 0) return;
+      l.pop();
+      if (nomSeul(haut.t) && coupure.test(haut.t) && corps[p + 1].length > 1) { corps[p + 1].shift(); l[l.length - 1].coupee = true; }
+    });
+
+    corps.forEach(l => l.forEach((x, i) => { x.haut = !i; x.ecart = i ? ecart(l[i - 1], x) : 0; }));
+    const lignes = corps.flat();
+    const colonnes = new Map();
+    const colonne = l => Math.round(l.x / 4);
+    lignes.forEach(l => {
+      if (!colonnes.has(colonne(l))) colonnes.set(colonne(l), { fins: [], ecarts: [] });
+      colonnes.get(colonne(l)).fins.push(l.fin);
+    });
+    // Le bord droit de la colonne, sans la rare ligne qui le dépasse
+    colonnes.forEach((c, k) => {
+      const fins = [-1, 0, 1].flatMap(d => colonnes.get(k + d)?.fins || []).sort((a, b) => b - a);
+      c.bord = fins.length > 3 ? fins[Math.floor(fins.length / 50)] : Infinity;
+    });
+    const pleine = (a, b) => a.fin + (b.t.split(' ')[0].length + 1) * 1.3 * (a.fin - a.x) / a.t.length > colonnes.get(colonne(a)).bord;
+    const alignees = (a, b) => Math.abs(a.x - b.x) < 3;
+    // Une sitcom met ses répliques à double interligne, et pas ses actions : chaque colonne a le sien
+    lignes.forEach((x, i) => { if (!x.haut && alignees(lignes[i - 1], x) && pleine(lignes[i - 1], x)) colonnes.get(colonne(x)).ecarts.push(x.ecart); });
+    colonnes.forEach(c => { c.pas = c.ecarts.length > Math.max(2, c.fins.length / 5) ? courante(c.ecarts) : interligne; });
+    const large = Math.max(interligne, ...[...colonnes.values()].map(c => c.pas));
+    const pas = l => colonnes.get(colonne(l)).pas;
+    // En haut d'une page, l'écart ne dit rien
+    lignes.forEach((x, i) => { x.pres = x.haut || x.ecart <= 1.3 * Math.max(pas(lignes[i - 1]), pas(x)); });
+    // Les paragraphes d'un roman commencent en retrait, après une ligne qui n'est pas pleine ; dans une pièce au retrait suspendu, ce sont les lignes suivantes
+    const retrait = (a, b) => b.x - a.x > b.h * 0.8 && b.x - a.x < b.h * 3.5 && !b.t.startsWith('(');
+    const alinea = lignes.reduce((n, x, i) => n + (!x.haut && x.pres && retrait(lignes[i - 1], x) ? (pleine(lignes[i - 1], x) ? -1 : 1) : 0), 0) > 0;
+    const enRetrait = l => alinea && [...colonnes].some(([c, { fins }]) => fins.length > 3 && retrait({ x: c * 4 }, l));
+    lignes.forEach((x, i) => {
+      const avant = lignes[i - 1];
+      x.titre = EN_TETE.test(x.t) || (i > 0 && (Math.abs(x.h - avant.h) > 1 || (/[.!?…»”]$/.test(avant.t) && (this._pdfTitre(x.t) || !!nomSeul(x.t)))));
+    });
+    // Des vers, une chanson : la plupart des lignes ne sont pas pleines, ou chacune commence par une capitale, ou elles sont centrées. L'auteur a voulu ses retours à la ligne
+    const puce = /^(?:[—–•▪*-]\s|\d{1,3}[.)]\s|\()/;
+    const rare = l => colonnes.get(colonne(l)).fins.length < lignes.length / 10;
+    const centrees = (a, b) => Math.abs(a.x + a.fin - b.x - b.fin) < 6 && rare(a) && rare(b) && !nomSeul(a.t) && !/^\(.*\)$/.test(a.t);
+    const suites = tient => lignes.reduce((r, x, i) => { if (i && x.pres && !x.titre && !puce.test(x.t) && !this._pdfTitre(lignes[i - 1].t) && tient(lignes[i - 1], x)) r[r.length - 1].push(x); else r.push([x]); return r; }, []);
+    suites(alignees).filter(s => {
+      const pleines = s.filter((x, i) => s[i + 1] && pleine(x, s[i + 1])).length;
+      const capitales = s.slice(1).every(x => /^\P{L}*\p{Lu}/u.test(x.t));
+      return s.length > 2 && !enRetrait(s[0]) && (pleines < (s.length - 1) / (capitales ? 1 : 2) || (capitales && s.length > 3));
+    }).concat(suites(centrees).filter(s => s.filter((x, i) => i && !alignees(s[i - 1], x)).length > 1)).flat().forEach(x => { x.vers = true; });
+
+    const connus = new Set(lignes.map(l => l.t).join(' ').toLowerCase().match(/[\p{L}\d'’]+(?:-[\p{L}\d'’]+)*/gu));
+    // « entre-/pôt » se recolle ; « dit-/elle », « Jean-/Luc », « peut-/être », « c'est-à-/dire » gardent leur trait d'union
+    const recoller = (a, b) => {
+      const [debut, suite] = [a.match(/[\p{L}\d'’-]+-$/u)?.[0].toLowerCase(), b.match(/^[\p{L}\d'’]+/u)?.[0]];
+      if (!debut || !suite) return `${a} ${b}`;
+      const compose = connus.has(debut + suite.toLowerCase()) || (!connus.has(debut.slice(0, -1) + suite.toLowerCase())
+        && (/^(?:\p{Lu}|\d|(?:je|tu|ils?|elles?|on|nous|vous|ce|t|y|en|là|ci|mêmes?|moi|toi|lui)$)/u.test(suite)
+          || /(?:^|-)(?:peut|après|avant|là|grand|petit|demi|quelques|rendez|week|arc|dix|vingt|trente|quarante|cinquante|soixante|quatre)-$|-(?:à|au|de|du|en|et|la|le|les|sous|sur)-$/.test(debut)));
+      return (compose ? a : a.slice(0, -1)) + b;
+    };
+    const texte = [];
+    let debut = true;
+    lignes.forEach((x, i) => {
+      const [avant, dernier] = [lignes[i - 1], texte[texte.length - 1]];
+      if (!avant) { texte.push(x.t); return; }
+      const cote = Math.abs(x.x - avant.x);
+      // « PAUL », « (bas) » : la réplique vient dessous, même sur la page d'après
+      const annonce = !this._pdfTitre(dernier) && (nomSeul(dernier) || (/^\(.*\)$/.test(dernier) && texte[texte.length - 2]));
+      const proche = x.pres || (annonce && x.t.startsWith('(') && x.ecart <= 1.3 * large);
+      const vers = avant.vers && x.vers && !x.titre;
+      // Même colonne ; ou, après la première ligne d'un paragraphe, son retrait. « (en regardant » continue jusqu'à la parenthèse fermée
+      if (proche && (avant.coupee || /^\([^)]*$/.test(dernier) || (!annonce && !x.titre && !vers && !(x.haut && EN_TETE.test(dernier)) && pleine(avant, x)
+        && (cote < 3 ? !enRetrait(x) : debut && cote < x.h * 3.5) && !puce.test(x.t)))) {
+        texte[texte.length - 1] = recoller(dernier, x.t);
+        debut = false;
+        return;
+      }
+      // Une autre colonne est un autre paragraphe, sauf la réplique sous son nom et des lignes centrées
+      const colle = proche && (!x.haut || vers || (annonce && !nomSeul(x.t))) && (cote < 3 ? !enRetrait(x) : annonce || vers || x.t.startsWith('('));
+      if (!colle) texte.push('');
+      texte.push(x.t);
+      debut = true;
+    });
+    return texte.join('\n');
+  },
+
+  // « Chapitre 3 », « SCÈNE 2 », « CASE 4 » ; « Page 3 » n'est un titre que dans une BD
+  _pdfTitre: t => !!Roman._titre(t) || (Object.values(OUVRE_UNITE).some(o => o.test(t)) && (Roman.bd || !/^p/i.test(t) || /^pl/i.test(t))),
+
+  _pdfLignes(pages) {
+    const tailles = new Map();
+    pages.forEach(({ mots }) => mots.forEach(m => tailles.set(m.h, (tailles.get(m.h) || 0) + m.t.length)));
+    const taille = [...tailles].sort((a, b) => b[1] - a[1])[0]?.[0];
+    return pages.map(({ haut, mots }) => {
+      // Une lettrine est posée sur la deuxième ou la troisième ligne, et commence la première
+      const lettrines = [];
+      const poses = mots.map(m => {
+        if (m.h < taille * 1.8 || !/^\P{L}*\p{L}['’]?\s*$/u.test(m.t)) return m;
+        const cotes = mots.filter(n => n.t.trim() && n.x > m.x && n.x < m.x + m.l + taille * 2 && n.y > m.y - 2 && n.y < m.y + m.h);
+        const y = Math.max(...cotes.map(n => n.y));
+        if (!(y > m.y + taille / 2)) return m;
+        lettrines.push({ x: m.x, cote: Math.min(...cotes.map(n => n.x)), bas: m.y - taille * 2, haut: y });
+        return { ...m, y, h: taille, colle: !/[ÀÔ]/.test(m.t) };
+      });
+      const lignes = [];
+      for (const m of poses.sort((a, b) => b.y - a.y || a.x - b.x)) {
+        const l = lignes[lignes.length - 1];
+        if (!l || l.y - m.y >= m.h * 0.4) lignes.push({ y: m.y, mots: [m] });
+        // Un faux gras écrit le mot deux fois, à peine décalé
+        else if (!l.mots.some(n => n.t === m.t && Math.abs(n.x - m.x) < m.h * 0.1)) l.mots.push(m);
+      }
+      return lignes.map(({ y, mots }) => {
+        const pleins = mots.sort((a, b) => a.x - b.x).filter(m => m.t.trim());
+        if (!pleins.length) return null;
+        // « 12  INT. SALON  12 » : le numéro de scène de la marge de droite, et l'étoile d'une ligne révisée
+        const [premier, dernier] = [pleins[0], pleins[pleins.length - 1]];
+        if (pleins.length > 1 && (/^\s*\*+\s*$/.test(dernier.t) || (pleins.length > 2 && dernier.t.trim() === premier.t.trim() && /^\P{L}*\d\P{L}*$/u.test(premier.t)))) pleins.pop();
+        const fin = pleins[pleins.length - 1];
+        let t = '', ou = Infinity;
+        for (const m of mots.slice(0, mots.indexOf(fin) + 1)) { t += (m.x - ou > m.h * 0.15 ? ' ' : '') + m.t; ou = m.colle ? Infinity : m.x + m.l; }
+        const x = lettrines.find(c => y > c.bas && y <= c.haut && Math.abs(premier.x - c.cote) < 3)?.x ?? premier.x;
+        return { y, x, fin: fin.x + fin.l, h: pleins.reduce((a, b) => (b.t.length > a.t.length ? b : a)).h, marge: y > haut * 0.925 || y < haut * 0.075, bas: y < haut / 2, t: t.replace(/\s+/g, ' ').trim() };
+      }).filter(Boolean);
+    });
+  },
+
+  // Autour du texte, ce qui revient au même endroit d'une page à l'autre n'en est pas : titre courant, date, numéro (« 12 » seul ouvrirait un chapitre).
+  // « PLANCHE 3 » ou « INT. SALON » en haut de leur page en sont
+  _pdfSansBords(pages, interligne) {
+    const seul = x => /^\P{L}*\d\P{L}*$/u.test(x.t);
+    const titre = x => !seul(x) && !(x.bas && /^p(?:age|\.)/i.test(x.t)) && this._pdfTitre(x.t);
+    const bords = l => [...new Set([...l.slice(0, 3), ...l.slice(-3)])];
+    // « Page 12 », puis « Page 13 » : le numéro suit la page, c'est la même ligne ; « La fuite 3 » nomme le chapitre
+    const forme = x => (seul(x) || titre(x) ? x.t : x.t.replace(/\d+/g, '0'));
+    const suivi = (x, p) => (titre(x) ? [] : Array.from(x.t.matchAll(/\d+/g), m => `${x.t.slice(0, m.index)}<${m[0] - p}>${x.t.slice(m.index + m[0].length)}`));
+    const vues = new Map();
+    const cle = (x, f) => `${Math.round(x.y)} ${f}`;
+    pages.forEach((l, p) => bords(l).forEach(x => [forme(x), ...suivi(x, p)].forEach(f => { if (!vues.has(cle(x, f))) vues.set(cle(x, f), []); vues.get(cle(x, f)).push(p); })));
+    // « (CONTINUED) » en bas, « CONTINUED: » en haut : la scène continue
+    const relais = x => /^(?:\d+[A-Z]?\s+)?(?:\(CONTINUED\)|CONTINUED:)(?:\s*\(\d+\))?(?:\s+\d+[A-Z]?)?$/i.test(x.t);
+    const numero = (x, p) => relais(x) || suivi(x, p).some(f => vues.get(cle(x, f)).length > 1);
+    // « LE GARDE » au bas de deux pages : on le lit bien plus souvent ailleurs, c'est quelqu'un qui parle
+    const partout = new Map();
+    pages.flat().forEach(x => partout.set(forme(x), (partout.get(forme(x)) || 0) + 1));
+    const revient = (x, p) => {
+      const ici = vues.get(cle(x, forme(x)));
+      return numero(x, p) || (ici.length * 2 > partout.get(forme(x)) && ici.some(q => q !== p && (!titre(x) || Math.abs(q - p) < 3)));
+    };
+    // En partant du bord, jusqu'à la hauteur où commence le texte : là, les lignes ne reviennent plus
+    const bordures = new Set();
+    for (const bas of [false, true]) {
+      const hauteurs = new Map();
+      pages.forEach((l, p) => bords(l).filter(x => x.bas === bas).forEach(x => {
+        const [n, tous] = hauteurs.get(Math.round(x.y)) || [0, 0];
+        hauteurs.set(Math.round(x.y), [n + revient(x, p), tous + 1]);
+      }));
+      let autres = 0;
+      for (const [y, [n, tous]] of [...hauteurs].sort(([a], [b]) => (bas ? a - b : b - a))) {
+        autres += tous - n;
+        if (autres > Math.max(1, pages.length / 10)) break;
+        if (n > 1 && n >= tous * 0.75) bordures.add(y);
+      }
+    }
+    const deBord = (x, p) => !EN_TETE.test(x.t) && ((x.marge && seul(x)) || relais(x) || (bordures.has(Math.round(x.y)) && revient(x, p)));
+    return pages.map((l, p) => {
+      const otees = new Set();
+      for (const lignes of [l, [...l].reverse()]) {
+        let k = 0;
+        while (k < 3 && lignes[k] && deBord(lignes[k], p)) k++;
+        // « PAUL » en haut de deux pages : sa réplique est juste dessous
+        while (k && lignes[k] && !numero(lignes[k - 1], p) && Math.abs(lignes[k - 1].y - lignes[k].y) <= interligne * 1.3) k--;
+        lignes.slice(0, k).forEach(x => otees.add(x));
+      }
+      return l.filter(x => !otees.has(x));
+    });
   },
 
   async choisirFichiers(fichiers) {
@@ -292,14 +534,15 @@ const Projets = {
   // et si deux fichiers donnent le même épisode, le plus récent gagne
   async choisirDossier(fichiers) {
     const formats = /\.(txt|fountain|md|markdown|pdf|fdx|montage|celtx|highland|fadein|docx|odt|rtf|html?)$/i;
-    const ancien = /\b(old|ancien(ne)?|copie|copy|backup|sauvegarde)\b|\[old\]/i;
+    // « L'ancien » ou « La copie » sont des titres (même règle dans electron/surveillance.js)
+    const ancien = /(?<!(?:^|[^\p{L}])(?:l|d|le|la|les|un|une|des|du|de|cet|cette|mon|ton|son|ma|ta|sa|notre|votre|leur|the|an?|my|your|his|her|our|their)['’\s_]+)(?<!\p{L})(?:old|ancien(?:ne)?|copie|copy|backup|sauvegarde)(?!\p{L})/iu;
     let ecartes = 0;
     const parEpisode = new Map();
     const sansNumero = [];
     for (const f of fichiers) {
       const chemin = (f.webkitRelativePath || f.name).normalize('NFC');
       if (chemin.split('/').some(p => p.startsWith('.')) || f.name.startsWith('~$') || !formats.test(f.name)) continue;
-      if (ancien.test(f.name)) { ecartes++; continue; }
+      if (ancien.test(f.name.normalize('NFC'))) { ecartes++; continue; }
       const lu = this._lireNomFichier(f.name);
       if (!lu.saison) {
         const dossier = chemin.split('/').slice(0, -1).reverse().map(d => d.match(/(?:saison|season|livre|tome|s)\s*(\d{1,2})\b/i)).find(Boolean);
@@ -390,24 +633,22 @@ const Projets = {
     if (!this.manuscrit.length) { slot.innerHTML = ''; return; }
     const gardes = this.manuscrit.filter(c => c.garder);
     const livres = new Set(gardes.map(c => c.livre)).size;
-    // Une BD parle d'albums et de planches ; le reste du tableau ne change pas
-    const [L, C] = Roman.genre ? [Roman.haut.s, Roman.unite.s] : Roman.bd ? ['album', 'planche'] : ['livre', 'chapitre'];
-    const maj = m => m.charAt(0).toUpperCase() + m.slice(1);
+    // « Saison » et « épisode » deviennent ici, comme partout, les mots du projet (roman.js)
     slot.innerHTML = `
-      <p class="an-note">${gardes.length} ${C}(s)${Roman.plusieurs ? ` dans ${livres} ${L}(s)` : ''} · ${gardes.reduce((a, c) => a + c.mots, 0).toLocaleString('fr-FR')} mots${Roman.bd ? ` · ${gardes.reduce((a, c) => a + (c.cases || 0), 0)} cases` : ''}. Vérifie le découpage avant d'importer.</p>
+      <p class="an-note">${gardes.length} épisode(s)${Roman.plusieurs ? ` dans ${livres} saison(s)` : ''} · ${gardes.reduce((a, c) => a + c.mots, 0).toLocaleString('fr-FR')} mots${Roman.bd ? ` · ${accorder(gardes.reduce((a, c) => a + (c.cases || 0), 0), 'cases')}` : ''}. Vérifie le découpage avant d'importer.</p>
       <div class="an-table"><table>
-        <thead><tr><th>Garder</th>${Roman.plusieurs ? `<th>${maj(L)}</th>` : ''}<th>${maj(C)}</th><th>Titre</th><th>Mots</th><th>Début</th><th></th></tr></thead>
+        <thead><tr><th>Garder</th>${Roman.plusieurs ? '<th>Saison</th>' : ''}<th>Épisode</th><th>Titre</th><th>Mots</th><th>Début</th><th></th></tr></thead>
         <tbody>${this.manuscrit.map((c, i) => c.erreur ? `<tr><td></td><td colspan="${Roman.plusieurs ? 6 : 5}" class="ec-orange">${esc(c.fichier)} : ${esc(c.erreur)}</td></tr>` : `<tr>
           <td><input type="checkbox" aria-label="Importer ${esc(c.titre || 'ce passage')}" ${c.garder ? 'checked' : ''} onchange="Projets.setChapitre(${i}, 'garder', this.checked)"></td>
-          ${Roman.plusieurs ? `<td><input class="an-nombre" type="number" min="1" aria-label="${maj(L)}" value="${c.livre}" onchange="Projets.setChapitre(${i}, 'livre', this.value)"></td>` : ''}
-          <td>${c.garder ? `<input class="an-nombre" type="number" min="1" aria-label="Numéro ${Roman.bd ? 'de la planche' : 'du chapitre'}" value="${c.numero}" onchange="Projets.setChapitre(${i}, 'numero', this.value)">` : '<span class="an-note">—</span>'}</td>
-          <td><input type="text" aria-label="Titre ${Roman.bd ? 'de la planche' : 'du chapitre'}" value="${esc(c.titre)}" placeholder="${c.avant ? `Avant ${Roman.bd ? 'la première planche' : 'le premier chapitre'}` : 'Sans titre'}" onchange="Projets.setChapitre(${i}, 'titre', this.value)"></td>
+          ${Roman.plusieurs ? `<td><input class="an-nombre" type="number" min="1" aria-label="Saison" value="${c.livre}" onchange="Projets.setChapitre(${i}, 'livre', this.value)"></td>` : ''}
+          <td>${c.garder ? `<input class="an-nombre" type="number" min="1" aria-label="Numéro de l'épisode" value="${c.numero}" onchange="Projets.setChapitre(${i}, 'numero', this.value)">` : '<span class="an-note">—</span>'}</td>
+          <td><input type="text" aria-label="Titre de l'épisode" value="${esc(c.titre)}" placeholder="${c.avant ? 'Avant le premier épisode' : 'Sans titre'}" onchange="Projets.setChapitre(${i}, 'titre', this.value)"></td>
           <td>${c.mots.toLocaleString('fr-FR')}</td>
           <td class="an-note vo-brut">${esc(c.texte.replace(/\s+/g, ' ').slice(0, 70))}…</td>
           <td class="an-note" id="import-etat-${i}">${esc(c.etat)}</td>
         </tr>`).join('')}</tbody>
       </table></div>
-      <button type="button" class="btn btn-primary btn-sm" id="import-go" onclick="Projets.importerManuscrit()" ${gardes.length ? '' : 'disabled'}>Importer ${gardes.length} ${C}(s)</button>
+      <button type="button" class="btn btn-primary btn-sm" id="import-go" onclick="Projets.importerManuscrit()" ${gardes.length ? '' : 'disabled'}>Importer ${gardes.length} épisode(s)</button>
     `;
   },
 
@@ -419,9 +660,9 @@ const Projets = {
       const etat = document.getElementById(`import-etat-${i}`);
       etat.textContent = 'Import…';
       try {
-        const res = await api.post('ecriture_import', { saison: c.livre, numero: c.numero, titre: c.titre, texte: c.texte });
+        const res = await api.essai.post('ecriture_import', { saison: c.livre, numero: c.numero, titre: c.titre, texte: c.texte });
         if (res.error) throw new Error(res.error);
-        c.etat = { importe: `Importé, ${res.repliques} répliques`, existe: 'Déjà un texte : ignoré', vide: 'Vide : ignoré' }[res.statut];
+        c.etat = { importe: `Importé, ${accorder(res.repliques, 'répliques')}`, existe: 'Déjà un texte : ignoré', vide: 'Vide : ignoré' }[res.statut];
         if (res.statut === 'importe') importes++;
       } catch (e) {
         c.etat = `Erreur : ${e.message}`;
@@ -429,7 +670,7 @@ const Projets = {
       etat.textContent = c.etat;
     }
     window.DataStore?.invalidateForMutation('upload');
-    toast(`${importes} ${Roman.genre ? Roman.unite.s : Roman.bd ? 'planche' : 'chapitre'}(s) importé(s)`, 'success');
+    toast(`${importes} épisode(s) importé(s)`, 'success');
     this.liste = await api.get('projets');
     await this._chargerNoms();
   },
@@ -466,9 +707,9 @@ const Projets = {
       const etat = document.getElementById(`import-etat-${i}`);
       etat.textContent = 'Lecture…';
       try {
-        const res = await api.post('ecriture_import', { saison: f.saison, numero: f.numero, titre: f.titre, texte: await this._lireTexte(f.fichier) });
+        const res = await api.essai.post('ecriture_import', { saison: f.saison, numero: f.numero, titre: f.titre, texte: await this._lireTexte(f.fichier) });
         if (res.error) throw new Error(res.error);
-        f.etat = { importe: `Importé, ${res.repliques} répliques`, existe: 'Déjà un script : ignoré', vide: 'Fichier vide : ignoré' }[res.statut];
+        f.etat = { importe: `Importé, ${accorder(res.repliques, 'répliques')}`, existe: 'Déjà un script : ignoré', vide: 'Fichier vide : ignoré' }[res.statut];
         if (res.statut === 'importe') importes++;
       } catch (e) {
         f.etat = `Erreur : ${e.message}`;
@@ -490,7 +731,7 @@ const Projets = {
     const slot = document.getElementById(slotId);
     const roles = [...this.rolesTrouves.values()];
     if (!slot || !roles.length) { if (slot) slot.innerHTML = ''; return; }
-    const res = await api.post('roles_fiches', { roles });
+    const res = await api.essai.post('roles_fiches', { roles });
     if (res.error) { toast(res.error, 'error'); return; }
     this.rolesApercu = res.roles.map(r => ({ ...r, garder: !r.deja && (Boolean(r.notes) || !r.personnage_id), creer: false }));
     this._rolesSlot = slotId;
@@ -514,7 +755,7 @@ const Projets = {
   },
 
   async appliquerRoles() {
-    const res = await api.post('roles_fiches', { roles: this.rolesApercu, appliquer: true });
+    const res = await api.essai.post('roles_fiches', { roles: this.rolesApercu, appliquer: true });
     if (res.error) { toast(res.error, 'error'); return; }
     window.DataStore?.invalidateForMutation('personnages');
     toast(`${res.completees} fiche(s) complétée(s), ${res.creees} créée(s).`, 'success');
@@ -602,7 +843,7 @@ const Projets = {
     this.liste = await api.get('projets');
     this.modelesPerso = await api.get('projets/modeles').catch(() => []);
     if (!Array.isArray(this.modelesPerso)) this.modelesPerso = [];
-    this.rendrePanel();
+    await this.rendrePanel();
   },
 
   async creer() {
@@ -616,9 +857,10 @@ const Projets = {
     const format = document.getElementById('projet-format')?.value || 'fb';
     const storyboard = document.getElementById('projet-storyboard')?.checked || false;
     const modele = document.querySelector('input[name="projet-modele"]:checked')?.value || '';
-    const res = await api.post('projets/creer', { nom, source, type, livres, forme, format, storyboard, modele });
+    const res = await api.essai.post('projets/creer', { nom, source, type, livres, forme, format, storyboard, modele });
     if (res.error) { toast(res.error, 'error'); return; }
     if (source !== null) this._copierNavigateur(source, res.slug);
+    document.getElementById('projet-nom').value = '';
     if (confirm(`« ${nom} » est créé. L'ouvrir maintenant ?`)) { this.changer(res.slug); return; }
     await this._rafraichir();
   },
@@ -681,7 +923,7 @@ const Projets = {
     if (!confirm(`Créer un projet Scénario à partir de « ${p.nom} » ? Le roman ne change pas : chaque scène devient une séquence, la narration des didascalies à resserrer, les dialogues des répliques.`)) return;
     const source = await this._api(slug, 'ecriture_adapter');
     if (source.error) { toast(source.error, 'error'); return; }
-    const res = await api.post('projets/creer', { nom: `${p.nom} (scénario)`, source: slug, type: 'film', forme: 'long', storyboard: p.storyboard });
+    const res = await api.essai.post('projets/creer', { nom: `${p.nom} (scénario)`, source: slug, type: 'film', forme: 'long', storyboard: p.storyboard });
     if (res.error) { toast(res.error, 'error'); return; }
     this._copierNavigateur(slug, res.slug);
     // Les fiches d'abord : l'import reconnaît alors les personnages
@@ -691,17 +933,17 @@ const Projets = {
     }
     const film = await this._api(res.slug, 'ecriture_film_import', { texte: source.texte, actes: 3 });
     if (film.error) { toast(film.error, 'error'); return; }
-    toast(`${source.chapitres} chapitre(s) → ${film.sequences} séquence(s), ${this._pages(film.pages)} pages`, 'success');
-    if (confirm(`« ${p.nom} (scénario) » est créé : ${film.sequences} séquences, environ ${Math.round(film.pages)} pages. L'ouvrir maintenant ?`)) { this.changer(res.slug); return; }
+    toast(`${source.chapitres} chapitre(s) → ${film.sequences} séquence(s), ${accorder(this._pages(film.pages), 'pages')}`, 'success');
+    if (confirm(`« ${p.nom} (scénario) » est créé : ${accorder(film.sequences, 'séquences')}, environ ${accorder(Math.round(film.pages), 'pages')}. L'ouvrir maintenant ?`)) { this.changer(res.slug); return; }
     await this._rafraichir();
   },
 
   async basculerStoryboard(slug) {
     const p = this.liste.find(x => x.slug === slug);
     if (p.storyboard && !confirm(`Retirer le storyboard de « ${p.nom} » ? Les plans déjà faits sont gardés et reviennent si tu le remets.`)) return;
-    const res = await api.post('projets/storyboard', { slug, storyboard: !p.storyboard });
+    const res = await api.essai.post('projets/storyboard', { slug, storyboard: !p.storyboard });
     if (res.error) { toast(res.error, 'error'); return; }
-    if (slug === PROJET) { location.reload(); return; }
+    if (slug === PROJET) { if (await peutPartir()) location.reload(); return; }
     await this._rafraichir();
   },
 
@@ -724,7 +966,7 @@ const Projets = {
     const slot = document.getElementById('import-apercu');
     if (!slot || !this.scenario) return;
     const actes = Number(document.getElementById('import-actes').value) || 3;
-    const res = await api.post('ecriture_film_import', { texte: this.scenario.texte, actes, apercu: true });
+    const res = await api.essai.post('ecriture_film_import', { texte: this.scenario.texte, actes, apercu: true });
     if (res.error) { slot.innerHTML = `<p class="an-note ec-orange">${esc(res.error)}</p>`; return; }
     const minutes = Math.round(res.pages);
     slot.innerHTML = `
@@ -743,12 +985,14 @@ const Projets = {
   },
 
   async importerScenario() {
-    document.getElementById('import-go').disabled = true;
-    const res = await api.post('ecriture_film_import', { texte: this.scenario.texte, actes: Number(document.getElementById('import-actes').value) || 3 });
-    if (res.error) { toast(res.error, 'error'); return; }
+    const bouton = document.getElementById('import-go');
+    bouton.disabled = true;
+    const res = await api.essai.post('ecriture_film_import', { texte: this.scenario.texte, actes: Number(document.getElementById('import-actes').value) || 3 });
+    // Refusé ou coupé : on peut réessayer
+    if (res.error) { bouton.disabled = false; toast(res.error, 'error'); return; }
     res.actes.forEach((r, i) => {
       const etat = document.getElementById(`import-etat-${i}`);
-      if (etat) etat.textContent = { importe: `Importé, ${r.repliques} répliques`, existe: 'Déjà un texte : ignoré', vide: 'Vide : ignoré' }[r.statut] || '';
+      if (etat) etat.textContent = { importe: `Importé, ${accorder(r.repliques, 'répliques')}`, existe: 'Déjà un texte : ignoré', vide: 'Vide : ignoré' }[r.statut] || '';
     });
     window.DataStore?.invalidateForMutation('upload');
     toast(`${res.actes.filter(r => r.statut === 'importe').length} acte(s) importé(s)`, 'success');
@@ -759,9 +1003,9 @@ const Projets = {
   async changerLivres(slug) {
     const p = this.liste.find(x => x.slug === slug);
     const livres = p.livres === 'plusieurs' ? 'un' : 'plusieurs';
-    const res = await api.post('projets/livres', { slug, livres });
+    const res = await api.essai.post('projets/livres', { slug, livres });
     if (res.error) { toast(res.error, 'error'); return; }
-    if (slug === PROJET) { location.reload(); return; }
+    if (slug === PROJET) { if (await peutPartir()) location.reload(); return; }
     await this._rafraichir();
   },
 
@@ -769,9 +1013,9 @@ const Projets = {
     const p = this.liste.find(x => x.slug === slug);
     const nom = prompt('Nouveau nom du projet', p.nom)?.trim();
     if (!nom || nom === p.nom) return;
-    const res = await api.post('projets/renommer', { slug, nom });
+    const res = await api.essai.post('projets/renommer', { slug, nom });
     if (res.error) { toast(res.error, 'error'); return; }
-    if (slug === PROJET) { location.reload(); return; }
+    if (slug === PROJET) { if (await peutPartir()) location.reload(); return; }
     await this._rafraichir();
   },
 
@@ -780,7 +1024,7 @@ const Projets = {
     const p = this.liste.find(x => x.slug === slug);
     const nom = prompt('Nom du modèle', `Modèle ${p.nom}`)?.trim();
     if (!nom) return;
-    const res = await api.post('projets/modele', { slug, nom });
+    const res = await api.essai.post('projets/modele', { slug, nom });
     if (res.error) { toast(res.error, 'error'); return; }
     toast(`Modèle « ${res.nom} » enregistré : ${res.episodes} partie(s), sans les textes. Il est proposé en créant un projet.`, 'success');
     await this._rafraichir();
@@ -788,7 +1032,7 @@ const Projets = {
 
   async retirerModele(id) {
     if (!confirm('Retirer ce modèle ? Les projets créés avec lui ne changent pas.')) return;
-    const res = await api.post('projets/retirer_modele', { id });
+    const res = await api.essai.post('projets/retirer_modele', { id });
     if (res.error) { toast(res.error, 'error'); return; }
     await this._rafraichir();
   },
@@ -823,17 +1067,19 @@ const Projets = {
       debut = fin + 1;
     }
     const minutes = mots => Math.round(mots / 150);
-    modal.open(`<div class="modal-title">Découper « ${esc(p?.nom || '')} » en épisodes</div>
+    // Le roman reste un roman : ici, « épisode » veut bien dire épisode, et « S1E03 » en est le troisième chapitre
+    const code = c => String(c).replace(/^S(\d+)E(\d+)$/, (m, s, e) => `${p?.livres === 'plusieurs' ? `L${Number(s)} · ` : ''}Ch${e}`);
+    modal.open(`<div class="vo-brut"><div class="modal-title">Découper « ${esc(p?.nom || '')} » en épisodes</div>
       <p class="an-note">Des épisodes de longueur voisine, coupés de préférence sur une fin de chapitre qui pose une question ou reste en suspens (★). Rien n'est réécrit ni créé : c'est une proposition, pour préparer une adaptation.</p>
       <div class="an-ligne"><label class="an-label" for="dec-n">Nombre d'épisodes</label><input id="dec-n" class="an-nombre" type="number" min="2" max="${ch.length}" value="${n}" onchange="Projets.decouper('${esc(slug)}', this.value)">
-        <span class="an-note">${total.toLocaleString('fr-FR')} mots · environ ${minutes(total / n)} min de lecture à voix haute par épisode</span></div>
-      <ol class="decoupe-liste">${episodes.map(l => { const mots = l.reduce((t, c) => t + c.mots, 0); const der = l[l.length - 1]; return `<li><strong>${esc(l[0].code)}${l.length > 1 ? ` → ${esc(der.code)}` : ''}</strong> <span class="an-note">${l.length} chapitre(s) · ${mots.toLocaleString('fr-FR')} mots</span><br><span class="an-note vo-brut">${accroche(der) ? '★ ' : ''}finit sur « ${esc(der.fin.slice(-110))} »</span></li>`; }).join('')}</ol>`);
+        <span class="an-note">${accorder(total.toLocaleString('fr-FR'), 'mots')} · environ ${minutes(total / n)} min de lecture à voix haute par épisode</span></div>
+      <ol class="decoupe-liste">${episodes.map(l => { const mots = l.reduce((t, c) => t + c.mots, 0); const der = l[l.length - 1]; return `<li><strong>${esc(code(l[0].code))}${l.length > 1 ? ` → ${esc(code(der.code))}` : ''}</strong> <span class="an-note">${l.length} chapitre(s) · ${accorder(mots.toLocaleString('fr-FR'), 'mots')}</span><br><span class="an-note vo-brut">${accroche(der) ? '★ ' : ''}finit sur « ${esc(der.fin.slice(-110))} »</span></li>`; }).join('')}</ol></div>`);
   },
 
   async dupliquer(slug) {
     const p = this.liste.find(x => x.slug === slug);
-    if (!confirm(`Créer une copie complète de « ${p.nom} », avec ses épisodes et ses scripts ?`)) return;
-    const res = await api.post('projets/dupliquer', { slug });
+    if (!confirm(`Créer une copie complète de « ${p.nom} », avec tout son contenu ?`)) return;
+    const res = await api.essai.post('projets/dupliquer', { slug });
     if (res.error) { toast(res.error, 'error'); return; }
     this._copierNavigateur(slug, res.slug);
     toast('Copie créée', 'success');
@@ -843,7 +1089,7 @@ const Projets = {
   async retirer(slug) {
     const p = this.liste.find(x => x.slug === slug);
     if (!confirm(`Retirer « ${p.nom} » ? Il disparaît de la liste, mais son dossier reste dans data/corbeille.`)) return;
-    const res = await api.post('projets/retirer', { slug });
+    const res = await api.essai.post('projets/retirer', { slug });
     if (res.error) { toast(res.error, 'error'); return; }
     toast('Projet retiré', 'success');
     await this._rafraichir();

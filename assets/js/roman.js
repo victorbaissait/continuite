@@ -47,6 +47,16 @@ const VOCAB_CHOIX = {
   pub: { haut: ['campagne'], unite: ['spot'] },
   jeu: { haut: ['chapitre', 'partie'], unite: ['lieu'] },
 };
+// Le projet entier, que les phrases de l'app appellent « la série ». Plusieurs romans ou albums en forment une aussi
+const VOCAB_TOUT = {
+  serie: { s: 'série', p: 'séries', f: true, abr: 'série' },
+  roman: { s: 'roman', p: 'romans', abr: 'roman' },
+  film: { s: 'film', p: 'films', abr: 'film' },
+  bd: { s: 'album', p: 'albums', abr: 'album' },
+  theatre: { s: 'pièce', p: 'pièces', f: true, abr: 'pièce' },
+  pub: { s: 'projet', p: 'projets', abr: 'projet' },
+  jeu: { s: 'jeu', p: 'jeux', abr: 'jeu' },
+};
 // Le tableau de liège et le storyboard d'une pièce, d'un spot ou d'un jeu se servent de ces règles en plus
 const THEATRE_MOTS = [
   [/\bSCRIPTS\b/g, 'TEXTES'], [/\bSCRIPT\b/g, 'TEXTE'], [/\bScripts\b/g, 'Textes'], [/\bScript\b/g, 'Texte'], [/\bscripts\b/g, 'textes'], [/\bscript\b/g, 'texte'],
@@ -70,37 +80,70 @@ const MODELES_TYPE = {
   theatre: [['trois_actes', '3 actes', 'Exposition, nœud, dénouement'], ['un_acte', 'Un acte', 'Une scène pour commencer']],
 };
 
-// Les tournures d'un nom : « de la saison » devient « du livre », « cet épisode » devient « cette planche »
+// Ce que l'app dit d'un épisode ou d'une saison, et qui change de genre avec le nom : « 2 planches mises à jour »,
+// « Album créé ». Au masculin singulier ; le féminin prend un « e », sauf ceux de la deuxième ligne
+const VOCAB_ACCORDS = new Map();
+('absent ajouté analysé classé choisi coché commencé concerné coupé créé cité daté découpé déplacé différent envoyé enregistré existant évoqué fini gardé ignoré importé inconnu lié lu '
+  + 'marqué masqué mentionné mis modifié montré noté numéroté ouvert passé précédent précis prévu rangé réanalysé récent recoupé référencé relu remplacé restant retenu sélectionné suivant supprimé terminé traité trouvé vu écrit '
+  + 'décisif/décisive entier/entière final/finale/finaux habituel/habituelle celui-ci/celle-ci indique-le/indique-la tout/toute/tous').split(' ').forEach(mot => {
+  const [m, f = `${m}e`, mp = /s$/.test(m) ? m : `${m}s`] = mot.split('/');
+  const formes = { m: [m, mp], f: [f, `${f}s`] };
+  [...formes.m, ...formes.f].forEach(x => VOCAB_ACCORDS.set(x, formes));
+});
+// Une marque suit le nom remplacé quand il change de genre : vers le féminin (singulier, pluriel), vers le masculin
+const VOCAB_MARQUES = '\uE002\uE003\uE004\uE005';
+const VOCAB_SUITE = new RegExp(`([${VOCAB_MARQUES}])((?:\\(s\\))?(?:(?:,| et| ou| ·)? (?:n['’]est|n['’]a|n['’]ont|ne sont|est|sont|soit|sera|seront|a|ont|été|pas|plus|déjà|encore|bien|jamais|très|trop|peu|assez|dans|\\d+|${
+  [...VOCAB_ACCORDS.keys()].sort((a, b) => b.length - a.length).join('|')})(?![\\p{L}])(?:\\(s\\))?)*)`, 'giu');
+
+function vocabAccorder(texte) {
+  return texte.replace(VOCAB_SUITE, (m, marque, suite) => {
+    const i = VOCAB_MARQUES.indexOf(marque), pluriel = i % 2, [de, vers] = i < 2 ? ['m', 'f'] : ['f', 'm'];
+    let avoir = false; // « l'épisode a supprimé » ne s'accorde pas, « l'épisode a été supprimé » si
+    return suite.replace(/\p{L}[\p{L}'’-]*/gu, mot => {
+      if (/^(n['’])?(a|ont)$/i.test(mot)) avoir = true;
+      if (/^été$/i.test(mot)) avoir = false;
+      const formes = VOCAB_ACCORDS.get(mot.toLowerCase());
+      if (!formes || avoir || formes[de][pluriel] !== mot.toLowerCase()) return mot;
+      const neuf = formes[vers][pluriel];
+      return mot === mot.toUpperCase() ? neuf.toUpperCase() : mot[0] === mot[0].toUpperCase() ? neuf[0].toUpperCase() + neuf.slice(1) : neuf;
+    });
+  });
+}
+
+// Les tournures d'un nom : « de la saison » devient « du livre », « cet épisode » devient « cette planche », « au premier épisode » « à la première planche »
 function vocabFormes(n) {
-  const v = /^[aeiouyéèêàâh]/i.test(n.s), f = Boolean(n.f);
-  const le = v ? "l'" : f ? 'la ' : 'le ';
-  const adj = (m, fem) => (f ? fem : m);
+  const v = /^[aeiouyéèêàâh]/i.test(n.s), g = (masculin, feminin) => (n.f ? feminin : masculin);
+  const le = v ? "l'" : g('le ', 'la ');
+  const articles = ['', g('le ', 'la '), g('du ', 'de la '), g('au ', 'à la '), g('un ', 'une '), g('ce ', 'cette '), g('son ', 'sa '), g('ton ', 'ta '), g('aucun ', 'aucune '), g('quel ', 'quelle ')];
+  const adjectifs = [g('premier', 'première'), g('dernier', 'dernière'), g('prochain', 'prochaine'), g(v ? 'nouvel' : 'nouveau', 'nouvelle'), g('seul', 'seule'), 'même'];
   return [
-    `${f ? 'toute' : 'tout'} ${le}${n.s}`, `${f ? 'toutes' : 'tous'} les ${n.p}`,
-    `${f ? 'de la ' : 'du '}${adj('premier', 'première')} ${n.s}`, `${f ? 'de la ' : 'du '}${adj('dernier', 'dernière')} ${n.s}`, `${f ? 'de la ' : 'du '}${adj('prochain', 'prochaine')} ${n.s}`,
-    `${f ? 'la' : 'le'} ${adj('premier', 'première')} ${n.s}`, `${f ? 'la' : 'le'} ${adj('dernier', 'dernière')} ${n.s}`, `${f ? 'la' : 'le'} ${adj('prochain', 'prochaine')} ${n.s}`,
-    `${v ? "de l'" : f ? 'de la ' : 'du '}${n.s}`, `${v ? "à l'" : f ? 'à la ' : 'au '}${n.s}`,
-    `${f ? 'cette' : v ? 'cet' : 'ce'} ${n.s}`, `${f && !v ? 'sa' : 'son'} ${n.s}`, `${f ? 'nouvelle' : v ? 'nouvel' : 'nouveau'} ${n.s}`,
-    `${adj('premier', 'première')} ${n.s}`, `${adj('dernier', 'dernière')} ${n.s}`, `${adj('prochain', 'prochaine')} ${n.s}`,
-    `${adj('certains', 'certaines')} ${n.p}`, `chaque ${n.s}`, `${adj('aucun', 'aucune')} ${n.s}`, `${adj('quel', 'quelle')} ${n.s}`,
-    `${adj('un', 'une')} ${n.s}`, `${v ? "d'" : 'de '}${n.s}`, `${le}${n.s}`,
+    ...articles.flatMap(article => adjectifs.map(adjectif => `${article}${adjectif} ${n.s}`)),
+    ...[g('un', 'une'), g('cet', 'cette'), g('aucun', 'aucune')].map(x => `${x} autre ${n.s}`),
+    ...['de ces', 'de ses', 'de tes', 'des'].flatMap(parmi => [g('aucun', 'aucune'), g('chacun', 'chacune'), g('un', 'une')].map(x => `${x} ${parmi} ${n.p}`)),
+    ...['les ', 'ses ', 'ces ', 'tes ', ''].map(x => `${g('tous', 'toutes')} ${x}${n.p}`), `${g('seuls', 'seules')} les ${n.p}`,
+    ...[g('premiers', 'premières'), g('derniers', 'dernières'), g('prochains', 'prochaines'), g('nouveaux', 'nouvelles'), g('certains', 'certaines'), g('quels', 'quelles')].map(x => `${x} ${n.p}`),
+    `${g('tout', 'toute')} ${le}${n.s}`, `${v ? "de l'" : g('du ', 'de la ')}${n.s}`, `${v ? "à l'" : g('au ', 'à la ')}${n.s}`,
+    `${g(v ? 'cet' : 'ce', 'cette')} ${n.s}`, ...['s', 't'].map(x => `${n.f && !v ? `${x}a` : `${x}on`} ${n.s}`),
+    `chaque ${n.s}`, `${g('aucun', 'aucune')} ${n.s}`, `${g('quel', 'quelle')} ${n.s}`, `${g('un', 'une')} ${n.s}`,
+    `${v ? "d'" : 'de '}${n.p}`, `${v ? "d'" : 'de '}${n.s}`, `${le}${n.s}`,
     n.p, n.s,
   ];
 }
 
-// Règles de remplacement d'un nom par un autre, en minuscules, avec majuscule et en capitales
-function vocabRegles(source, cible) {
+// Règles de remplacement d'un nom par un autre, en minuscules, avec majuscule et en capitales. Avec « seulement », rien que les tournures qui le contiennent
+function vocabRegles(source, cible, seulement = '') {
   if (source === cible) return [];
-  const a = vocabFormes(source), b = vocabFormes(cible);
-  // « suivant » et « précédent » derrière le nom s'accordent avec le nouveau nom
-  const motif = t => new RegExp(`(?<![\\p{L}])${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/'/g, "['’]")}( (?:suivante?|précédente?))?(?![\\p{L}])`, 'gu');
-  const accord = adj => (adj ? ` ${adj.trim().replace(/e$/, '')}${cible.f ? 'e' : ''}` : '');
-  const maj = t => t.charAt(0).toUpperCase() + t.slice(1);
-  const regles = [];
-  a.forEach((t, i) => {
-    regles.push([motif(t.toUpperCase()), b[i].toUpperCase()], [motif(maj(t)), (m, adj) => maj(b[i]) + accord(adj)], [motif(t), (m, adj) => b[i] + accord(adj)]);
+  const neuves = vocabFormes(cible), formes = new Map();
+  vocabFormes(source).forEach((t, i) => {
+    if (!t.includes(seulement)) return;
+    formes.set(t, neuves[i] + (Boolean(source.f) === Boolean(cible.f) ? '' : VOCAB_MARQUES[(cible.f ? 0 : 2) + (t.endsWith(source.p) ? 1 : 0)]));
   });
-  regles.push([new RegExp(`(?<![\\p{L}])${source.abr.replace('.', '\\.')}`, 'gu'), cible.abr]);
+  const motif = [...formes.keys()].map(t => t.replace(/'/g, "['’]")).join('|');
+  const regles = [[new RegExp(`(?<![\\p{L}])(?:${motif})(?![\\p{L}])`, 'giu'), m => {
+    const neuf = formes.get(m.toLowerCase().replace(/’/g, "'"));
+    return m === m.toUpperCase() ? neuf.toUpperCase() : m[0] === m[0].toUpperCase() ? neuf[0].toUpperCase() + neuf.slice(1) : neuf;
+  }]];
+  if (!seulement && source.abr.endsWith('.')) regles.push([new RegExp(`(?<![\\p{L}])${source.abr.replace('.', '\\.')}`, 'gu'), cible.abr]);
   return regles;
 }
 
@@ -122,6 +165,13 @@ const BD_MOTS = [
 ];
 // Le texte des personnages et les champs qu'on remplit ne sont jamais réécrits
 const ROMAN_HORS = 'textarea, input, [contenteditable], script, style, .vo-brut, .ec-scene-lignes, .ec-ligne-texte';
+
+// Les champs que l'auteur remplit, dans les réponses du serveur. Les phrases fabriquées par l'app n'y sont pas
+const CHAMPS_AUTEUR = new Set(['titre', 'titre_fr', 'nom', 'prenom', 'nom_affichage', 'surnom', 'resume', 'intrigue_a', 'intrigue_b', 'intrigue_c', 'intrigues_sup',
+  'commentaire', 'commentaires', 'commentaire_general', 'description', 'note', 'notes', 'texte', 'extrait', 'extraits', 'slug', 'arc_nom', 'lieu_nom', 'theme_nom', 'ep_titre', 'saison_nom',
+  'bref', 'histoire', 'coutumes', 'caracteristiques', 'profession', 'source', 'expression', 'decor', 'lieu', 'lieux', 'slugline', 'exemples', 'mots', 'perso', 'comedien', 't', 'n', 'faux_site_web']);
+const ROMAN_TOUCHE = /s[ée]rie|saison|[ée]pisode|sc[èe]ne|d[ée]cor|script|r[ée]plique|sitcom|S\d+E\d+|\bSa\.|\b[EÉ]p\b/i;
+const ROMAN_BANAL = /^(l'|d'|le|la|les|un|une|de|du|des|au|aux|à|ce|cet|cette|son|sa|ses|nouvelle?|nouveau|premi[eè]re?|derni[eè]re?|\d+|[ivx]+|séries?|saisons?|épisodes?|chapitres?|livres?|albums?|planches?|actes?|scènes?|décors?|scripts?|répliques?|sitcom)$/;
 
 // Roman garde son nom, mais décrit le type de n'importe quel projet ; actif veut dire « c'est un roman »
 const Roman = {
@@ -157,8 +207,8 @@ const Roman = {
     if (this.pub) { ECRITURE_VUES.serie = PUB_VUES_SERIE; ECRITURE_VUES.episode = [['spot', 'Script image et son'], ...ECRITURE_VUES.episode]; }
     if (this.jeu) ECRITURE_VUES.serie = JEU_VUES_SERIE;
     if (this.type !== 'serie') ECRITURE_VUES.episode = ECRITURE_VUES.episode.filter(([k]) => k !== 'gags');
-    // Le tableau de liège d'un film étale tout le film, pas un acte
-    if (this.film) ECRITURE_VUES.episode = ECRITURE_VUES.episode.filter(([k]) => k !== 'liege');
+    // Le tableau de liège d'un film étale tout le film, pas un acte. Dans une pièce ou un jeu, l'unité est déjà la scène ou le lieu
+    if (this.film || this.theatre || this.jeu) ECRITURE_VUES.episode = ECRITURE_VUES.episode.filter(([k]) => k !== 'liege');
     if (this.storyboard) {
       // Le suivi de production d'une BD est déjà dans ses vues ; ailleurs, il suit les plans du storyboard
       if (!this.bd) ECRITURE_VUES.serie = [...ECRITURE_VUES.serie.filter(([k]) => k !== 'retrouver'), ['production', 'Production'], ['retrouver', 'Retrouver']];
@@ -182,9 +232,18 @@ const Roman = {
     if (!this.pub) ajouter(['arcs', 'Arcs'], 'memoire');
     ajouter(['continuite', 'Continuité'], 'memoire');
     if (this.film) ajouter(['budget', 'Budget'], 'revisions');
-        this.mots = this.change || autres.length ? [...vocabRegles(VOCAB_NOMS.saison, this.haut), ...vocabRegles(VOCAB_NOMS.episode, this.unite), ...autres] : null;
+    // « La série » seulement : « série TV » ou « une série d'albums » parlent d'autre chose
+    const tout = this.type === 'serie' || (this.plusieurs && !this.genre) ? [] : vocabRegles(VOCAB_TOUT.serie, VOCAB_TOUT[this.type], 'la série');
+    // Les vues propres à un type écrivent ses mots d'origine (« chapitre », « planche ») : ceux choisis dans Config les remplacent aussi.
+    // Sauf la scène d'une pièce, qui sert aussi à dire « en scène » ou « mise en scène » : ses vues écrivent « épisode »
+    const origines = this.type === 'serie' ? [] : [['haut', this.haut], ['unite', this.theatre ? null : this.unite]].map(([niveau, mot]) => [VOCAB_NOMS[choix[niveau][0]], mot]).filter(([d, mot]) => mot && d !== mot);
+    this._origines = origines.length ? new RegExp(origines.map(([d]) => d.s).join('|'), 'i') : null;
+    this.mots = this.change || autres.length ? [...tout, ...origines.flatMap(([d, mot]) => vocabRegles(d, mot)), ...vocabRegles(VOCAB_NOMS.saison, this.haut), ...vocabRegles(VOCAB_NOMS.episode, this.unite), ...autres] : null;
     if (this.mots) this._observer();
   },
+
+  // « Toutes » les saisons, « Tous » les livres : le premier choix d'un filtre
+  get toutes() { return this.haut && !this.haut.f ? 'Tous' : 'Toutes'; },
 
   // « S2E05 » devient « L2 · Ch05 » (roman), « Acte 2 » (film) ou « A2 · Pl.05 » (BD), selon les mots choisis
   code(saison, numero) {
@@ -194,8 +253,80 @@ const Roman = {
     return this.plusieurs || this.type === 'serie' ? `${this.haut.l}${saison} · ${n}` : n;
   },
 
+  // L'app dit « séquence » plutôt que « scène » dans ses propres phrases, jamais dans un titre ou un nom écrit par l'auteur
   traduire(texte) {
     if (!texte || !this.mots) return texte;
+    const t = this._traduire(texte);
+    return t === texte || !this._propres.size ? t : this._saufPropres(texte, t);
+  },
+
+  // Les textes de l'auteur que la traduction changerait, relevés dans chaque réponse du serveur
+  _propres: new Set(),
+  _motifs: null,
+
+  retenir(v, cle = '', prof = 0) {
+    if (!this.mots || prof > 8) return;
+    // Le nom d'une version est une phrase de l'app, sauf ce qu'elle cite : « Avant le remplacement de « décor » dans la série »
+    if (cle === 'motif' && typeof v === 'string') { this.retenir(v.match(/« (.+) »/)?.[1] || '', 'texte', prof + 1); return; }
+    if (typeof v === 'string') {
+      if (!CHAMPS_AUTEUR.has(cle) || v.length < 3 || v.length > 2000 || !(ROMAN_TOUCHE.test(v) || this._origines?.test(v))) return;
+      const t = v.trim();
+      // « Scène 3 » ou « décor », seuls, sont d'abord des mots de l'app
+      if (this._propres.has(t) || /^(saison|épisode|scène|planche|séquence|script|chapitre|livre|album|acte)s?\s*\d*$/i.test(t) || /^(décor|réplique|sitcom)s?$/.test(t) || this._traduire(t) === t) return;
+      this._propres.add(t);
+      this._motifs = null;
+    } else if (Array.isArray(v)) {
+      // Une ligne de tableau serrée ([mots, répliques, « CUISINE »]) : ses textes sont des lieux ou des titres
+      if (typeof v[0] !== 'number') v.forEach(x => this.retenir(x, cle, prof + 1));
+      else v.forEach(x => { if (typeof x === 'string') this.retenir(x, 'lieu', prof + 1); });
+    } else if (v && typeof v === 'object') Object.entries(v).forEach(([k, x]) => this.retenir(x, k, prof + 1));
+  },
+
+  // Les notes du projet : leur nom dit ce qu'elles contiennent, et beaucoup sont des listes rangées dans un texte
+  retenirNotes(notes) {
+    if (!this.mots) return;
+    for (const [cle, v] of Object.entries(notes || {})) {
+      if (typeof v !== 'string' || v.length > 20000 || ['interface', 'mise-en-page'].includes(cle) || cle.startsWith('brouillon:')) continue;
+      const contenu = /^[[{]/.test(v) ? (() => { try { return JSON.parse(v); } catch (e) { return v; } })() : v;
+      this.retenir(contenu, 'texte');
+    }
+  },
+
+  // Rien que des mots que l'app emploie aussi : « La scène », « Nouveau décor »
+  _banal: t => !t.toLowerCase().replace(/[’']/g, "' ").split(/\s+/).some(m => m && !ROMAN_BANAL.test(m)),
+
+  _saufPropres(texte, traduit) {
+    const nu = texte.trim();
+    if (this._propres.has(nu)) return texte;
+    // Un long texte coupé à l'écran (« Le début du résumé… »)
+    const debut = nu.replace(/\s*(…|\.\.\.)$/, '');
+    this._motifs ??= [...this._propres].sort((a, b) => b.length - a.length).map(p => {
+      const exact = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      // « La scène » est aussi une tournure de l'app : elle compte comme un titre derrière un tiret, un symbole ou un guillemet, ou par sa majuscule en pleine phrase
+      const place = `[^\\p{L}\\p{N}\\s'’.,;!?]\\s*${/^\p{Lu}/u.test(p) ? '|[\\p{Ll}\\p{N},]\\s+' : ''}`;
+      return [p, this._banal(p) ? new RegExp(`(^\\s*(?=${exact}\\s*[»”")(·—–…])|${place})${exact}(?=\\s*(?:$|[»”")(·—–,…]))`, 'gu') : new RegExp(`(^|[^\\p{L}\\p{N}])${exact}(?![\\p{L}\\p{N}])`, 'gu')];
+    });
+    const gardes = [];
+    let t = texte;
+    for (const [p, motif] of this._motifs) {
+      if (debut.length >= 25 && p.length > debut.length && p.includes(debut)) return texte;
+      if (t.includes(p)) t = t.replace(motif, (m, avant) => { gardes.push(p); return `${avant}\uE000${gardes.length - 1}\uE001`; });
+    }
+    // Un titre coupé au bout d'une ligne (« Ch. 3 · Le décor de l'enfa… ») : ce qui en reste n'est pas traduit non plus
+    const bout = t.replace(/\s*(…|\.\.\.)?\s*$/, ''), coupe = /(…|\.\.\.)\s*$/.test(t);
+    for (const [p] of this._motifs) {
+      const i = bout.lastIndexOf(p.slice(0, 8)), reste = bout.slice(i);
+      // « La planche », seule, est un intertitre de l'app, même si un titre commence par ces mots
+      if (i === 0 && !coupe && this._banal(reste)) continue;
+      if (i < 0 || reste.length < 8 || reste.length >= p.length || !p.startsWith(reste) || (!(coupe && !this._banal(reste)) && !/(^|[—–·:«“"(])\s*$/.test(bout.slice(0, i)))) continue;
+      gardes.push(reste);
+      t = `${t.slice(0, i)}\uE000${gardes.length - 1}\uE001${t.slice(bout.length)}`;
+      break;
+    }
+    return gardes.length ? this._traduire(t).replace(/\uE000(\d+)\uE001/g, (m, i) => gardes[i]) : traduit;
+  },
+
+  _traduire(texte) {
     // Les abréviations seules dans une case : « S1 », « E05 », les en-têtes « Sa. » et « Ep »
     const seul = texte.match(/^(\s*)(?:S(\d{1,2})|E(\d{1,3})|(Sa\.)|(Ep\.?|Ép\.?))(\s*)$/);
     if (seul) {
@@ -203,9 +334,11 @@ const Roman = {
       const coeur = s ? `${this.haut.l}${s}` : e ? this.code(1, Number(e)).replace(/^.* · /, '') : sa ? this.haut.abr : this.unite.abr;
       return a + coeur + b;
     }
+    if (!/s[ée]rie|saison|[ée]pisode|sc[èe]ne|d[ée]cor|script|r[ée]plique|sitcom|S\d+E\d+|Sa\.|[EÉ]p/i.test(texte) && !this._origines?.test(texte)) return texte;
     let t = texte;
     for (const [motif, remplace] of this.mots) t = t.replace(motif, remplace);
-    return t.replace(/\bS(\d{1,2})E(\d{1,3})\b/g, (m, s, e) => this.code(Number(s), Number(e)));
+    // « 2 épisode(s) » : « 2 lieu(x) », « 2 tableau(x) »
+    return vocabAccorder(t).replace(/(?<=lieu|tableau)\(s\)/gi, '(x)').replace(/\bS(\d{1,2})E(\d{1,3})\b/g, (m, s, e) => this.code(Number(s), Number(e)));
   },
 
   _attributs(el) {
@@ -234,6 +367,11 @@ const Roman = {
   _observer() {
     this._noeud(document.body);
     document.title = this.traduire(document.title);
+    // Les questions du système (« Supprimer cet épisode ? ») ne sont pas dans la page : elles se traduisent au passage
+    for (const nom of ['confirm', 'prompt', 'alert']) {
+      const vrai = window[nom];
+      window[nom] = (question, ...suite) => vrai.call(window, this.traduire(String(question ?? '')), ...suite);
+    }
     new MutationObserver(liste => liste.forEach(m => {
       if (m.type === 'characterData') this._noeud(m.target);
       else if (m.type === 'attributes') this._noeud(m.target);

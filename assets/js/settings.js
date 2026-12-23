@@ -13,7 +13,7 @@ const Settings = {
     return parseInt(localStorage.getItem(cleProjet('cfg_mots_par_minute')) || '175', 10);
   },
   set motsParMinute(v) {
-    localStorage.setItem(cleProjet('cfg_mots_par_minute'), parseInt(v, 10));
+    if (!retenir(cleProjet('cfg_mots_par_minute'), parseInt(v, 10))) toast('Réglage non retenu : le stockage de l\'app est plein.', 'error');
   },
 
   async init() {
@@ -105,7 +105,7 @@ const Settings = {
         </div>
         <div class="settings-duration-head">
           <label>Mots par minute</label>
-          <span id="label-mpm">${this.motsParMinute} mots/min</span>
+          <span id="label-mpm">${accorder(this.motsParMinute, 'mots')}/min</span>
         </div>
         <input type="range" id="slider-mpm"
           min="100" max="300" step="5"
@@ -123,7 +123,7 @@ const Settings = {
   onMpmChange(val) {
     this.motsParMinute = val;
     const lbl = document.getElementById('label-mpm');
-    if (lbl) lbl.textContent = `${val} mots/min`;
+    if (lbl) lbl.textContent = `${accorder(val, 'mots')}/min`;
     // Répercuter immédiatement sur les modules déjà chargés
     if (typeof Episodes !== 'undefined' && Episodes.data?.length) Episodes.render();
     if (typeof Analyse !== 'undefined' && Analyse.data) Analyse.rendreVue();
@@ -213,7 +213,7 @@ const Settings = {
       </div>
 
       <div class="maintenance-details">
-        <div><span>Stats spécialisées</span><strong>${stats.tables?.scenes || 0} scènes · ${stats.tables?.lieux || 0} lieux · ${stats.tables?.personnages || 0} persos</strong></div>
+        <div><span>Stats spécialisées</span><strong>${accorder(stats.tables?.scenes || 0, 'scènes')} · ${stats.tables?.lieux || 0} lieux · ${stats.tables?.personnages || 0} persos</strong></div>
         <div><span>Personnages</span><strong>${incoherences.personnages_detectes_absents || 0} détectés absents · ${incoherences.personnages_presents_non_detectes || 0} présents non détectés</strong></div>
         <div><span>Décors</span><strong>${incoherences.lieux_detectes_absents || 0} détectés absents · ${incoherences.lieux_presents_non_detectes || 0} présents non détectés</strong></div>
         <div><span>Batch local</span><strong>${local.verify} à vérifier · ${local.ignored} pas comme erreur</strong></div>
@@ -319,7 +319,7 @@ const Settings = {
     const btn = document.getElementById('btn-sauvegarde');
     if (btn) btn.disabled = true;
     try {
-      const res = await api.post('sauvegardes', {});
+      const res = await api.essai.post('sauvegardes', {});
       if (res.error) throw new Error(res.error);
       toast('Sauvegarde créée', 'success');
       await this.loadSauvegardes();
@@ -351,7 +351,7 @@ const Settings = {
       .join('');
 
     el.innerHTML = `
-      <p class="settings-card-subtitle">Un nom n'est rattaché à un personnage que s'il correspond exactement, ou via un alias. Tout le reste attend ici ta décision. Après un changement, relance la réanalyse depuis Batch pour mettre à jour les épisodes.</p>
+      <p class="settings-card-subtitle">Un nom n'est rattaché à un personnage que s'il correspond exactement, ou via un alias. Tout le reste attend ici ta décision. L'app relit aussitôt les épisodes qui citent ce nom.</p>
 
       <div class="noms-titre">${nonReconnus.length} nom${nonReconnus.length > 1 ? 's' : ''} à traiter</div>
       ${nonReconnus.map((n, i) => `
@@ -399,7 +399,7 @@ const Settings = {
   },
 
   async enregistrerRegleNom(nom, regle, personnageId = null) {
-    const res = await api.post('noms', { nom, regle, personnage_id: personnageId });
+    const res = await api.essai.post('noms', { nom, regle, personnage_id: personnageId });
     if (res.error) {
       toast(res.error, 'error');
       return;
@@ -422,53 +422,6 @@ const Settings = {
     await this.loadNoms();
   },
 
-  async addSaison() {
-    const num = this.saisons.length + 1;
-    const colors = ['#e74c3c','#3498db','#2ecc71','#f39c12','#9b59b6','#1abc9c','#e67e22','#e91e63'];
-    await api.post('saisons', {
-      numero: num,
-      nom: `Saison ${num}`,
-      couleur: colors[(num - 1) % colors.length]
-    });
-    toast('Saison créée', 'success');
-    await this.init();
-  },
-
-  async updateSaison(id, data) {
-    const s = this.saisons.find(x => x.id == id);
-    if (!s) return;
-    await api.put(`saisons/${id}`, { ...s, ...data });
-    await this.init();
-  },
-
-  async deleteSaison(id) {
-    if (!confirm('Supprimer cette saison et TOUS ses épisodes ?')) return;
-    await api.delete(`saisons/${id}`);
-    toast('Saison supprimée', 'info');
-    await this.init();
-  },
-
-  async addLieu() {
-    const nom = prompt('Nom du lieu (ex: Appartement de Lisa)');
-    if (!nom?.trim()) return;
-    await api.post('lieux', { nom: nom.trim(), description: '' });
-    toast('Lieu ajouté', 'success');
-    await this.init();
-  },
-
-  async updateLieu(id, data) {
-    const l = this.lieux.find(x => x.id == id);
-    if (!l) return;
-    await api.put(`lieux/${id}`, { ...l, ...data });
-  },
-
-  async deleteLieu(id) {
-    if (!confirm('Supprimer ce lieu ?')) return;
-    await api.delete(`lieux/${id}`);
-    toast('Lieu supprimé', 'info');
-    await this.init();
-  },
-
   async exportJSON() {
     try {
       const [episodes, personnages, themes, lieux, saisons] = await Promise.all([
@@ -480,7 +433,7 @@ const Settings = {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `sitcom-writer-${new Date().toISOString().slice(0,10)}.json`;
+      a.download = `continuite-${jourLocal()}.json`;
       a.click();
       URL.revokeObjectURL(url);
       toast('Export JSON téléchargé', 'success');

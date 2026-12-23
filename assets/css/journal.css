@@ -45,7 +45,7 @@
 .filter-pill.active {
   background: var(--accent);
   border-color: var(--accent);
-  color: #000;
+  color: var(--sur-accent);
   font-weight: 700;
 }
 
@@ -170,7 +170,7 @@
   border-radius: 3px;
   padding: 2px 6px;
   font-size: 11px;
-  max-width: 200px;
+  max-width: min(420px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -187,7 +187,7 @@
   border-radius: 3px;
   padding: 2px 6px;
   font-size: 11px;
-  max-width: 200px;
+  max-width: min(420px, 100%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

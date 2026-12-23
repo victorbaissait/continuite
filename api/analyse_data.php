@@ -37,15 +37,33 @@ function handleAnalyseNotes(PDO $db, string $method, array $body): void {
             echo json_encode(['error' => 'Clé manquante']);
             return;
         }
-        if ($valeur === null || $valeur === '') {
-            $db->prepare('DELETE FROM analyse_notes WHERE cle = ?')->execute([$cle]);
-        } else {
-            $db->prepare('
-                INSERT INTO analyse_notes (cle, valeur) VALUES (?, ?)
-                ON CONFLICT(cle) DO UPDATE SET valeur = excluded.valeur
-            ')->execute([$cle, (string)$valeur]);
-        }
-        echo json_encode(['ok' => true]);
+        if ($valeur !== null && !is_scalar($valeur)) throw new RequeteInvalide('Cette note doit être du texte.');
+        // « avant » : ce que l'écran croyait enregistré. Si une autre fenêtre a écrit entre-temps, rien n'est remplacé :
+        // l'écran reçoit l'autre version et réunit les deux
+        $reponse = toutOuRien($db, function () use ($db, $cle, $valeur, $body): array {
+            $reponse = ['ok' => true];
+            if (array_key_exists('avant', $body)) {
+                $st = $db->prepare('SELECT valeur FROM analyse_notes WHERE cle = ?');
+                $st->execute([$cle]);
+                $la = $st->fetchColumn();
+                $la = $la === false ? '' : (string)$la;
+                if ($la !== (string)(is_scalar($body['avant']) ? $body['avant'] : '') && $la !== (string)$valeur) {
+                    // Deux textes ne se mélangent pas : celui de l'autre fenêtre reste dans les Versions
+                    if (!preg_match('/^brouillon:(\d+)$/', $cle, $m)) return ['ok' => false, 'ailleurs' => $la];
+                    if (trim($la) !== '' && garderVersion($db, (int)$m[1], $la, 'Écrit dans une autre fenêtre')) $reponse['version'] = true;
+                }
+            }
+            if ($valeur === null || $valeur === '') {
+                $db->prepare('DELETE FROM analyse_notes WHERE cle = ?')->execute([$cle]);
+            } else {
+                $db->prepare('
+                    INSERT INTO analyse_notes (cle, valeur) VALUES (?, ?)
+                    ON CONFLICT(cle) DO UPDATE SET valeur = excluded.valeur
+                ')->execute([$cle, (string)$valeur]);
+            }
+            return $reponse;
+        });
+        echo json_encode($reponse);
         return;
     }
 
@@ -56,19 +74,23 @@ function handleAnalyseNotes(PDO $db, string $method, array $body): void {
 // Change dès qu'une donnée utilisée par l'analyse change
 function empreinteAnalyse(PDO $db): string {
     $requetes = [
-        "SELECT COUNT(*), MAX(updated_at), SUM(nb_pages), SUM(avancement), GROUP_CONCAT(jet) FROM episodes",
-        "SELECT COUNT(*), MAX(analysed_at) FROM episode_stats",
-        "SELECT COUNT(*), SUM(present), SUM(nb_repliques) FROM episode_personnages",
-        "SELECT COUNT(*), GROUP_CONCAT(statut) FROM episode_lieux",
-        "SELECT COUNT(*) FROM episode_themes",
-        "SELECT GROUP_CONCAT(id || prenom || COALESCE(nom, '') || COALESCE(nom_affichage, '') || est_principal) FROM personnages",
-        "SELECT GROUP_CONCAT(id || nom || est_principal || COALESCE(premiere_apparition_episode_id, '')) FROM lieux",
-        "SELECT GROUP_CONCAT(nom_normalise || regle || COALESCE(personnage_id, '')) FROM noms_regles",
-        "SELECT GROUP_CONCAT(id || COALESCE(nom, '') || couleur) FROM saisons",
-        "SELECT GROUP_CONCAT(cle) FROM analyse_notes WHERE cle LIKE 'expression-perso:%'",
+        "SELECT id, saison_id, numero_episode, titre, nb_pages, avancement, jet, updated_at, LENGTH(texte_episode) FROM episodes ORDER BY id",
+        "SELECT episode_id, analysed_at, nb_mots, nb_repliques_total, duree_estimee_min FROM episode_stats ORDER BY episode_id",
+        "SELECT episode_id, personnage_id, present, nb_repliques FROM episode_personnages ORDER BY 1, 2",
+        "SELECT episode_id, lieu_id, statut FROM episode_lieux ORDER BY 1, 2",
+        "SELECT episode_id, nom, nb_repliques FROM episode_extras ORDER BY 1, 2",
+        "SELECT episode_id, theme_id, intensite FROM episode_themes ORDER BY 1, 2",
+        "SELECT id, nom, couleur FROM themes ORDER BY id",
+        "SELECT id, prenom, nom, nom_affichage, est_principal FROM personnages ORDER BY id",
+        "SELECT id, nom, est_principal, premiere_apparition_episode_id FROM lieux ORDER BY id",
+        "SELECT nom_normalise, regle, personnage_id FROM noms_regles ORDER BY 1",
+        "SELECT id, numero, nom, couleur FROM saisons ORDER BY id",
+        "SELECT cle FROM analyse_notes WHERE cle LIKE 'expression-perso:%' ORDER BY cle",
     ];
-    $valeurs = array_map(fn($sql) => $db->query($sql)->fetch(PDO::FETCH_NUM), $requetes);
-    return md5('v7' . json_encode($valeurs));
+    $h = hash_init('md5');
+    hash_update($h, 'v10');
+    foreach ($requetes as $sql) hash_update($h, serialize($db->query($sql)->fetchAll(PDO::FETCH_NUM)));
+    return hash_final($h);
 }
 
 function handleAnalyseData(PDO $db): void {
@@ -125,7 +147,7 @@ function construireDonneesAnalyse(PDO $db): array {
                 $persos[$k] = ($persos[$k] ?? 0) + (int)$p['nb_repliques'];
             }
         }
-        $lieuxEpisode[$r['episode_id']][$r['lieu_id']] = [(int)$r['nb_scenes'], (int)$r['nb_repliques'], (int)$r['nb_mots'], (int)$r['duree_min'], (object)$persos];
+        $lieuxEpisode[$r['episode_id']][$r['lieu_id']] = [(int)$r['nb_scenes'], (int)$r['nb_repliques'], (int)$r['nb_mots'], (float)$r['duree_min'], (object)$persos];
     }
 
     $listePersos = []; $indexPersos = [];
@@ -192,7 +214,7 @@ function construireDonneesAnalyse(PDO $db): array {
             'id' => (int)$e['id'], 'sa' => (int)$e['saison_numero'], 'n' => (int)$e['numero_episode'], 't' => (string)$e['titre'],
             'x' => trim((string)$e['texte_episode']) !== '' ? 1 : 0,
             'm' => (int)($st['nb_mots'] ?? 0), 'p' => (int)$e['nb_pages'], 'r' => (int)($st['nb_repliques_total'] ?? 0),
-            'd' => (int)($st['duree_estimee_min'] ?? 0), 'av' => (int)$e['avancement'], 'fin' => $e['jet'] === 'Final' ? 1 : 0,
+            'd' => (int)($st['duree_estimee_min'] ?? 0), 'av' => (int)$e['avancement'], 'fin' => in_array($e['jet'], JETS_FINIS, true) ? 1 : 0,
             'th' => $th, 'pr' => $pr, 'sc' => $sc, 'w' => $w, 'li' => (object)$li,
         ];
     }
@@ -275,8 +297,8 @@ function construireDonneesAnalyse(PDO $db): array {
 
 function normaliserMotAnalyse(string $mot): string {
     return str_replace(
-        ['é','è','ê','ë','à','â','ä','î','ï','ô','ö','ù','û','ü','ç','œ','æ'],
-        ['e','e','e','e','a','a','a','i','i','o','o','u','u','u','c','oe','ae'],
+        ['é','è','ê','ë','à','â','ä','î','ï','ô','ö','ù','û','ü','ç','œ','æ','á','ã','å','í','ì','ó','ò','õ','ú','ñ','ÿ'],
+        ['e','e','e','e','a','a','a','i','i','o','o','u','u','u','c','oe','ae','a','a','a','i','i','o','o','o','u','n','y'],
         $mot
     );
 }
@@ -286,31 +308,56 @@ function normaliserExpression(string $texte): string {
     return implode(' ', $trouves[0]);
 }
 
-// Les suites de 3 à 6 mots qui reviennent dans plusieurs épisodes
+// Les suites de 3 à 6 mots qui reviennent dans plusieurs épisodes. Une suite ne revient que si ses deux morceaux, sans le dernier mot et sans
+// le premier, reviennent aussi : on avance d'un mot à la fois sans garder les autres, et un million de mots tient en peu de mémoire
 function detecterExpressions(array $lignes): array {
-    $stop = array_flip(explode(' ', ANALYSE_VOIX_STOP));
-    $episodesParSuite = [];
-    foreach ($lignes as [$epId, , , $phrase]) {
-        $mots = explode(' ', $phrase);
-        $nb = count($mots);
-        for ($taille = 3; $taille <= 6; $taille++) {
-            for ($i = 0; $i + $taille <= $nb; $i++) {
-                $suite = implode(' ', array_slice($mots, $i, $taille));
-                $episodesParSuite[$suite][$epId] = true;
+    // À chaque place d'une ligne, le numéro de la suite qui y commence ; 0 si elle est trop rare
+    $places = array_map(fn($l) => explode(' ', $l[3]), $lignes);
+    $trouvees = $numeros = [];
+    for ($taille = 1; $taille <= 6; $taille++) {
+        // Impair et plus grand que tous les numéros : deux morceaux donnent une clé unique, et des clés bien réparties
+        $pas = count($numeros) + 1 | 1;
+        $numeros = $episodes = $dernier = $debut = [];
+        foreach ($places as $k => $avant) {
+            $ep = $lignes[$k][0];
+            $suites = [];
+            for ($i = 0, $n = count($avant) - ($taille > 1 ? 1 : 0); $i < $n; $i++) {
+                if ($taille > 1 && (!$avant[$i] || !$avant[$i + 1])) { $suites[] = 0; continue; }
+                $cle = $taille > 1 ? $avant[$i] * $pas + $avant[$i + 1] : $avant[$i];
+                if (!isset($numeros[$cle])) {
+                    $x = $numeros[$cle] = count($numeros) + 1;
+                    [$episodes[$x], $dernier[$x], $debut[$x]] = [1, $ep, $k << 24 | $i];
+                } elseif ($dernier[$x = $numeros[$cle]] !== $ep) {
+                    $episodes[$x]++;
+                    $dernier[$x] = $ep;
+                }
+                $suites[] = $x;
             }
+            $places[$k] = $suites;
         }
+        // Une ligne où deux places voisines ne reviennent plus n'a rien de plus long à donner
+        foreach ($places as $k => $suites) {
+            $voisines = false;
+            $avant = 0;
+            foreach ($suites as $i => $x) {
+                if ($x && $episodes[$x] < ANALYSE_EXPRESSIONS_EPISODES_MIN) $suites[$i] = $x = 0;
+                $voisines = $voisines || ($x && $avant);
+                $avant = $x;
+            }
+            if ($voisines) $places[$k] = $suites; else unset($places[$k]);
+        }
+        if ($taille >= 3) foreach ($episodes as $x => $n) if ($n >= ANALYSE_EXPRESSIONS_EPISODES_MIN) $trouvees[] = [-$n * $taille, $debut[$x] >> 24, $taille, $debut[$x] & 0xFFFFFF];
     }
+    unset($places, $numeros, $episodes, $dernier, $debut);
 
+    // Les plus longues et les plus répandues d'abord ; à égalité, dans l'ordre du texte. Il y faut au moins un mot qui dise quelque chose
+    sort($trouvees);
+    $stop = array_flip(explode(' ', ANALYSE_VOIX_STOP));
     $scores = [];
-    foreach ($episodesParSuite as $suite => $eps) {
-        $nbEp = count($eps);
-        if ($nbEp < ANALYSE_EXPRESSIONS_EPISODES_MIN) continue;
-        $mots = explode(' ', (string)$suite);
-        $parlants = array_filter($mots, fn($m) => mb_strlen($m) >= 4 && !isset($stop[$m]));
-        if ($parlants) $scores[$suite] = $nbEp * count($mots);
+    foreach ($trouvees as [$score, $k, $taille, $i]) {
+        $mots = array_slice(explode(' ', $lignes[$k][3]), $i, $taille);
+        if (array_filter($mots, fn($m) => mb_strlen($m) >= 4 && !isset($stop[$m]))) $scores[implode(' ', $mots)] = -$score;
     }
-    unset($episodesParSuite);
-    arsort($scores);
 
     // Retire les morceaux d'une expression plus longue déjà retenue
     $retenues = [];
@@ -328,10 +375,11 @@ function detecterExpressions(array $lignes): array {
 // Les voix comparées : la liste choisie pour la série d'origine, sinon les cinq personnages qui parlent le plus
 function voixDuProjet(PDO $db): array {
     $personnages = $db->query('SELECT * FROM personnages')->fetchAll();
+    $courts = nomsCourts($personnages);
     $parNom = [];
     foreach ($db->query('SELECT nom, SUM(nb_repliques) AS n FROM episode_stat_personnages GROUP BY nom')->fetchAll() as $r) {
-        if (!matcherPersonnageDepuisNom((string)$r['nom'], $personnages)) continue;
-        $cle = preg_split('/\s+/', trim((string)$r['nom']))[0];
+        if (!($p = matcherPersonnageDepuisNom((string)$r['nom'], $personnages))) continue;
+        $cle = mb_strtoupper($courts[(int)$p['id']]);
         $parNom[$cle] = ($parNom[$cle] ?? 0) + (int)$r['n'];
     }
     arsort($parNom);
@@ -342,10 +390,11 @@ function voixDuProjet(PDO $db): array {
 function lireDialoguesAnalyse(PDO $db, array $episodes, array $mesExpressions, array $personnages): array {
     $resultat = [];
     $identifies = [];
-    $nomParleur = function(string $nom) use (&$identifies, $personnages): array {
+    $courts = nomsCourts($personnages);
+    $nomParleur = function(string $nom) use (&$identifies, $personnages, $courts): array {
         if (!isset($identifies[$nom])) {
             $m = matcherPersonnageDepuisNom($nom, $personnages);
-            $identifies[$nom] = $m ? [$m['prenom'], true] : [mb_convert_case($nom, MB_CASE_TITLE, 'UTF-8'), false];
+            $identifies[$nom] = $m ? [$courts[(int)$m['id']], true] : [mb_convert_case($nom, MB_CASE_TITLE, 'UTF-8'), false];
         }
         return $identifies[$nom];
     };
@@ -355,61 +404,42 @@ function lireDialoguesAnalyse(PDO $db, array $episodes, array $mesExpressions, a
 
     foreach ($episodes as $e) {
         $detail = ['action' => 0, 'expressions' => [], 'voix' => [], 'parole' => [], 'repliques' => []];
-        $courant = null;
-        $parleur = null;
-        $identifie = false;
-        $nouvelle = false;
-        $texte = preg_replace('/\/\*.*?\*\//s', '', normaliserScript((string)$e['texte_episode']));
-
-        foreach (explode("\n", $texte) as $ligne) {
-            $ligne = trim($ligne);
-            if ($ligne === '') { $courant = null; continue; }
-            if (preg_match('/^(INT|EXT)\b/u', $ligne) || preg_match('/^\(.*\)$/u', $ligne)) continue;
-
-            if (preg_match("/^([A-ZÀ-Ý][A-ZÀ-Ý '\\-0-9]{1,35})(\\s*\\(.*\\))?$/u", $ligne, $m)) {
-                $courant = preg_split('/\s+/', trim($m[1]))[0];
-                [$parleur, $identifie] = $nomParleur(trim($m[1]));
-                $nouvelle = true;
-                continue;
-            }
-            if ($courant === null) {
+        // La lecture de l'analyse : les répliques comptées ici sont celles des autres vues
+        foreach (lireLignesEpisode((string)$e['texte_episode'])['lignes'] as [, $nom, $ligne]) {
+            if ($nom === null) {
                 $detail['action'] += count(preg_split('/\s+/u', $ligne, -1, PREG_SPLIT_NO_EMPTY));
                 continue;
             }
-
             preg_match_all("/[a-zà-ÿœ]+(?:'[a-zà-ÿœ]+)?/u", mb_strtolower($ligne, 'UTF-8'), $trouves);
-            $mots = $trouves[0];
-            $phrase = str_replace("'", ' ', implode(' ', $mots));
-            if ($phrase !== '') $lignes[] = [(int)$e['id'], $parleur, count($mots), $phrase];
-
-            if ($identifie) {
-                // Une réplique peut courir sur plusieurs lignes : on compte les prises de parole
-                if ($nouvelle) $detail['repliques'][$parleur] = ($detail['repliques'][$parleur] ?? 0) + 1;
-                foreach ($mots as $mot) {
-                    $pos = strrpos($mot, "'");
-                    if ($pos !== false) $mot = substr($mot, $pos + 1);
-                    $detail['parole'][$parleur][$mot] = ($detail['parole'][$parleur][$mot] ?? 0) + 1;
+            $phrase = str_replace("'", ' ', implode(' ', $trouves[0]));
+            $mots = array_map(fn($m) => ($pos = strrpos($m, "'")) === false ? $m : substr($m, $pos + 1), $trouves[0]);
+            // « PAUL ET LÉA » : chacun l'a dite
+            foreach (nomsReunis($nom) ?: [$nom] as $n) {
+                [$parleur, $identifie] = $nomParleur($n);
+                $courant = mb_strtoupper($parleur);
+                if ($phrase !== '') $lignes[] = [(int)$e['id'], $parleur, count($mots), $phrase];
+                if ($identifie) {
+                    $detail['repliques'][$parleur] = ($detail['repliques'][$parleur] ?? 0) + 1;
+                    foreach ($mots as $mot) $detail['parole'][$parleur][$mot] = ($detail['parole'][$parleur][$mot] ?? 0) + 1;
+                }
+                if (in_array($courant, $voixProjet, true)) {
+                    $detail['voix'][$courant] ??= ['repliques' => 0, 'mots' => []];
+                    $detail['voix'][$courant]['repliques']++;
+                    foreach ($mots as $mot) {
+                        $detail['voix'][$courant]['mots'][$mot] = ($detail['voix'][$courant]['mots'][$mot] ?? 0) + 1;
+                        $global[$courant][$mot] = ($global[$courant][$mot] ?? 0) + 1;
+                    }
                 }
             }
-
-            if (in_array($courant, $voixProjet, true)) {
-                if (!isset($detail['voix'][$courant])) $detail['voix'][$courant] = ['repliques' => 0, 'mots' => []];
-                if ($nouvelle) $detail['voix'][$courant]['repliques']++;
-                foreach ($mots as $mot) {
-                    $pos = strrpos($mot, "'");
-                    if ($pos !== false) $mot = substr($mot, $pos + 1);
-                    $detail['voix'][$courant]['mots'][$mot] = ($detail['voix'][$courant]['mots'][$mot] ?? 0) + 1;
-                    $global[$courant][$mot] = ($global[$courant][$mot] ?? 0) + 1;
-                }
-            }
-            $nouvelle = false;
         }
         $resultat[$e['id']] = $detail;
     }
 
-    // La détection est longue : on ne la refait que si un script a changé
+    // La détection est longue : on ne la refait que si une réplique a changé, ou si une nouvelle version les lit autrement
     $cheminDetection = dirname(DB_PATH) . '/analyse-expressions.json';
-    $empreinteTextes = md5(json_encode(array_column($episodes, 'texte_episode')) . empreinteProse());
+    $h = hash_init('md5');
+    foreach ($lignes as [$epId, , , $phrase]) hash_update($h, "$epId $phrase\n");
+    $empreinteTextes = hash_final($h);
     $detection = is_file($cheminDetection) ? json_decode((string)file_get_contents($cheminDetection), true) : null;
     if (($detection['empreinte'] ?? '') === $empreinteTextes) {
         $detectees = $detection['expressions'];

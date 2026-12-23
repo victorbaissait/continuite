@@ -70,13 +70,24 @@ $method = $_SERVER['REQUEST_METHOD'];
 $body = [];
 // Un projet envoyé en entier se lit par morceaux plus loin, jamais d'un bloc en mémoire
 if (in_array($method, ['POST', 'PUT']) && trim($path, '/') !== 'projets/apercu_import') {
-    $raw = file_get_contents('php://input');
+    $raw = accentsEntiers((string)file_get_contents('php://input'));
     if ($raw) $body = json_decode($raw, true) ?? [];
     // FormData (upload)
     if (empty($body) && !empty($_POST)) $body = $_POST;
+    // « 12 » ou « "texte" » est du JSON valable, mais aucune route n'en attend
+    if (!is_array($body)) $body = [];
 }
 
 try {
+    foreach (['couleur', 'couleur_identite'] as $c) {
+        if (isset($body[$c]) && (!is_string($body[$c]) || !preg_match(COULEUR_SURE, $body[$c]))) throw new RequeteInvalide('Cette couleur n\'est pas valable.');
+    }
+    // Une date du calendrier, ou rien : « 31 février » fausserait la frise et les âges
+    $dates = array_intersect_key($body, array_flip(['date_diege', 'date_debut_ecriture', 'date_fin_ecriture', 'date_naissance', 'date_flashback_origine']));
+    foreach (is_array($body['plages'] ?? null) ? $body['plages'] : [] as $p) if (is_array($p)) $dates = [...array_values($dates), $p['date'] ?? null, $p['date_flashback_origine'] ?? null];
+    foreach ($dates as $d) {
+        if ($d !== null && $d !== '' && !dateReelle($d)) throw new RequeteInvalide('Cette date n\'existe pas' . (is_string($d) ? ' : « ' . mb_substr($d, 0, 20) . ' »' : '') . '. L\'année s\'écrit avec quatre chiffres.');
+    }
     if (explode('/', trim($path, '/'))[0] === 'projets') {
         handleProjets($method, explode('/', trim($path, '/')), $body);
         exit;
@@ -88,6 +99,7 @@ try {
     }
     $db = getDB();
     if (PROJET_ROMAN || in_array(PROJET_TYPE, ['bd', 'theatre', 'jeu'], true)) contexteProse($db);
+    relireScripts($db);
     route($db, $method, $path, $body);
 } catch (Throwable $e) {
     error_log((string)$e);
@@ -101,6 +113,10 @@ try {
         exit;
     }
     http_response_code(500);
+    if ($panne = panneBase($e)) {
+        echo json_encode(['error' => $panne]);
+        exit;
+    }
     $enLocal = in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true);
     // Jamais le chemin des fichiers de l'app dans un message
     $message = str_replace([dirname(__DIR__) . DIRECTORY_SEPARATOR, dirname(__DIR__)], '', $e->getMessage());

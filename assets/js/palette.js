@@ -31,7 +31,7 @@ const Palette = {
     });
   },
 
-  _plat: t => String(t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, ''),
+  _plat: t => sansAccent(t),
 
   basculer() {
     if (this.ouverte) this.fermer();
@@ -40,7 +40,11 @@ const Palette = {
 
   async _elements() {
     const el = [];
-    const ajouter = (groupe, label, action, detail = '', mots = '') => el.push({ groupe, label, detail, action, cle: this._plat(`${label} ${detail} ${groupe} ${mots}`) });
+    // On cherche aussi les mots affichés : « nouveau chapitre » et « ch03 » dans un roman
+    const ajouter = (groupe, label, action, detail = '', mots = '') => {
+      const vu = Roman.traduire(label);
+      el.push({ groupe, label, detail, action, vu, cle: this._plat(`${label} ${detail} ${groupe} ${mots}${vu === label && !Roman.mots ? '' : ` ${vu} ${Roman.traduire(groupe)}`}`) });
+    };
 
     // Commandes
     ajouter('Commande', 'Nouvel épisode', async () => { await ouvrirOnglet('episodes'); Episodes.openNewEpisode(); });
@@ -80,23 +84,26 @@ const Palette = {
     const serie = async vue => { await ouvrirOnglet('ecriture'); Ecriture.portee = 'serie'; Ecriture.vue = vue; Ecriture.rendre(); };
     const episode = async vue => { if (!(await brouillon())) return; Ecriture.portee = 'episode'; Ecriture.vue = vue; Ecriture.rendre(); };
     const config = async () => { await ouvrirOnglet('settings'); };
+    // Une fonction n'est proposée que si sa vue existe dans ce type de projet et n'est pas masquée
+    const vue = (portee, k) => Interface.vuesEcritureVisibles(portee).some(([x]) => x === k);
+    const [parVersions, parBrouillon, parExport] = [vue('episode', 'versions'), vue('episode', 'brouillon'), vue('serie', 'export')];
     const fonctions = [
-      ['Chutier : les scènes coupées', async () => { await episode('versions'); for (let i = 0; i < 40 && !document.querySelector('.ver-barre'); i++) await new Promise(r => setTimeout(r, 100)); Versions.chutier(); }, 'scènes supprimées coupées anciennes versions récupérer'],
-      ['Rejouer l\'écriture (film des versions)', async () => { await episode('versions'); for (let i = 0; i < 40 && !document.querySelector('.ver-barre'); i++) await new Promise(r => setTimeout(r, 100)); Versions.film(); }, 'historique évolution versions'],
-      ['Prompteur', async () => { if (await brouillon()) Prompteur.depuisTexte(document.getElementById('ec-brouillon').value, Ecriture._titreEp()); }, 'défilement téléprompteur lire à voix haute enregistrer'],
-      ['Sprint de 25 minutes', async () => { if (!(await brouillon())) return; if (!document.querySelector('.ec-focus')) Ecriture.basculerFocus(); Sprint.basculer(); }, 'chronomètre minuteur pomodoro séance'],
-      ['Bruit de fond (pluie, café)', async () => { if (!(await brouillon())) return; if (!document.querySelector('.ec-focus')) Ecriture.basculerFocus(); Ambiance.suivante(); }, 'ambiance son concentration musique'],
-      ['Contraintes d\'écriture', async () => { if (!(await brouillon())) return; Ecriture._contraintesOuvert = true; Ecriture._majContraintes(); document.getElementById('ec-contraintes')?.scrollIntoView({ block: 'center' }); }, 'oulipo règle jeu défi'],
-      ['Écouter le brouillon à voix haute', async () => { if (await brouillon()) Ecriture.ecouter(); }, 'lire lecture voix synthèse'],
-      ['Figer une version (révisions en couleur)', async () => { if (await brouillon()) Ecriture.figerRevisionBrouillon(); }, 'révision couleur bleue rose tournage'],
-      ['Objets oubliés (fusils de Tchekhov)', async () => { Ecriture.memFiltre = 'objets'; await serie('memoire'); }, 'tchekhov objet accessoire jamais revenu'],
-      ['Ton année d\'écriture', () => serie('annee'), 'bilan rétrospective statistiques'],
-      ['Feuille de style', () => serie('style'), 'typographie guillemets apostrophes orthographe graphies noms'],
-      ['Ouvertures et fins des épisodes', () => serie('accroches'), 'cold open teaser générique accroche dernière réplique fin répétée'],
-      ['Lisibilité (pavés d\'action)', () => serie('lisibilite'), 'pavés densité dix premières pages'],
-      ['Tension (roman)', () => serie('rythme'), 'courbe rythme suspense'],
-      ['PDF à annoter', async () => { await serie('export'); for (let i = 0; i < 60 && !document.querySelector('#ec-export .an-carte'); i++) await new Promise(r => setTimeout(r, 100)); Export.pdfAnnoter(); }, 'relecture papier stylo marge numéros de ligne'],
-      ['Dossier de présentation', async () => { await serie('export'); for (let i = 0; i < 60 && !document.querySelector('#ec-export .an-carte'); i++) await new Promise(r => setTimeout(r, 100)); Export.dossier(); }, 'pitch producteur éditeur one page'],
+      ['Chutier : les scènes coupées', async () => { await episode('versions'); for (let i = 0; i < 40 && !document.querySelector('.ver-barre'); i++) await new Promise(r => setTimeout(r, 100)); Versions.chutier(); }, 'scènes supprimées coupées anciennes versions récupérer', parVersions && ['serie', 'film'].includes(Roman.type)],
+      ['Rejouer l\'écriture (film des versions)', async () => { await episode('versions'); for (let i = 0; i < 40 && !document.querySelector('.ver-barre'); i++) await new Promise(r => setTimeout(r, 100)); Versions.film(); }, 'historique évolution versions', parVersions],
+      ['Prompteur', async () => { if (await brouillon()) await Prompteur.depuisTexte(document.getElementById('ec-brouillon').value, Ecriture._titreEp()); }, 'défilement téléprompteur lire à voix haute enregistrer', parBrouillon],
+      ['Sprint de 25 minutes', async () => { if (!(await brouillon())) return; if (!document.querySelector('.ec-focus')) Ecriture.basculerFocus(); Sprint.basculer(); }, 'chronomètre minuteur pomodoro séance', parBrouillon],
+      ['Bruit de fond (pluie, café)', async () => { if (!(await brouillon())) return; if (!document.querySelector('.ec-focus')) Ecriture.basculerFocus(); Ambiance.suivante(); }, 'ambiance son concentration musique', parBrouillon],
+      ['Contraintes d\'écriture', async () => { if (!(await brouillon())) return; Ecriture._contraintesOuvert = true; Ecriture._majContraintes(); document.getElementById('ec-contraintes')?.scrollIntoView({ block: 'center' }); }, 'oulipo règle jeu défi', parBrouillon],
+      ['Écouter le brouillon à voix haute', async () => { if (await brouillon()) Ecriture.ecouter(); }, 'lire lecture voix synthèse', parBrouillon],
+      ['Figer une version (révisions en couleur)', async () => { if (await brouillon()) Ecriture.figerRevisionBrouillon(); }, 'révision couleur bleue rose tournage', parBrouillon],
+      ['Objets oubliés (fusils de Tchekhov)', async () => { Ecriture.memFiltre = 'objets'; await serie('memoire'); }, 'tchekhov objet accessoire jamais revenu', vue('serie', 'memoire')],
+      ['Ton année d\'écriture', () => serie('annee'), 'bilan rétrospective statistiques', vue('serie', 'annee')],
+      ['Feuille de style', () => serie('style'), 'typographie guillemets apostrophes orthographe graphies noms', vue('serie', 'style')],
+      ['Ouvertures et fins des épisodes', () => serie('accroches'), 'cold open teaser générique accroche dernière réplique fin répétée', vue('serie', 'accroches')],
+      ['Lisibilité (pavés d\'action)', () => serie('lisibilite'), 'pavés densité dix premières pages', vue('serie', 'lisibilite')],
+      ['Tension (roman)', () => serie('rythme'), 'courbe rythme suspense', vue('serie', 'rythme')],
+      ['PDF à annoter', async () => { await serie('export'); for (let i = 0; i < 60 && !document.querySelector('#ec-export .an-carte'); i++) await new Promise(r => setTimeout(r, 100)); Export.pdfAnnoter(); }, 'relecture papier stylo marge numéros de ligne', parExport],
+      ['Dossier de présentation', async () => { await serie('export'); for (let i = 0; i < 60 && !document.querySelector('#ec-export .an-carte'); i++) await new Promise(r => setTimeout(r, 100)); Export.dossier(); }, 'pitch producteur éditeur one page', parExport],
       ['Anachronismes', async () => { await ouvrirOnglet('frise'); Frise.setView('reperes'); }, 'époque date objet moderne'],
       ['Photo de casting', async () => { await ouvrirOnglet('personnages'); Personnages.choisirVue('fiches'); }, 'image comédien acteur fiche'],
       ['Registres de langue (tu, vous, argot)', async () => { await ouvrirOnglet('analyse'); Analyse.aller('voix'); }, 'tutoiement vouvoiement argot soutenu voix'],
@@ -110,7 +117,7 @@ const Palette = {
       ['Raccourcis clavier', async () => { Bureau._raccourcisOuvert = true; await config(); }, 'touches clavier personnaliser'],
       ['Mes réglages dans un fichier', config, 'exporter importer réglages'],
     );
-    for (const [l, action, mots] of fonctions) ajouter('Fonction', l, action, '', mots);
+    for (const [l, action, mots, possible = true] of fonctions) if (possible) ajouter('Fonction', l, action, '', mots);
 
     // Épisodes, personnages, projets
     const [episodes, personnages, projets] = await Promise.all([
@@ -135,6 +142,7 @@ const Palette = {
   async ouvrir() {
     if (this.ouverte) return;
     this.ouverte = true;
+    this._retour = document.activeElement;
     const fond = document.createElement('div');
     fond.className = 'pa-fond';
     fond.id = 'pa-fond';
@@ -153,16 +161,19 @@ const Palette = {
     if (this.ouverte) this.filtrer(champ.value);
   },
 
+  // On revient où on écrivait, curseur compris
   fermer() {
     this.ouverte = false;
     document.getElementById('pa-fond')?.remove();
+    if (this._retour?.isConnected && this._retour !== document.body) this._retour.focus({ preventScroll: true });
+    this._retour = null;
   },
 
   filtrer(q) {
     const termes = this._plat(q).split(/\s+/).filter(Boolean);
     const score = x => {
       if (!termes.length) return x.groupe === 'Commande' || x.groupe === 'Onglet' ? 0 : 1;
-      const label = this._plat(x.label);
+      const label = this._plat(x.vu);
       return (label.startsWith(termes[0]) ? 0 : 1) + (x.groupe === 'Fiche épisode' ? 0.5 : 0);
     };
     this.filtres = this.elements.filter(x => termes.every(t => x.cle.includes(t)))
@@ -192,6 +203,8 @@ const Palette = {
     const x = this.filtres[i];
     if (!x) return;
     this.fermer();
+    // Un formulaire commencé derrière la palette ne disparaît pas sans demander
+    if (modal.ouverte() && !modal.demanderFermeture()) return;
     try { await x.action(); } catch (e) { toast(e.message || 'Impossible', 'error'); }
   },
 };

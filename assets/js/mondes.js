@@ -21,6 +21,7 @@ const Portable = {
   nom: '',
   envoi: false,
   portee: 'tout',
+  autrui: false,
 
   async rendrePanel() {
     const slot = document.getElementById('portable-panel');
@@ -48,7 +49,7 @@ const Portable = {
 
   _lienExport() {
     const p = ['dessins', 'photos', 'voix', 'cartes'].map(g => `&${g}=${this.garder[g] ? 1 : 0}`).join('');
-    return `${API_BASE}projets/exporter&slug=${encodeURIComponent(PROJET)}${p}&portee=${this.portee}`;
+    return `${API_BASE}projets/exporter&slug=${encodeURIComponent(PROJET)}${p}&portee=${this.portee}${this.autrui && this.portee === 'tout' ? '&autrui=1' : ''}`;
   },
 
   rendre() {
@@ -60,7 +61,7 @@ const Portable = {
       return `<label class="mep-coche"><input type="checkbox" ${this.garder[g] && n ? 'checked' : ''} ${n ? '' : 'disabled'} onchange="Portable.regler('${g}', this.checked)"><span>${label} (${n})<small>${octetsLisibles(t?.[g]?.taille || 0)}</small></span></label>`;
     };
     const r = this.recu;
-    const nomActuel = t?.nom || 'ce projet';
+    const nomActuel = t?.nom || Projets.actuel()?.nom || 'ce projet';
     slot.innerHTML = `
       <div class="pt-grille">
         <section class="pt-bloc" aria-labelledby="pt-exp-titre">
@@ -74,6 +75,7 @@ const Portable = {
               <option value="bible" ${this.portee === 'bible' ? 'selected' : ''}>La bible et le monde, sans aucun texte</option>
             </select>
             ${this.portee !== 'tout' ? `<p class="an-note">${this.portee === 'bible' ? 'Personnages, décors, relations, cartes, encyclopédie, chronologie et secrets, sans les épisodes : de quoi faire écrire un coauteur dans ton univers.' : 'Les autres saisons restent ici. Les dessins et les voix ne partent que pour les épisodes gardés ; les analyses se recalculent à l\'ouverture.'}</p>` : ''}
+            ${this.portee === 'tout' ? `<label class="mep-coche"><input type="checkbox" ${this.autrui ? 'checked' : ''} onchange="Portable.autrui = this.checked; Portable.rendre()"><span>C'est pour quelqu'un d'autre<small>${this.autrui ? 'Sans tes lecteurs, ton journal, ni ce qui reste des épisodes supprimés' : 'Sinon, copie exacte : lecteurs, journal et anciens brouillons compris'}</small></span></label>` : ''}
             ${ligne('dessins', 'Dessins du storyboard')}
             ${ligne('photos', 'Photos du casting et fiches dessinées')}
             ${ligne('voix', 'Voix enregistrées')}
@@ -131,7 +133,7 @@ const Portable = {
     if (!this.recu) return;
     this.comparaison = 'chargement';
     this.rendre();
-    const r = await api.post('projets/comparer', { jeton: this.recu.jeton, slug: PROJET }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
+    const r = await api.essai.post('projets/comparer', { jeton: this.recu.jeton, slug: PROJET }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
     if (r.error) { toast(r.error, 'error'); this.comparaison = null; this.mode = 'nouveau'; this.rendre(); return; }
     this.comparaison = r;
     // Par défaut : on garde ce qui est ici, on ajoute ce qui n'existe que dans le fichier
@@ -165,8 +167,8 @@ const Portable = {
         <thead><tr><th>Épisode</th><th>Différence</th><th>Garder</th></tr></thead>
         <tbody>${utiles.map(e => `<tr>
           <td><strong>${esc(code(e))}</strong><br><span class="an-note">${esc(e.titre_ici || e.titre_la || 'Sans titre')}</span></td>
-          <td>${e.etat === 'ici' ? 'Seulement ici' : e.etat === 'la' ? `Seulement dans le fichier${e.mots_la ? ` · ${e.mots_la} mots` : ''}`
-            : `${esc(e.champs.join(', '))}${e.script ? `<br><span class="an-note">Script : ${e.mots_ici} → ${e.mots_la} mots · +${e.script.ajoutees} / −${e.script.retirees} lignes${e.script.exemple ? ` · « ${esc(e.script.exemple)} »` : ''}</span>` : ''}`}</td>
+          <td>${e.etat === 'ici' ? 'Seulement ici' : e.etat === 'la' ? `Seulement dans le fichier${e.mots_la ? ` · ${accorder(e.mots_la, 'mots')}` : ''}`
+            : `${esc(e.champs.join(', '))}${e.script ? `<br><span class="an-note">Script : ${e.mots_ici} → ${accorder(e.mots_la, 'mots')} · +${e.script.ajoutees} / −${e.script.retirees} lignes${e.script.exemple ? ` · « ${esc(e.script.exemple)} »` : ''}</span>` : ''}`}</td>
           <td>${e.etat === 'ici' ? '<span class="an-note">reste tel quel</span>'
             : e.etat === 'la' ? `${choix(e, 'la', 'Ajouter')}${choix(e, 'ici', 'Ignorer')}`
             : `${choix(e, 'ici', `Le mien`)}${choix(e, 'la', 'Celui du fichier')}`}</td>
@@ -185,10 +187,10 @@ const Portable = {
     const pris = Object.values(this.choixFusion).filter(v => v === 'la').length;
     if (!pris && !this.ajoutsFusion.personnages.size && !this.ajoutsFusion.lieux.size) { toast('Rien à fusionner : tout est gardé tel quel.', 'info'); return; }
     if (!confirm(`Prendre ${pris} épisode(s) du fichier, et ajouter ${this.ajoutsFusion.personnages.size} personnage(s) et ${this.ajoutsFusion.lieux.size} lieu(x) ? Les textes remplacés restent dans les Versions.`)) return;
+    if (!await peutPartir()) return;
     this.envoi = true;
     this.rendre();
-    if (typeof Ecriture !== 'undefined') await Ecriture.viderNotes?.();
-    const r = await api.post('projets/fusionner', { jeton: this.recu.jeton, slug: PROJET, choix: this.choixFusion,
+    const r = await api.essai.post('projets/fusionner', { jeton: this.recu.jeton, slug: PROJET, choix: this.choixFusion,
       personnages: [...this.ajoutsFusion.personnages], lieux: [...this.ajoutsFusion.lieux] }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
     this.envoi = false;
     if (r.error) { toast(r.error, 'error'); this.rendre(); return; }
@@ -217,7 +219,7 @@ const Portable = {
       if (!r.ok || j.error) throw new Error(j.error || 'Fichier refusé.');
       this.recu = j;
       this.nom = j.existe ? `${j.nom} (importé)` : j.nom;
-      this.mode = 'nouveau';
+      this.mode = Projets.actuel()?.panne ? 'remplacer' : 'nouveau';
     } catch (e) {
       this.recu = null;
       toast(e.message, 'error');
@@ -229,12 +231,12 @@ const Portable = {
   async importer() {
     const r = this.recu;
     if (!r || this.envoi) return;
-    const nomActuel = this.tailles?.nom || 'ce projet';
+    const nomActuel = this.tailles?.nom || Projets.actuel()?.nom || 'ce projet';
     if (this.mode === 'remplacer' && !confirm(`Remplacer « ${nomActuel} » par « ${r.nom} » ? L'ancienne version ira dans la corbeille des projets.`)) return;
+    if (this.mode === 'remplacer' && !await peutPartir()) return;
     this.envoi = true;
     this.rendre();
-    if (typeof Ecriture !== 'undefined') await Ecriture.viderNotes();
-    const res = await api.post('projets/importer', { jeton: r.jeton, mode: this.mode, slug: PROJET, nom: this.mode === 'nouveau' ? this.nom.trim() : '' }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
+    const res = await api.essai.post('projets/importer', { jeton: r.jeton, mode: this.mode, slug: PROJET, nom: this.mode === 'nouveau' ? this.nom.trim() : '' }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
     this.envoi = false;
     if (res.error) {
       toast(res.error, 'error');
@@ -467,7 +469,14 @@ const Cartes = {
       return;
     }
     if (c?.monde && !this._mondes.has(c.id)) {
-      this._chargerMonde(c.id).then(() => this.rendre());
+      if (this._echecs.has(c.id)) {
+        // Sans l'histoire et les fiches déjà écrites, en saisir de nouvelles effacerait les anciennes
+        slot.innerHTML = this._barre(c) + `<div class="empty-state"><div class="empty-title">Impossible de lire ce monde</div>
+          <div class="empty-sub">Rien n'est perdu : ses fiches et son histoire sont toujours enregistrées.</div>
+          <button type="button" class="btn btn-primary" onclick="Cartes._echecs.delete('${c.id}'); Cartes.rendre()">Réessayer</button></div>`;
+        return;
+      }
+      this._chargements[c.id] ??= this._chargerMonde(c.id).finally(() => { delete this._chargements[c.id]; this.rendre(); });
       return;
     }
     slot.innerHTML = this._barre(c) + (c ? this._carte(c) : this._vide());
@@ -475,6 +484,9 @@ const Cartes = {
   },
 
   // Le monde dessiné (ses villes, ses royaumes, ses noms) et les fiches de son encyclopédie
+  _echecs: new Set(),
+  _chargements: {},
+
   async _chargerMonde(id) {
     let etat = null, fiches = {};
     try {
@@ -482,7 +494,7 @@ const Cartes = {
       this._histoires.set(id, { evenements: h?.evenements || [], gens: h?.gens || [] });
       etat = Monde.lire(d);
       fiches = f && typeof f === 'object' && !Array.isArray(f) ? f : {};
-    } catch (e) {}
+    } catch (e) { this._echecs.add(id); return; }
     const elements = [];
     if (etat) {
       etat.royaumes.forEach(k => {
@@ -508,7 +520,7 @@ const Cartes = {
         </div>
         ${c ? `<div class="an-ligne" role="group" aria-label="Saison">
           <span class="an-label">${esc(motNiveau(true))}</span>
-          ${pil(this.saison === 0, 'Toutes', 'Cartes.choisirSaison(0)')}
+          ${pil(this.saison === 0, Roman.toutes, 'Cartes.choisirSaison(0)')}
           ${this.saisons.map(s => pil(this.saison === +s.numero, `${s.numero}`, `Cartes.choisirSaison(${+s.numero})`, s.nom)).join('')}
         </div>` : ''}
       </div>`;
@@ -635,14 +647,13 @@ const Cartes = {
   _noterHistoire(c, maj, redessiner = true) {
     const h = this._histoire(c);
     maj(h);
-    if (redessiner) this.rendre();
-    clearTimeout(this._minuteurHistoire);
-    const id = c.id;
-    this._minuteurHistoire = setTimeout(async () => {
-      const r = await api.post('cartes', { action: 'histoire', id, histoire: this._histoires.get(id) }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
-      if (r.error) { toast(r.error, 'error'); return; }
+    if (redessiner) Saisie.apres(this);
+    const id = c.id, cle = `histoire:${id}`;
+    Attentes.plusTard(cle, async () => {
+      const r = await api.essai.post('cartes', { action: 'histoire', id, histoire: this._histoires.get(id) });
+      if (r.error) return !aReessayer(r);
       const etat = document.getElementById('ct-h-etat');
-      if (etat) etat.textContent = 'Enregistré';
+      if (etat && this.id === id && !Attentes._minuteurs.has(cle)) etat.textContent = 'Enregistré';
     }, 500);
   },
 
@@ -656,6 +667,7 @@ const Cartes = {
     this._noterHistoire(c, h => {
       if (h.evenements.length >= 300) { toast('300 événements au plus.', 'error'); return; }
       h.evenements.push({ id: idMonde(), an: +an, titre: titre.slice(0, 120), texte: '', lieu });
+      Saisie.vider('ct-ev-an', 'ct-ev-titre', 'ct-ev-lieu');
       h.evenements.sort((a, b) => a.an - b.an);
     });
   },
@@ -706,7 +718,7 @@ const Cartes = {
       ${evs.length ? `<ol class="ct-ev-liste">${evs.map(e => `<li>
         <div class="ct-ev-tete">
           <input type="number" step="1" value="${e.an}" aria-label="Année" onchange="Cartes.modifierEvenement('${e.id}', 'an', this.value, true)">
-          <input id="ct-ev-${e.id}" type="text" maxlength="120" value="${esc(e.titre)}" aria-label="Titre" oninput="Cartes.modifierEvenement('${e.id}', 'titre', this.value)" onchange="Cartes.rendre()">
+          <input id="ct-ev-${e.id}" type="text" maxlength="120" value="${esc(e.titre)}" aria-label="Titre" oninput="Cartes.modifierEvenement('${e.id}', 'titre', this.value)" onchange="Saisie.apres(Cartes)">
           <select aria-label="Lieu" onchange="Cartes.modifierEvenement('${e.id}', 'lieu', this.value, true)">${options(e.lieu)}</select>
           <button type="button" class="btn btn-ghost btn-sm" aria-label="Supprimer ${esc(e.titre)}" onclick="Cartes.retirerEvenement('${e.id}')">✕</button>
         </div>
@@ -795,7 +807,7 @@ const Cartes = {
       ${sel ? `<section class="ct-bloc ct-personne" aria-labelledby="ct-g-titre">
         <div class="ct-entete"><h3 id="ct-g-titre" class="ct-titre">${esc(sel.nom)}</h3><button type="button" class="btn btn-ghost btn-sm" onclick="Cartes.retirerPersonne('${sel.id}')">Supprimer</button></div>
         <div class="ct-g-grille">
-          <label>Nom<input type="text" maxlength="60" value="${esc(sel.nom)}" oninput="Cartes.modifierPersonne('${sel.id}', 'nom', this.value)" onchange="Cartes.rendre()"></label>
+          <label>Nom<input type="text" maxlength="60" value="${esc(sel.nom)}" oninput="Cartes.modifierPersonne('${sel.id}', 'nom', this.value)" onchange="Saisie.apres(Cartes)"></label>
           <label>Personnage de la série<select onchange="Cartes.modifierPersonne('${sel.id}', 'perso', this.value, true)"><option value="">Aucun</option>${persosProjet.map(n => `<option ${n === sel.perso ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
           <label>Parent 1<select onchange="Cartes.modifierParent('${sel.id}', 0, this.value)">${opts(sel.parents[0] || '', sel.id)}</select></label>
           <label>Parent 2<select onchange="Cartes.modifierParent('${sel.id}', 1, this.value)">${opts(sel.parents[1] || '', sel.id)}</select></label>
@@ -825,6 +837,7 @@ const Cartes = {
       if (h.gens.length >= 200) { toast('200 personnes au plus.', 'error'); return; }
       h.gens.push({ id, nom: nom.slice(0, 60), perso: '', parents: parent && h.gens.some(g => g.id === parent) ? [parent] : [], conjoint: '', naissance: null, mort: null, royaume: h.gens.find(g => g.id === parent)?.royaume || '' });
       this.personne = id;
+      Saisie.vider('ct-g-nom', 'ct-g-parent');
     });
   },
 
@@ -852,7 +865,7 @@ const Cartes = {
     if (!c) return;
     const h = this._histoire(c);
     const descend = (de, cherche, prof = 0) => prof < 60 && h.gens.some(g => g.parents.includes(de) && (g.id === cherche || descend(g.id, cherche, prof + 1)));
-    if (valeur && (valeur === id || descend(id, valeur))) { toast('Impossible : ce serait son propre ancêtre.', 'error'); this.rendre(); return; }
+    if (valeur && (valeur === id || descend(id, valeur))) { toast('Impossible : ce serait son propre ancêtre.', 'error'); Saisie.apres(this); return; }
     this._noterHistoire(c, h2 => {
       const g = h2.gens.find(x => x.id === id);
       if (!g) return;
@@ -959,7 +972,7 @@ const Cartes = {
     this.fiche = this.fiche === cle ? null : cle;
     this.choisi = null;
     if (!this._persos) {
-      try { this._persos = (await DataStore.get('personnages')).map(p => (p.prenom || p.nom_affichage || '').trim()).filter(Boolean); } catch (e) { this._persos = []; }
+      try { this._persos = [...nomsCourts(await DataStore.get('personnages')).values()].filter(Boolean); } catch (e) { this._persos = []; }
     }
     this.rendre();
   },
@@ -973,31 +986,22 @@ const Cartes = {
     this._encyclos.set(c.id, fiches);
     const etat = document.getElementById('ct-fiche-etat');
     if (etat) etat.textContent = 'Modifié…';
-    this._attentes ??= new Map();
-    const k = `${c.id}|${cle}`;
-    clearTimeout(this._attentes.get(k));
-    if (tout) this._envoyerFiche(c.id, cle, true);
-    else this._attentes.set(k, setTimeout(() => this._envoyerFiche(c.id, cle), 600));
+    Attentes.plusTard(`fiche:${c.id}|${cle}`, () => this._envoyerFiche(c.id, cle, tout), tout ? 0 : 600);
   },
 
   async _envoyerFiche(id, cle, redessiner = false) {
-    this._attentes?.delete(`${id}|${cle}`);
     // Ce qui part est l'état local du moment : rien de ce qui est tapé pendant l'envoi n'est écrasé au retour
     const fiche = (this._encyclos.get(id) || {})[cle] || null;
-    const r = await api.post('cartes', { action: 'fiche', id, cle, fiche }).catch(() => ({ error: 'Le serveur ne répond pas.' }));
-    if (r.error) { toast(r.error, 'error'); return; }
+    const r = await api.essai.post('cartes', { action: 'fiche', id, cle, fiche });
+    if (r.error) return !aReessayer(r);
     const e = document.getElementById('ct-fiche-etat');
-    if (e && this.fiche === cle && !this._attentes?.has(`${id}|${cle}`)) e.textContent = 'Enregistré';
-    if (redessiner) this.rendre();
+    if (e && this.fiche === cle && !Attentes._minuteurs.has(`fiche:${id}|${cle}`)) e.textContent = 'Enregistré';
+    if (redessiner) Saisie.apres(this);
   },
 
   // Avant de quitter une fiche ou une carte, ce qui attend part tout de suite
   _viderFiches() {
-    (this._attentes || new Map()).forEach((minuteur, k) => {
-      clearTimeout(minuteur);
-      const [id, cle] = k.split('|');
-      this._envoyerFiche(id, cle);
-    });
+    Attentes.vider();
   },
 
   ajouterAFiche(champ, valeur) {
@@ -1084,12 +1088,12 @@ const Cartes = {
       pin.addEventListener('pointerdown', e => {
         if (e.button !== 0) return;
         const depart = { x: e.clientX, y: e.clientY };
-        let bouge = false;
+        let bouge = false, place = null;
         pin.setPointerCapture(e.pointerId);
         const move = ev => {
           if (!bouge && Math.hypot(ev.clientX - depart.x, ev.clientY - depart.y) < 4) return;
           bouge = true;
-          const p = pos(ev);
+          const p = place = pos(ev);
           pin.style.left = `${p.x * 100}%`;
           pin.style.top = `${p.y * 100}%`;
         };
@@ -1098,7 +1102,8 @@ const Cartes = {
           pin.removeEventListener('pointerup', fin);
           pin.removeEventListener('pointercancel', fin);
           if (bouge) {
-            const p = pos(ev);
+            // Un geste interrompu n'a plus de position : la dernière vue compte
+            const p = ev.type === 'pointercancel' ? place : pos(ev);
             this.epingler(pin.dataset.cle, p.x, p.y, true);
           } else {
             // Le premier clic redessine la carte : le double-clic natif se perdrait, on le reconnaît ici
@@ -1129,7 +1134,7 @@ const Cartes = {
   },
 
   async _envoyer(corps) {
-    const r = await api.post('cartes', corps).catch(() => ({ error: 'Le serveur ne répond pas.' }));
+    const r = await api.essai.post('cartes', corps).catch(() => ({ error: 'Le serveur ne répond pas.' }));
     if (r.error) { toast(r.error, 'error'); return null; }
     if (r.cartes) this.cartes = r.cartes;
     return r;
@@ -1215,11 +1220,8 @@ const Cartes = {
   async retirer() {
     const c = this.carte();
     if (!c || !confirm(`Supprimer la carte « ${c.nom} » et ses épingles ? Les lieux eux-mêmes ne sont pas touchés.`)) return;
-    (this._attentes || new Map()).forEach((minuteur, k) => {
-      if (!k.startsWith(`${c.id}|`)) return;
-      clearTimeout(minuteur);
-      this._attentes.delete(k);
-    });
+    [...Attentes._minuteurs.keys()].filter(k => k.startsWith(`fiche:${c.id}|`) || k === `histoire:${c.id}`).forEach(k => Attentes.oublier(k));
+    Monde.oublier(c.id);
     if (await this._envoyer({ action: 'retirer', id: c.id })) {
       this.pile = this.pile.filter(x => this.cartes.some(k => k.id === x));
       this.id = this.pile.pop() || this.cartes[0]?.id || null;
@@ -1322,6 +1324,8 @@ const Monde = {
   carte: null,
   outil: 'terre',
   pinceau: 6,
+  annulations: [],
+  sale: false,
   royaume: 1,
   annulations: [],
   sale: false,
@@ -1479,16 +1483,48 @@ const Monde = {
     return { ...e, h: e.h.slice(), f: e.f.slice(), r: e.r.slice(), rivieres: e.rivieres.map(t => t.map(p => [...p])), routes: e.routes.map(t => t.map(p => [...p])), villes: e.villes.map(v => ({ ...v })), noms: e.noms.map(v => ({ ...v })), royaumes: e.royaumes.map(k => ({ ...k })), calques: { ...e.calques } };
   },
 
+  // Quitter un monde sans enregistrer ne perd rien : les retouches attendent dans la page
+  _gardes: new Map(),
+
+  oublier(id) {
+    this._gardes.delete(id);
+    if (this.carte?.id === id) { this.sale = false; this.annulations = []; }
+  },
+
+  aGarder(ici = false) {
+    return (this.sale && this.annulations.length > 0) || (!ici && this._gardes.size > 0);
+  },
+
+  _mettreDeCote() {
+    if (this.carte && this.etat && this.aGarder(true)) this._gardes.set(this.carte.id, { etat: this.etat, annulations: this.annulations, sale: true, royaume: this.royaume });
+  },
+
   async monter(slot, carte) {
     this.slot = slot;
+    // Le monde qu'on vient de quitter (ou de redessiner) avec des retouches garde les siennes
+    if (this.carte?.id === carte.id && this.aGarder(true)) { this.carte = carte; this.rendre(); return; }
+    this._mettreDeCote();
     this.carte = carte;
     this.annulations = [];
     this.sale = false;
+    const garde = this._gardes.get(carte.id);
+    if (garde) {
+      this._gardes.delete(carte.id);
+      Object.assign(this, garde);
+      this.rendre();
+      return;
+    }
     slot.innerHTML = '<p class="an-note">Ouverture du monde…</p>';
-    let d = null;
-    try { d = await api.get(`cartes/monde&id=${carte.id}`); } catch (e) {}
-    this.etat = this.lire(d) || this.generer(Math.random().toString(36).slice(2, 8), 'continent');
-    if (!this.lire(d)) this.sale = true;
+    let d;
+    try { d = await api.get(`cartes/monde&id=${carte.id}`); } catch (e) {
+      // Repartir d'un monde au hasard effacerait le vrai au premier enregistrement
+      if (this.carte === carte && slot.isConnected) slot.innerHTML = `<div class="empty-state"><div class="empty-title">Impossible d'ouvrir ce monde</div><div class="empty-sub">Son dessin est toujours enregistré.</div><button type="button" class="btn btn-primary" onclick="Cartes.rendre()">Réessayer</button></div>`;
+      return;
+    }
+    if (this.carte !== carte || !slot.isConnected) return;
+    const lu = this.lire(d);
+    this.etat = lu || this.generer(Math.random().toString(36).slice(2, 8), 'continent');
+    this.sale = !lu;
     this.royaume = this.etat.royaumes[0]?.id || 1;
     this.rendre();
   },
@@ -1502,9 +1538,9 @@ const Monde = {
           <div class="ct-entete">
             <h3 class="an-label">${esc(this.carte.nom)}</h3>
             <div class="an-ligne">
-              <button type="button" class="btn btn-ghost btn-sm" ${this.annulations.length ? '' : 'disabled'} onclick="Monde.annuler()">↶ Annuler</button>
+              <button type="button" id="mo-annuler" class="btn btn-ghost btn-sm" ${this.annulations.length ? '' : 'disabled'} onclick="Monde.annuler()">↶ Annuler</button>
               <button type="button" class="btn btn-ghost btn-sm" onclick="Monde.telecharger()">⬇ Image</button>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="Monde.enregistrer(false)">${this.sale ? 'Enregistrer' : 'Enregistré'}</button>
+              <button type="button" id="mo-enregistrer" class="btn btn-secondary btn-sm" onclick="Monde.enregistrer(false)">${this.sale ? 'Enregistrer' : 'Enregistré'}</button>
               <button type="button" class="btn btn-primary btn-sm" onclick="Monde.enregistrer(true)">Épingler les lieux →</button>
             </div>
           </div>
@@ -1579,6 +1615,10 @@ const Monde = {
     this.annulations.push(this._copie(this.etat));
     if (this.annulations.length > 25) this.annulations.shift();
     this.sale = true;
+    // Une retouche qui ne redessine que la carte change aussi ses boutons
+    const [annuler, garder] = ['mo-annuler', 'mo-enregistrer'].map(id => document.getElementById(id));
+    if (annuler) annuler.disabled = false;
+    if (garder) garder.textContent = 'Enregistrer';
   },
 
   annuler() {
@@ -1604,12 +1644,12 @@ const Monde = {
     if (cle === 'style' && !MONDE_STYLES[v]) return;
     this._memo();
     this.etat[cle] = cle === 'titre' ? String(v).slice(0, 60) : v;
-    this.rendre();
+    Saisie.apres(this);
   },
 
   calque(cle, v) {
+    this._memo();
     this.etat.calques[cle] = v;
-    this.sale = true;
     this.dessiner();
   },
 
@@ -2031,13 +2071,26 @@ const Monde = {
 
   async enregistrer(epingler) {
     const id = this.carte.id;
-    const r1 = await Cartes._envoyer({ action: 'monde', id, etat: this.serialiser(this.etat) });
+    const etat = this.etat, dernier = this.annulations[this.annulations.length - 1], nombre = this.annulations.length;
+    // Le dessin et l'image partent du même instant, même si on continue à peindre ou qu'on change de monde pendant l'envoi
+    const donnees = this.serialiser(etat), image = this._image();
+    const r1 = await Cartes._envoyer({ action: 'monde', id, etat: donnees });
     if (!r1) return;
-    const r2 = await Cartes._envoyer({ action: 'image', id, ...this._image() });
+    const r2 = await Cartes._envoyer({ action: 'image', id, ...image });
     if (!r2) return;
-    this.sale = false;
-    this.annulations = [];
     Cartes._mondes.delete(id);
+    if (this.carte?.id !== id || this.etat !== etat) {
+      // Un autre monde est ouvert : celui-ci était gardé en mémoire tant qu'il n'était pas enregistré
+      const garde = this._gardes.get(id)?.annulations;
+      if (garde && garde.length === nombre && garde[nombre - 1] === dernier) this._gardes.delete(id);
+      toast('Monde enregistré.');
+      return;
+    }
+    // Une retouche faite pendant l'envoi reste à enregistrer
+    if (this.annulations.length === nombre && this.annulations[nombre - 1] === dernier) {
+      this.sale = false;
+      this.annulations = [];
+    }
     if (epingler) {
       Cartes.mode = 'epingler';
       Cartes.rendre();
@@ -2242,7 +2295,7 @@ const Graphe = {
       ...liens.filter(voit).map(l => {
         const A = pos.get(l.a), B = pos.get(l.b), k = `${l.a}|${l.b}`;
         const cls = eteint.has(k) || eteint.has(`${l.b}|${l.a}`) ? 'gr-eteint' : nouveau.has(k) || nouveau.has(`${l.b}|${l.a}`) ? 'gr-nouveau' : '';
-        return this._trait(l.a, l.b, A, B, `gr-lien ${cls}`, (1 + 13 * l.repliques / maxL).toFixed(1), `${l.a} et ${l.b} : ${l.repliques} répliques dans ${l.scenes} scène(s) partagée(s). Clic : son évolution`);
+        return this._trait(l.a, l.b, A, B, `gr-lien ${cls}`, (1 + 13 * l.repliques / maxL).toFixed(1), `${l.a} et ${l.b} : ${accorder(l.repliques, 'répliques')} dans ${l.scenes} scène(s) partagée(s). Clic : son évolution`);
       }),
     ].join('');
     const isoles = new Set(al.isoles.map(x => x.nom));
@@ -2250,8 +2303,8 @@ const Graphe = {
     const ronds = noms.filter(n => rep.get(n)).map(n => {
       const q = pos.get(n), v = rep.get(n), r = 9 + 26 * Math.sqrt(v / maxRep);
       const terne = this.focus && n !== this.focus && !liens.some(l => (l.a === n && l.b === this.focus) || (l.b === n && l.a === this.focus));
-      return `<g class="gr-noeud ${terne ? 'terne' : ''} ${isoles.has(n) ? 'isole' : ''}" tabindex="0" role="button" aria-label="${esc(n)} : ${v} répliques" onclick="Graphe.choisir(${esc(JSON.stringify(n))})" onkeydown="if (event.key === 'Enter') Graphe.choisir(${esc(JSON.stringify(n))})">
-        <circle cx="${q.x}" cy="${q.y}" r="${r.toFixed(1)}" fill="${esc(this._couleur(n))}"><title>${esc(n)} : ${v} répliques</title></circle>
+      return `<g class="gr-noeud ${terne ? 'terne' : ''} ${isoles.has(n) ? 'isole' : ''}" tabindex="0" role="button" aria-label="${esc(n)} : ${accorder(v, 'répliques')}" onclick="Graphe.choisir(${esc(JSON.stringify(n))})" onkeydown="if (event.key === 'Enter') Graphe.choisir(${esc(JSON.stringify(n))})">
+        <circle cx="${q.x}" cy="${q.y}" r="${r.toFixed(1)}" fill="${esc(this._couleur(n))}"><title>${esc(n)} : ${accorder(v, 'répliques')}</title></circle>
         <text x="${q.x}" y="${(q.y + r + 15).toFixed(1)}" text-anchor="middle">${esc(n)}</text></g>`;
     }).join('');
     const carte = (titre, cls, corps) => `<section class="ct-bloc gr-alerte ${cls}"><h3 class="an-label">${titre}</h3>${corps}</section>`;
@@ -2281,7 +2334,7 @@ const Graphe = {
           ${al.avant ? `<section class="ct-bloc"><p class="an-note">Comparé à ${esc(al.avant.titre)}.</p></section>` : '<section class="ct-bloc"><p class="an-note">Rien avant cette période : les changements apparaîtront à partir de la suivante.</p></section>'}
           ${al.avant ? carte('Duo qui s\'éteint', 'eteint', al.eteints.length ? al.eteints.slice(0, 4).map(x => `<p>${this._lienDuo(x.a, x.b)}<br><span class="an-note">${pct(x.p0)} des répliques partagées avant (${esc(al.avant.titre)}), ${pct(x.p1)} maintenant. Voulu, ou oublié ?</span></p>`).join('') : '<p class="an-note">Aucun : les duos tiennent.</p>') : ''}
           ${al.avant ? carte('Nouveau duo', 'nouveau', al.nouveaux.length ? al.nouveaux.slice(0, 4).map(x => `<p>${this._lienDuo(x.a, x.b)}<br><span class="an-note">${pct(x.p1)} des répliques partagées, presque rien avant.</span></p>`).join('') : '<p class="an-note">Pas de nouvelle relation sur cette période.</p>') : ''}
-          ${carte('Isolé', 'isole', al.isoles.length ? al.isoles.slice(0, 4).map(x => `<p><strong>${esc(x.nom)}</strong><br><span class="an-note">${x.repliques} répliques, mais ${x.liens ? 'un seul partenaire de scène' : 'aucune scène partagée'}.</span></p>`).join('') : '<p class="an-note">Personne n\'est laissé seul.</p>')}
+          ${carte('Isolé', 'isole', al.isoles.length ? al.isoles.slice(0, 4).map(x => `<p><strong>${esc(x.nom)}</strong><br><span class="an-note">${accorder(x.repliques, 'répliques')}, mais ${x.liens ? 'un seul partenaire de scène' : 'aucune scène partagée'}.</span></p>`).join('') : '<p class="an-note">Personne n\'est laissé seul.</p>')}
         </aside>
       </div>`;
   },
@@ -2388,7 +2441,7 @@ const Graphe = {
         ${loin.length ? loin.slice(0, 8).map(p => `<p>${this._lienDuo(p.a, p.b)}<br><span class="an-note">Dernière scène ensemble en ${esc(p.dernier.code)}. Depuis, ${p.depuis} épisode${p.depuis > 1 ? 's' : ''} où ils sont là tous les deux sans se croiser (${p.episodes} épisode${p.episodes > 1 ? 's' : ''} en tout).</span></p>`).join('') : '<p class="an-note">Aucun duo ne s\'est perdu de vue plus de deux épisodes.</p>'}
       </section>
       ${trous.length ? `<section class="ct-bloc gr-alerte"><h3 class="an-label">Longs silences passés</h3>
-        ${trous.slice(0, 5).map(p => `<p>${this._lienDuo(p.a, p.b)}<br><span class="an-note">Ils sont restés ${p.trou} épisodes côte à côte sans une scène ensemble, avant de se retrouver.</span></p>`).join('')}
+        ${trous.slice(0, 5).map(p => `<p>${this._lienDuo(p.a, p.b)}<br><span class="an-note">Ils sont restés ${accorder(p.trou, 'épisodes')} côte à côte sans une scène ensemble, avant de se retrouver.</span></p>`).join('')}
       </section>` : ''}`;
   },
 
@@ -2405,12 +2458,12 @@ const Graphe = {
         else if (vu) trou = [...trou, e];
       });
       const fin = trou.length >= 3 && trou.length >= pire.length;
-      if (trou.length > pire.length) pire = trou;
+      if (fin || trou.length > pire.length) pire = trou;
       if (pire.length >= 3) oublis.push({ n, de: pire[0].code, a: pire[pire.length - 1].code, nb: pire.length, fin });
     });
     oublis.sort((a, b) => b.nb - a.nb);
     return `<section class="ct-bloc gr-alerte eteint"><h3 class="an-label">Perdus de vue</h3>
-      ${oublis.length ? oublis.slice(0, 6).map(o => `<p><strong>${esc(o.n)}</strong><br><span class="an-note">${o.fin ? `n'apparaît plus depuis ${esc(o.de)} (${o.nb} épisodes). Parti pour de bon ?` : `${o.nb} épisodes sans apparaître, de ${esc(o.de)} à ${esc(o.a)}. Voulu, ou oublié ?`}</span></p>`).join('') : '<p class="an-note">Personne ne disparaît plus de deux épisodes de suite.</p>'}
+      ${oublis.length ? oublis.slice(0, 6).map(o => `<p><strong>${esc(o.n)}</strong><br><span class="an-note">${o.fin ? `n'apparaît plus depuis ${esc(o.de)} (${accorder(o.nb, 'épisodes')}). Parti pour de bon ?` : `${accorder(o.nb, 'épisodes')} sans apparaître, de ${esc(o.de)} à ${esc(o.a)}. Voulu, ou oublié ?`}</span></p>`).join('') : '<p class="an-note">Personne ne disparaît plus de deux épisodes de suite.</p>'}
     </section>`;
   },
 
@@ -2449,10 +2502,10 @@ const Graphe = {
         </div>
         <div class="an-ligne" role="group" aria-label="${esc(motNiveau(true))} (plusieurs choix possibles)">
           <span class="an-label">${esc(motNiveau(true))}</span>
-          ${pleines.length > 1 ? pil(toutes, 'Toutes', 'Graphe.toutesSaisons()') : ''}
+          ${pleines.length > 1 ? pil(toutes, Roman.toutes, 'Graphe.toutesSaisons()') : ''}
           ${pleines.map(x => pil(this.saisons.has(x.numero), `${x.numero}`, `Graphe.basculerSaison(${x.numero})`, `${x.nom || ''} · clic : ajouter ou retirer`)).join('')}
         </div>
-        ${pleines.length > 1 ? `<div class="an-ligne"><input type="range" class="gr-curseur" min="0" max="${pleines.length - 1}" value="${Math.max(0, seule)}" aria-label="Une seule ${esc(motNiveau().toLowerCase())}" oninput="Graphe.choisirSaison(Graphe._pleines()[this.value].numero)"><span class="an-note">Le curseur montre une ${esc(motNiveau().toLowerCase())} à la fois ; les boutons en ajoutent ou en retirent.</span></div>` : ''}
+        ${pleines.length > 1 ? `<div class="an-ligne"><input type="range" class="gr-curseur" min="0" max="${pleines.length - 1}" value="${Math.max(0, seule)}" aria-label="${Roman.toutes === 'Tous' ? 'Un seul' : 'Une seule'} ${esc(motNiveau().toLowerCase())}" oninput="Graphe.choisirSaison(Graphe._pleines()[this.value].numero)"><span class="an-note">Le curseur montre une ${esc(motNiveau().toLowerCase())} à la fois ; les boutons en ajoutent ou en retirent.</span></div>` : ''}
         <details class="gr-eps" ${this._epsOuvert ? 'open' : ''} ontoggle="Graphe._epsOuvert = this.open">
           <summary>Épisodes retenus : ${gardes} sur ${eps.length}${this.exclus.size && gardes < eps.length ? ' · <button type="button" class="btn btn-ghost btn-sm" onclick="event.preventDefault(); Graphe.toutRecocher()">Tout recocher</button>' : ''}</summary>
           ${parSaison}
@@ -2538,7 +2591,7 @@ const Graphe = {
       }
       const h = v ? Math.max(2, v.r / max * (H - 8)) : 0;
       const tous = parle.get(e.id) === 3;
-      const titre = `${e.code}${e.titre ? ` · ${e.titre}` : ''} : ${v ? `${v.r} répliques dans ${v.sc} scène(s) ensemble` : tous ? 'tous les deux présents, aucune scène ensemble' : 'pas tous les deux dans l\'épisode'}`;
+      const titre = `${e.code}${e.titre ? ` · ${e.titre}` : ''} : ${v ? `${accorder(v.r, 'répliques')} dans ${v.sc} scène(s) ensemble` : tous ? 'tous les deux présents, aucune scène ensemble' : 'pas tous les deux dans l\'épisode'}`;
       barres += `<rect x="${(i * w + w * 0.1).toFixed(2)}" y="${(H - h).toFixed(1)}" width="${Math.max(0.6, w * 0.8).toFixed(2)}" height="${h.toFixed(1)}" class="gr-c-barre ${choisis.has(e.id) ? '' : 'hors'}"><title>${esc(titre)}</title></rect>`;
       if (!v && tous) barres += `<rect x="${(i * w + w * 0.1).toFixed(2)}" y="${H - 3}" width="${Math.max(0.6, w * 0.8).toFixed(2)}" height="3" class="gr-c-manque ${choisis.has(e.id) ? '' : 'hors'}"><title>${esc(titre)}</title></rect>`;
     });
@@ -2565,9 +2618,9 @@ const Graphe = {
       </div>
       <svg class="gr-c-svg" viewBox="0 0 ${L} ${H}" preserveAspectRatio="none" role="img" aria-label="Répliques partagées par ${esc(a)} et ${esc(b)} dans chaque épisode">${reperes}${barres}</svg>
       <div class="gr-c-saisons" aria-hidden="true">${etiquettes}</div>
-      <p class="an-note">Sur la période choisie : ${totalPeriode} répliques dans ${epsPeriode} épisode(s) sur ${s.ids.length}.
+      <p class="an-note">Sur la période choisie : ${accorder(totalPeriode, 'répliques')} dans ${epsPeriode} épisode(s) sur ${s.ids.length}.
         ${dernier ? ` Dernière scène ensemble : <strong>${esc(dernier.code)}</strong>.` : ' Jamais dans la même scène.'}
-        ${silence.n >= 2 ? ` Plus long silence alors qu'ils sont tous les deux là : <strong>${silence.n} épisodes</strong> (${esc(silence.debut.code)} → ${esc(silence.fin.code)}).` : ''}
+        ${silence.n >= 2 ? ` Plus long silence alors qu'ils sont tous les deux là : <strong>${accorder(silence.n, 'épisodes')}</strong> (${esc(silence.debut.code)} → ${esc(silence.fin.code)}).` : ''}
         Les traits rouges au pied du graphe marquent ces épisodes sans scène commune ; en gris, hors de la période choisie.</p>
     </section>`;
   },

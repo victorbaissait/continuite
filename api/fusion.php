@@ -24,7 +24,18 @@ function baseRecue(string $jeton): PDO {
         fclose($in);
         fclose($out);
         $zip->close();
-        if ($ecrit > PORTABLE_MAX) { @unlink($base . '.part'); throw new RuntimeException('Le projet décompressé dépasse 512 Mo.'); }
+        if ($ecrit > PORTABLE_MAX) { @unlink($base . '.part'); throw new RuntimeException('Le projet décompressé dépasse 2 Go.'); }
+        try {
+            $copie = new PDO('sqlite:' . $base . '.part');
+            $copie->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+            retirerVues($copie);
+            assainirBase($copie);
+            $copie = null;
+        } catch (Throwable $e) {
+            $copie = null;
+            @unlink($base . '.part');
+            throw new RuntimeException('La base du projet reçu est abîmée.');
+        }
         rename($base . '.part', $base);
     }
     // En lecture seule. PHP 8.5 range ces réglages dans Pdo\Sqlite (les anciens noms y sont dépréciés) ; MAMP a souvent PHP 8.3
@@ -55,14 +66,14 @@ function episodesParCle(PDO $db): array {
 }
 
 function nbMots(string $t): int {
-    return count(preg_split('/\s+/u', trim($t), -1, PREG_SPLIT_NO_EMPTY));
+    return count(preg_split('/\s+/u', trim(sansCote($t)), -1, PREG_SPLIT_NO_EMPTY) ?: []);
 }
 
 // Les lignes ajoutées et retirées entre deux textes (en comptant les lignes répétées)
 function ecartLignes(string $ici, string $la): array {
     $compter = function (string $t) {
         $c = [];
-        foreach (preg_split('/\R/u', $t) as $l) { $l = trim($l); if ($l !== '') $c[$l] = ($c[$l] ?? 0) + 1; }
+        foreach (preg_split('/\R/u', sansBeat($t)) ?: [] as $l) { $l = trim($l); if ($l !== '') $c[$l] = ($c[$l] ?? 0) + 1; }
         return $c;
     };
     $a = $compter($ici); $b = $compter($la);
@@ -84,8 +95,8 @@ function comparerProjets(PDO $ici, PDO $la): array {
         if (!$y) { $episodes[] = $ligne + ['etat' => 'ici']; continue; }
         if (!$x) { $episodes[] = $ligne + ['etat' => 'la', 'mots_la' => nbMots((string)($y['texte_episode'] ?? ''))]; continue; }
         $champs = [];
-        foreach (FUSION_CHAMPS as $c => $label) if ((string)($x[$c] ?? '') !== (string)($y[$c] ?? '')) $champs[] = $label;
-        if ($x['brouillon'] !== $y['brouillon']) $champs[] = 'Brouillon';
+        foreach (FUSION_CHAMPS as $c => $label) if ((string)($x[$c] ?? '') !== (string)($y[$c] ?? '') && ($c !== 'texte_episode' || !memeTexte((string)$x[$c], (string)$y[$c]))) $champs[] = $label;
+        if (!memeTexte($x['brouillon'], $y['brouillon'])) $champs[] = 'Brouillon';
         if (!$champs) { $episodes[] = $ligne + ['etat' => 'identique']; continue; }
         $episodes[] = $ligne + ['etat' => 'different', 'champs' => $champs,
             'mots_ici' => nbMots((string)$x['texte_episode']), 'mots_la' => nbMots((string)$y['texte_episode']),
@@ -107,13 +118,43 @@ function comparerProjets(PDO $ici, PDO $la): array {
     return ['episodes' => $episodes, 'personnages' => array_values(array_unique($personnages)), 'lieux' => array_values(array_unique($lieux))];
 }
 
-// Applique les choix : « la » pour un épisode prend la version reçue ; les anciens textes partent dans les Versions
+// Applique les choix : « la » pour un épisode prend la version reçue ; les anciens textes partent dans les Versions.
+// Une case vide chez l'autre n'efface pas la tienne, et une copie du projet est faite avant de remplacer quoi que ce soit
 function fusionnerProjets(PDO $db, PDO $la, array $choix, array $personnages, array $lieux): array {
     $a = episodesParCle($db);
     $b = episodesParCle($la);
     $bilan = ['remplaces' => 0, 'ajoutes' => 0, 'personnages' => 0, 'lieux' => 0];
-    $db->beginTransaction();
+    if (array_filter($choix, fn($quoi, $cle) => $quoi === 'la' && isset($a[$cle], $b[$cle]), ARRAY_FILTER_USE_BOTH)) copieAvantSuppression($db);
+    debuterEcriture($db);
     try {
+        $avant = $db->query('SELECT id, prenom, nom, nom_affichage FROM personnages')->fetchAll();
+        $lues = presencesLues($db);
+        $decors = [];
+        // Les fiches d'abord : les répliques et les décors des épisodes reçus se rattachent à elles
+        $voulus = array_flip(array_map('mb_strtolower', array_map('strval', $personnages)));
+        $deja = array_flip(array_map(fn($p) => mb_strtolower(trim($p['prenom'] . ' ' . ($p['nom'] ?? ''))), lignesSures($db, 'SELECT prenom, nom FROM personnages')));
+        foreach (lignesSures($la, 'SELECT * FROM personnages') as $p) {
+            $nom = mb_strtolower(trim((string)$p['prenom'] . ' ' . (string)($p['nom'] ?? '')));
+            if (!isset($voulus[$nom]) || isset($deja[$nom]) || trim((string)$p['prenom']) === '') continue;
+            $db->prepare('INSERT INTO personnages (prenom, nom, couleur_identite, est_principal, sexe, age, date_naissance, profession, caracteristiques, nom_affichage) VALUES (?,?,?,?,?,?,?,?,?,?)')
+                ->execute([$p['prenom'], $p['nom'] ?? null, $p['couleur_identite'] ?? '#888888', (int)($p['est_principal'] ?? 0), $p['sexe'] ?? null, $p['age'] ?? null, $p['date_naissance'] ?? null, $p['profession'] ?? null, $p['caracteristiques'] ?? null, $p['nom_affichage'] ?? null]);
+            $deja[$nom] = true;
+            $bilan['personnages']++;
+        }
+        $voulus = array_flip(array_map('mb_strtolower', array_map('strval', $lieux)));
+        $deja = array_flip(array_map(fn($l) => mb_strtolower(trim((string)$l['nom'])), lignesSures($db, 'SELECT nom FROM lieux')));
+        foreach (lignesSures($la, 'SELECT * FROM lieux') as $l) {
+            $nom = mb_strtolower(trim((string)$l['nom']));
+            if (!isset($voulus[$nom]) || isset($deja[$nom]) || $nom === '') continue;
+            $db->prepare('INSERT INTO lieux (nom, description, est_principal, nom_affichage) VALUES (?, ?, ?, ?)')
+                ->execute([$l['nom'], $l['description'] ?? null, (int)($l['est_principal'] ?? 0), $l['nom_affichage'] ?? null]);
+            $decors[] = ['id' => (int)$db->lastInsertId(), 'nom' => $l['nom'], 'nom_affichage' => $l['nom_affichage'] ?? null];
+            $deja[$nom] = true;
+            $bilan['lieux']++;
+        }
+        // Tes propres épisodes parlent peut-être déjà d'eux
+        suivreFiches($db, $avant, $lues);
+        foreach ($decors as $l) relireDecor($db, $l);
         foreach ($choix as $cle => $quoi) {
             if ($quoi !== 'la' || !is_string($cle) || !isset($b[$cle])) continue;
             $y = $b[$cle];
@@ -126,8 +167,11 @@ function fusionnerProjets(PDO $db, PDO $la, array $choix, array $personnages, ar
                 $motif = 'Avant la fusion avec un projet reçu';
                 if (trim((string)$x['texte_episode']) !== '') versionsBrouillon($db, 'POST', ['episode_id' => $id, 'texte' => (string)$x['texte_episode'], 'motif' => $motif]);
                 if (trim($x['brouillon']) !== '' && $x['brouillon'] !== $y['brouillon']) versionsBrouillon($db, 'POST', ['episode_id' => $id, 'texte' => $x['brouillon'], 'motif' => "$motif (brouillon)"]);
+                $valeurs = array_filter($valeurs, fn($v) => trim((string)$v) !== '');
                 $sets = implode(', ', array_map(fn($c) => "$c = ?", array_keys($valeurs)));
                 $db->prepare("UPDATE episodes SET $sets WHERE id = ?")->execute([...array_values($valeurs), $id]);
+                // La Frise lit le jour principal de l'épisode
+                if (isset($valeurs['date_diege'])) $db->prepare("UPDATE episode_plages SET date_plage = ? WHERE id = (SELECT id FROM episode_plages WHERE episode_id = ? ORDER BY (COALESCE(importance, 'principal') = 'principal') DESC, id LIMIT 1)")->execute([$valeurs['date_diege'], $id]);
                 $bilan['remplaces']++;
             } else {
                 [$s, $n] = array_map('intval', explode(':', $cle));
@@ -146,29 +190,14 @@ function fusionnerProjets(PDO $db, PDO $la, array $choix, array $personnages, ar
             }
             $texte = (string)($y['texte_episode'] ?? '');
             if (trim($texte) !== '') enregistrerScriptEpisode($db, $id, $texte);
-            else $db->prepare('UPDATE episodes SET texte_episode = ? WHERE id = ?')->execute([$texte, $id]);
+            else {
+                $db->prepare('UPDATE episodes SET texte_episode = ? WHERE id = ?')->execute([$texte, $id]);
+                // Plus de scènes : leurs plans et leurs notes sont mis de côté, au lieu d'attendre la première venue
+                if (isset($a[$cle])) suivreScenes($db, [$id => (string)$a[$cle]['texte_episode']], [$id => '']);
+                viderPresences($db, $id);
+            }
             if ($y['brouillon'] !== '') ecrireNoteBrute($db, "brouillon:$id", $y['brouillon']);
             else $db->prepare('DELETE FROM analyse_notes WHERE cle = ?')->execute(["brouillon:$id"]);
-        }
-        $voulus = array_flip(array_map('mb_strtolower', array_map('strval', $personnages)));
-        $deja = array_flip(array_map(fn($p) => mb_strtolower(trim($p['prenom'] . ' ' . ($p['nom'] ?? ''))), lignesSures($db, 'SELECT prenom, nom FROM personnages')));
-        foreach (lignesSures($la, 'SELECT * FROM personnages') as $p) {
-            $nom = mb_strtolower(trim((string)$p['prenom'] . ' ' . (string)($p['nom'] ?? '')));
-            if (!isset($voulus[$nom]) || isset($deja[$nom]) || trim((string)$p['prenom']) === '') continue;
-            $db->prepare('INSERT INTO personnages (prenom, nom, couleur_identite, est_principal, sexe, age, date_naissance, profession, caracteristiques, nom_affichage) VALUES (?,?,?,?,?,?,?,?,?,?)')
-                ->execute([$p['prenom'], $p['nom'] ?? null, $p['couleur_identite'] ?? '#888888', (int)($p['est_principal'] ?? 0), $p['sexe'] ?? null, $p['age'] ?? null, $p['date_naissance'] ?? null, $p['profession'] ?? null, $p['caracteristiques'] ?? null, $p['nom_affichage'] ?? null]);
-            $deja[$nom] = true;
-            $bilan['personnages']++;
-        }
-        $voulus = array_flip(array_map('mb_strtolower', array_map('strval', $lieux)));
-        $deja = array_flip(array_map(fn($l) => mb_strtolower(trim((string)$l['nom'])), lignesSures($db, 'SELECT nom FROM lieux')));
-        foreach (lignesSures($la, 'SELECT * FROM lieux') as $l) {
-            $nom = mb_strtolower(trim((string)$l['nom']));
-            if (!isset($voulus[$nom]) || isset($deja[$nom]) || $nom === '') continue;
-            $db->prepare('INSERT INTO lieux (nom, description, est_principal, nom_affichage) VALUES (?, ?, ?, ?)')
-                ->execute([$l['nom'], $l['description'] ?? null, (int)($l['est_principal'] ?? 0), $l['nom_affichage'] ?? null]);
-            $deja[$nom] = true;
-            $bilan['lieux']++;
         }
         $db->commit();
     } catch (Throwable $e) {

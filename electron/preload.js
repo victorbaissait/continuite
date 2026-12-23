@@ -21,6 +21,8 @@ contextBridge.exposeInMainWorld('bureau', {
   } : null),
   // Une fenêtre en plus ; avec un épisode, elle s'ouvre sur son brouillon
   fenetre: options => ipcRenderer.invoke('bureau:fenetre', { episode: Number(options && options.episode) || 0 }),
+  // Les menus dans les mots du projet ouvert (« Nouveau chapitre », « Rechercher dans le roman »)
+  menus: mots => ipcRenderer.send('bureau:menus', texte(mots && mots.nouveau, 60), texte(mots && mots.rechercher, 60), texte(mots && mots.dans, 60)),
   // Les noms de la série (personnages, lieux) ajoutés au dictionnaire du correcteur
   dictionnaire: mots => ipcRenderer.invoke('bureau:dictionnaire', Array.isArray(mots) ? mots.slice(0, 5000).map(m => texte(m, 60)) : []),
   // Le dossier surveillé du projet ouvert (le chemin choisi s'affiche, mais la page ne peut pas en donner un)

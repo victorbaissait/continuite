@@ -3,7 +3,7 @@
 
 const Atelier = {
   vue() {
-    return '<div class="an-vue" id="ec-atelier"><p class="an-note">Lecture…</p></div>';
+    return `<div class="an-vue" id="at-corps" data-vue="${esc(Ecriture.vue)}"><p class="an-note">Lecture…</p></div>`;
   },
 
   ouvrir() {
@@ -11,8 +11,10 @@ const Atelier = {
     if (ouvrir) ouvrir();
   },
 
-  slot() {
-    return document.getElementById('ec-atelier');
+  // La place d'une vue, seulement si c'est encore elle qui est ouverte : une réponse lente n'écrit pas chez la voisine
+  slot(vue) {
+    const slot = document.getElementById('at-corps');
+    return slot?.dataset.vue === vue ? slot : null;
   },
 
   ep() {
@@ -40,8 +42,16 @@ const Lecture = {
     this.surFin = null;
     const e = Atelier.ep();
     if (!e) return;
-    this.data = await api.get(`ecriture_sb&episode_id=${e.id}`);
-    this.lignes = this.data.scenes.flatMap(s => s.lignes.map(l => ({ ...l, scene: s.i, slug: s.slug })));
+    const data = await api.get(`ecriture_sb&episode_id=${e.id}`);
+    if (Atelier.ep()?.id !== e.id || !Atelier.slot('lecture')) return;
+    // « PAUL » et « PAUL MARTIN » : une seule voix et un seul rôle, sous le nom que le texte emploie le plus
+    const ecrits = new Map();
+    const cle = qui => (data.noms?.[qui] || [qui]).join('|');
+    data.scenes.forEach(s => s.lignes.forEach(l => { if (l.qui) { const f = ecrits.get(cle(l.qui)) || new Map(); ecrits.set(cle(l.qui), f.set(l.qui, (f.get(l.qui) || 0) + 1)); } }));
+    const nom = new Map([...ecrits].map(([k, f]) => [k, [...f].sort((a, b) => b[1] - a[1])[0][0]]));
+    data.scenes.forEach((s, n) => { s.nom = nomScene(s.slug, n + 1); s.lignes.forEach(l => { if (l.qui) l.qui = nom.get(cle(l.qui)); }); });
+    this.data = data;
+    this.lignes = this.data.scenes.flatMap(s => s.lignes.map(l => ({ ...l, scene: s.i, nom: s.nom })));
     this.i = 0;
     this.mesures = objetNote(Ecriture.notes[`lecture:${e.id}`]).scenes || {};
     this.rendre();
@@ -74,7 +84,7 @@ const Lecture = {
   },
 
   rendre() {
-    const slot = Atelier.slot();
+    const slot = Atelier.slot('lecture');
     if (!slot || !this.data) return;
     if (!this.lignes.length) { slot.innerHTML = '<section class="an-carte"><p class="an-note">Pas encore de texte à lire pour cet épisode.</p></section>'; return; }
     const scenes = this.data.scenes;
@@ -101,8 +111,8 @@ const Lecture = {
         <p class="an-note">Chacun choisit son rôle : ses répliques sont surlignées, et la ligne lue ici avance chez tout le monde (clique une ligne pour y aller). Tant que le partage est actif, une personne du même réseau qui a l'adresse peut lire cet épisode, rien d'autre et sans rien modifier. Il s'arrête de lui-même dans 4 heures, et quand tu fermes l'app.</p></section>` : ''}
       <div class="sb-grille">
         <section class="an-carte">
-          <div class="an-entete"><h2 class="an-titre">${esc(courante?.slug || '')}</h2><span class="an-note">${this.i + 1} / ${this.lignes.length}</span></div>
-          <div class="lec-texte" id="lec-texte">${this.lignes.map((l, k) => `<p class="lec-l ${l.qui ? '' : 'did'} ${k === this.i ? 'actif' : ''}" data-k="${k}" onclick="Lecture.aller(${k})">${l.qui ? `<strong style="color:${Analyse._encre(Analyse._couleur(l.qui))}">${esc(l.qui)}</strong> ` : ''}<span class="vo-brut">${esc(l.texte)}</span></p>`).join('')}</div>
+          <div class="an-entete"><h2 class="an-titre">${esc(courante?.nom || '')}</h2><span class="an-note">${Math.min(this.i + 1, this.lignes.length)} / ${this.lignes.length}</span></div>
+          <div class="lec-texte" id="lec-texte">${this.lignes.map((l, k) => `<p class="lec-l ${l.qui ? '' : 'did'} ${k === this.i ? 'actif' : ''}" data-k="${k}" tabindex="0" data-clavier onclick="Lecture.aller(${k})">${l.qui ? `<strong style="color:${Analyse._encre(Analyse._couleur(l.qui))}">${esc(l.qui)}</strong> ` : ''}<span class="vo-brut">${esc(l.texte)}</span></p>`).join('')}</div>
         </section>
         <section class="an-carte sb-detail">
           <h2 class="an-titre">Chronomètre</h2>
@@ -111,7 +121,7 @@ const Lecture = {
           <ul class="ec-liste">${scenes.map(s => {
             const m = this.mesures[s.i], a = this._attendu(s);
             const lent = Number.isFinite(m) && a && m > a * 1.3;
-            return `<li class="${lent ? 'ec-orange' : ''}"><span class="vo-brut">${esc(s.slug || 'Ouverture')}</span><span>${Number.isFinite(m) ? `${this._duree(m)} lu` : '—'} · ${this._duree(a)} estimé${lent ? ' · ça traîne' : ''}</span></li>`;
+            return `<li class="${lent ? 'ec-orange' : ''}"><span class="vo-brut">${esc(s.nom)}</span><span>${Number.isFinite(m) ? `${this._duree(m)} lu` : '—'} · ${this._duree(a)} estimé${lent ? ' · ça traîne' : ''}</span></li>`;
           }).join('')}</ul>
           <span class="an-label">Voix</span>
           <p class="sb-texte vo-brut">${parleurs.map(p => { const v = this._pour(p).voix; return `${esc(p)} : ${esc(v ? v.name : 'voix par défaut')}`; }).join(' · ') || '—'}</p>
@@ -124,7 +134,7 @@ const Lecture = {
   async partager() {
     if (this.reseau) return;
     const e = Atelier.ep();
-    const r = await window.bureau.reseau('demarrer', { titre: e ? `${Ecriture._code(e)}${e.t ? ` — ${e.t}` : ''}` : '', lignes: this.lignes.map(l => ({ qui: l.qui || '', texte: l.texte })) });
+    const r = await window.bureau.reseau('demarrer', { titre: e ? `${Ecriture._codeDit(e)}${e.t ? ` — ${e.t}` : ''}` : '', lignes: this.lignes.map(l => ({ qui: l.qui || '', texte: l.texte })) });
     if (r?.error) { toast(r.error, 'error'); return; }
     this.reseau = r;
     window.bureau.reseau('position', { i: this.i });
@@ -156,6 +166,8 @@ const Lecture = {
   basculer() {
     if (this.enCours) { this.arreter(); this.rendre(); return; }
     if (!('speechSynthesis' in window)) return;
+    // Arrivée au bout, la lecture reprend du début
+    if (this.i >= this.lignes.length) this.i = 0;
     // Le navigateur charge ses voix après coup : au premier appel la liste peut être vide
     if (!speechSynthesis.getVoices().length && !this._attente) {
       this._attente = true;
@@ -165,6 +177,8 @@ const Lecture = {
     }
     this.enCours = true;
     this._sceneDebut = { i: this.lignes[this.i]?.scene, t: performance.now() };
+    // Les temps reviennent à l'épisode lu, même si on en ouvre un autre pendant la lecture
+    this._epLu = Atelier.ep()?.id;
     this.rendre();
     this._suivante();
   },
@@ -195,8 +209,10 @@ const Lecture = {
     if (!this._sceneDebut || this._sceneDebut.i === undefined) return;
     const t = (performance.now() - this._sceneDebut.t) / 1000 * this.vitesse;
     this.mesures[this._sceneDebut.i] = (this.mesures[this._sceneDebut.i] || 0) + t;
-    const e = Atelier.ep();
-    if (e) Ecriture.noterPlusTard(`lecture:${e.id}`, JSON.stringify({ date: new Date().toISOString().slice(0, 10), scenes: this.mesures }));
+    if (!this._epLu) return;
+    // Une autre fenêtre a pu lire d'autres scènes du même épisode entre-temps
+    this.mesures = { ...objetNote(Ecriture.notes[`lecture:${this._epLu}`]).scenes, ...this.mesures };
+    Ecriture.noterPlusTard(`lecture:${this._epLu}`, JSON.stringify({ date: jourLocal(), scenes: this.mesures }));
   },
 
   arreter() {
@@ -218,47 +234,55 @@ const Versions = {
   // ─── Le chutier : les scènes coupées de toute la série, gardées dans les versions, à retrouver ou reprendre ───
 
   async chutier() {
-    const slot = Atelier.slot();
+    const slot = Atelier.slot('versions');
     if (!slot) return;
+    this.arreterFilm();
     slot.innerHTML = '<p class="an-note">Recherche des scènes coupées…</p>';
-    this.chute = (await api.get('chutier')).scenes || [];
+    const chute = (await api.get('chutier')).scenes || [];
+    if (!slot.isConnected) return;
+    this.chute = chute;
     this.chuteQ = '';
     this.rendreChutier();
   },
 
+  arreterFilm() {
+    clearInterval(this.minuteur);
+    this.minuteur = null;
+  },
+
   rendreChutier() {
-    const slot = Atelier.slot();
+    const slot = Atelier.slot('versions');
     if (!slot || !this.chute) return;
-    const plat = t => String(t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    const q = plat(this.chuteQ || '');
-    const liste = q ? this.chute.filter(c => plat(`${c.slug} ${c.texte} ${c.code}`).includes(q)) : this.chute;
+    const q = sansAccent(this.chuteQ);
+    const liste = q ? this.chute.filter(c => sansAccent(`${c.slug} ${c.texte} ${c.code}`).includes(q)) : this.chute;
     slot.innerHTML = `
-      <div class="an-ligne ver-barre"><input id="chute-q" class="an-recherche" type="text" placeholder="Chercher une scène coupée…" aria-label="Chercher dans le chutier" value="${esc(this.chuteQ || '')}" oninput="Versions.chuteQ = this.value; Versions.rendreChutier(); document.getElementById('chute-q').focus()">
+      <div class="an-ligne ver-barre"><input id="chute-q" class="an-recherche" type="text" placeholder="Chercher une scène coupée…" aria-label="Chercher dans le chutier" value="${esc(this.chuteQ || '')}" oninput="Versions.chuteQ = this.value; Saisie.garder(() => Versions.rendreChutier())">
         <span class="an-note">${liste.length} scène(s) sur ${this.chute.length}</span>
         <button type="button" class="btn btn-ghost btn-sm" onclick="Versions.chute = null; Versions.rendre()">Comparer deux versions</button></div>
       <p class="an-note">Les scènes qui ne sont plus dans le script ni dans le brouillon, retrouvées dans les versions gardées de toute la série. « Copier » met la scène dans le presse-papiers, pour la recoller où tu veux.</p>
-      ${liste.length ? liste.slice(0, 200).map((c, i) => `<details class="an-carte chute"><summary><strong class="vo-brut">${esc(c.slug)}</strong> · ${esc(c.code)} ${esc(c.titre || '')} <span class="an-note">${c.mots} mots · version du ${esc(c.version)}</span></summary>
+      ${liste.length ? liste.slice(0, 200).map((c, i) => `<details class="an-carte chute"><summary><strong class="vo-brut">${esc(c.slug)}</strong> · ${esc(c.code)} ${esc(c.titre || '')} <span class="an-note">${accorder(c.mots, 'mots')} · version du ${esc(c.version)}</span></summary>
         <pre class="chute-texte vo-brut">${esc(c.texte)}</pre><button type="button" class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText(Versions.chute[${this.chute.indexOf(c)}].texte).then(() => toast('Scène copiée', 'success'))">Copier</button></details>`).join('') : '<section class="an-carte"><p class="an-note">Aucune scène coupée : tout ce qui a été écrit est encore là (ou n\'a pas été gardé dans une version).</p></section>'}`;
   },
 
   // ─── Le film de l'écriture : chaque version gardée devient une image, on voit les scènes naître, changer, partir ───
 
   async film() {
-    const slot = Atelier.slot();
+    const slot = Atelier.slot('versions');
     if (!slot) return;
     slot.innerHTML = '<p class="an-note">Les versions se chargent…</p>';
     const anciennes = [...this.liste].sort((x, y) => x.id - y.id);
     const images = [];
     for (const v of anciennes) images.push({ titre: `${v.cree_le}${v.motif ? ` · ${v.motif}` : ''}`, texte: await this._texte(`v${v.id}`) });
+    if (!slot.isConnected) return;
     images.push({ titre: 'Script validé', texte: this.textes.script });
     if (!this.sansBrouillon) images.push({ titre: 'Brouillon en cours', texte: this.textes.brouillon });
-    this.images = images.filter(i => i.texte.trim()).map(i => ({ ...i, scenes: Ecriture._scenesEmpreintes(i.texte), mots: (i.texte.match(/\S+/g) || []).length }));
+    this.images = images.filter(i => i.texte.trim()).map(i => ({ ...i, scenes: Ecriture._scenesEmpreintes(i.texte), mots: (sansCote(i.texte).match(/\S+/g) || []).length }));
     this.k = 0;
     this.rendreFilm();
   },
 
   rendreFilm() {
-    const slot = Atelier.slot();
+    const slot = Atelier.slot('versions');
     const im = this.images;
     if (!slot || !im) return;
     if (im.length < 2) { slot.innerHTML = '<section class="an-carte"><p class="an-note">Il faut au moins deux versions pour rejouer l\'écriture.</p><button type="button" class="btn btn-ghost btn-sm" onclick="Versions.quitterFilm()">Retour</button></section>'; return; }
@@ -270,18 +294,24 @@ const Versions = {
     const etat = s => (!avant ? '' : empreintesAvant.has(s.h) ? '' : titresAvant.has(s.titre) ? 'changee' : 'nouvelle');
     const parties = avant ? avant.scenes.filter(s => !titresIci.has(s.titre) && !ici.scenes.some(x => x.h === s.h)) : [];
     const max = Math.max(...im.map(i => i.mots), 1);
-    slot.innerHTML = `
+    // La barre reste en place : le curseur qu'on tire ne disparaît pas sous la souris
+    if (!document.getElementById('film-corps')) slot.innerHTML = `
       <div class="an-ligne ver-barre">
-        <button type="button" class="btn btn-primary btn-sm" onclick="Versions.lecture()">${this.minuteur ? '❚❚ Pause' : '▶ Lecture'}</button>
-        <input type="range" min="0" max="${im.length - 1}" value="${this.k}" aria-label="Version" oninput="Versions.aller(Number(this.value))" class="film-curseur">
-        <span class="an-note">${this.k + 1} / ${im.length} · ${esc(ici.titre)}</span>
+        <button type="button" id="film-lecture" class="btn btn-primary btn-sm" onclick="Versions.lecture()"></button>
+        <input type="range" id="film-curseur" min="0" max="${im.length - 1}" aria-label="Version" oninput="Versions.aller(Number(this.value))" class="film-curseur">
+        <span class="an-note" id="film-titre"></span>
         <button type="button" class="btn btn-ghost btn-sm" onclick="Versions.quitterFilm()">Comparer deux versions</button>
       </div>
-      <div class="film-mots" role="img" aria-label="Nombre de mots à chaque version">${im.map((x, k) => `<span class="${k === this.k ? 'actif' : ''}" style="height:${Math.round((x.mots * 100) / max)}%" title="${esc(x.titre)} : ${x.mots} mots" onclick="Versions.aller(${k})"></span>`).join('')}</div>
+      <div id="film-corps"></div>`;
+    document.getElementById('film-lecture').textContent = this.minuteur ? '❚❚ Pause' : '▶ Lecture';
+    document.getElementById('film-curseur').value = this.k;
+    document.getElementById('film-titre').textContent = `${this.k + 1} / ${im.length} · ${ici.titre}`;
+    document.getElementById('film-corps').innerHTML = `
+      <div class="film-mots" role="img" aria-label="Nombre de mots à chaque version">${im.map((x, k) => `<span class="${k === this.k ? 'actif' : ''}" style="height:${Math.round((x.mots * 100) / max)}%" title="${esc(x.titre)} : ${accorder(x.mots, 'mots')}" tabindex="0" data-clavier onclick="Versions.aller(${k})"></span>`).join('')}</div>
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">${ici.scenes.length} scène(s) · ${Analyse._fr(ici.mots)} mots</h2>
+        <div class="an-entete"><h2 class="an-titre">${ici.scenes.length} scène(s) · ${accorder(Analyse._fr(ici.mots), 'mots')}</h2>
           <span class="an-note">${avant ? `<span class="ver-ajout">nouvelle</span> · <span class="ver-deplace">réécrite</span> · <span class="ver-coupe">partie</span>` : 'La première version gardée'}</span></div>
-        <ol class="film-scenes">${ici.scenes.map(s => `<li class="${etat(s)}">${esc(s.titre)}</li>`).join('')}${parties.map(s => `<li class="partie">${esc(s.titre)}</li>`).join('')}</ol>
+        <ol class="film-scenes vo-brut">${ici.scenes.map(s => `<li class="${etat(s)}">${esc(s.titre)}</li>`).join('')}${parties.map(s => `<li class="partie">${esc(s.titre)}</li>`).join('')}</ol>
       </section>`;
   },
 
@@ -294,7 +324,7 @@ const Versions = {
     if (this.minuteur) { clearInterval(this.minuteur); this.minuteur = null; this.rendreFilm(); return; }
     if (this.k >= this.images.length - 1) this.k = 0;
     this.minuteur = setInterval(() => {
-      if (!Atelier.slot() || !this.images) { clearInterval(this.minuteur); this.minuteur = null; return; }
+      if (!Atelier.slot('versions') || !this.images) { clearInterval(this.minuteur); this.minuteur = null; return; }
       if (this.k >= this.images.length - 1) { clearInterval(this.minuteur); this.minuteur = null; this.rendreFilm(); return; }
       this.aller(this.k + 1);
     }, 1600);
@@ -302,8 +332,7 @@ const Versions = {
   },
 
   quitterFilm() {
-    clearInterval(this.minuteur);
-    this.minuteur = null;
+    this.arreterFilm();
     this.images = null;
     this.rendre();
   },
@@ -315,8 +344,14 @@ const Versions = {
   async ouvrir() {
     const e = Atelier.ep();
     if (!e) return;
+    this.arreterFilm();
     const [liste, fiche] = await Promise.all([api.get(`ecriture_versions&episode=${e.id}`), api.get(`episodes/${e.id}`)]);
+    if (Atelier.ep()?.id !== e.id || !Atelier.slot('versions')) return;
     this.liste = Array.isArray(liste) ? liste : [];
+    // Une version d'un autre épisode n'est pas dans cette liste : on repart de « script » et « brouillon »
+    if (this.epId !== e.id) { this.epId = e.id; this.a = 'script'; this.b = 'brouillon'; }
+    this.chute = null;
+    this.images = null;
     this.textes = { script: fiche.texte_episode || '', brouillon: Ecriture.notes[`brouillon:${e.id}`] || '' };
     // Sans brouillon, on compare le script à la dernière version gardée
     this.sansBrouillon = !this.textes.brouillon.trim();
@@ -327,27 +362,22 @@ const Versions = {
 
   async _texte(cle) {
     if (cle in this.textes) return this.textes[cle];
+    const textes = this.textes;
     const v = await api.get(`ecriture_versions&id=${cle.slice(1)}`);
-    this.textes[cle] = v.texte || '';
-    return this.textes[cle];
+    textes[cle] = v.texte || '';
+    return textes[cle];
   },
 
   // Différence ligne à ligne ; une ligne coupée ici et ajoutée là, identique, a été déplacée
   comparer(avant, apres) {
-    const a = avant.replace(/\r/g, '').split('\n'), b = apres.replace(/\r/g, '').split('\n');
-    const n = a.length, m = b.length;
-    if (n * m > 4000000) return [...a.map(t => ({ s: '-', t })), ...b.map(t => ({ s: '+', t }))];
-    const t = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
-    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) t[i][j] = a[i] === b[j] ? t[i + 1][j + 1] + 1 : Math.max(t[i + 1][j], t[i][j + 1]);
-    const ops = [];
-    let i = 0, j = 0;
-    while (i < n || j < m) {
-      if (i < n && j < m && a[i] === b[j]) { ops.push({ s: '=', t: a[i] }); i++; j++; }
-      else if (j < m && (i === n || t[i][j + 1] >= t[i + 1][j])) ops.push({ s: '+', t: b[j++] });
-      else ops.push({ s: '-', t: a[i++] });
-    }
+    const ops = comparerSuites(sansBeat(avant).replace(/\r/g, '').split('\n'), sansBeat(apres).replace(/\r/g, '').split('\n'));
     const retirees = new Map();
-    ops.forEach((o, k) => { if (o.s === '-' && o.t.trim()) retirees.set(o.t.trim(), [...(retirees.get(o.t.trim()) || []), k]); });
+    ops.forEach((o, k) => {
+      const ligne = o.t.trim();
+      if (o.s !== '-' || !ligne) return;
+      if (!retirees.has(ligne)) retirees.set(ligne, []);
+      retirees.get(ligne).push(k);
+    });
     ops.forEach(o => {
       if (o.s !== '+' || !o.t.trim()) return;
       const k = retirees.get(o.t.trim())?.shift();
@@ -357,14 +387,17 @@ const Versions = {
   },
 
   async rendre() {
-    const slot = Atelier.slot();
+    const slot = Atelier.slot('versions');
     if (!slot) return;
     const choix = [['script', 'Script validé'], ...(this.sansBrouillon ? [] : [['brouillon', 'Brouillon en cours']]), ...this.liste.map(v => [`v${v.id}`, `${v.cree_le}${v.motif ? ` · ${v.motif}` : ''}`])];
     if (choix.length < 2) {
       slot.innerHTML = '<section class="an-carte"><p class="an-note">Une seule version pour l\'instant : le script validé. Ouvre le Brouillon et garde une version, ou commence à réécrire, pour avoir de quoi comparer.</p></section>';
       return;
     }
+    const demande = `${this.epId}|${this.a}|${this.b}`;
     const [ta, tb] = await Promise.all([this._texte(this.a), this._texte(this.b)]);
+    // Entre-temps, on a pu choisir une autre version, un autre épisode ou une autre vue
+    if (!slot.isConnected || demande !== `${this.epId}|${this.a}|${this.b}` || this.images || this.chute) return;
     const ops = this.comparer(ta, tb);
     const nb = s => ops.filter(o => o.s === s && o.t.trim()).length;
     const mots = s => ops.filter(o => o.s === s).reduce((x, o) => x + (o.t.match(/\S+/g) || []).length, 0);
@@ -375,11 +408,11 @@ const Versions = {
     slot.innerHTML = `
       <div class="an-ligne ver-barre"><label class="an-label" for="ver-a">Avant</label>${select('ver-a', this.a)}<label class="an-label" for="ver-b">Après</label>${select('ver-b', this.b)}
         <button type="button" class="btn btn-secondary btn-sm" onclick="Versions.film()">▶ Rejouer l'écriture</button>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="Versions.chutier()">Chutier</button></div>
-      <p class="an-note"><span class="ver-ajout">${nb('+')} ligne(s) ajoutée(s) (+${mots('+')} mots)</span> · <span class="ver-coupe">${nb('-')} coupée(s) (−${mots('-')} mots)</span> · <span class="ver-deplace">${nb('>')} déplacée(s)</span>. Les versions viennent du Brouillon (« Garder une version ») ; le script validé est celui qu'analyse l'app.</p>
+        ${['serie', 'film'].includes(Roman.type) ? '<button type="button" class="btn btn-secondary btn-sm" onclick="Versions.chutier()">Chutier</button>' : ''}</div>
+      <p class="an-note"><span class="ver-ajout">${nb('+')} ligne(s) ajoutée(s) (+${accorder(mots('+'), 'mots')})</span> · <span class="ver-coupe">${nb('-')} coupée(s) (−${accorder(mots('-'), 'mots')})</span> · <span class="ver-deplace">${nb('>')} déplacée(s)</span>. Les versions viennent du Brouillon (« Garder une version ») ; le script validé est celui qu'analyse l'app.</p>
       <div class="ver-cote">
-        <section class="an-carte"><h2 class="an-titre">Avant</h2><div class="ver-texte">${gauche.map(o => `<div class="${classe[o.s]}">${esc(o.t) || '&nbsp;'}</div>`).join('')}</div></section>
-        <section class="an-carte"><h2 class="an-titre">Après</h2><div class="ver-texte">${droite.map(o => `<div class="${classe[o.s]}">${esc(o.t) || '&nbsp;'}</div>`).join('')}</div></section>
+        <section class="an-carte"><h2 class="an-titre">Avant</h2><div class="ver-texte vo-brut">${gauche.map(o => `<div class="${classe[o.s]}">${esc(o.t) || '&nbsp;'}</div>`).join('')}</div></section>
+        <section class="an-carte"><h2 class="an-titre">Après</h2><div class="ver-texte vo-brut">${droite.map(o => `<div class="${classe[o.s]}">${esc(o.t) || '&nbsp;'}</div>`).join('')}</div></section>
       </div>
     `;
   },
@@ -401,7 +434,7 @@ const Arcs = {
   },
 
   rendre() {
-    const slot = Atelier.slot();
+    const slot = Atelier.slot('arcs');
     if (!slot) return;
     const noms = this._noms();
     if (!noms.length) { slot.innerHTML = '<section class="an-carte"><p class="an-note">Aucun personnage dans ce choix.</p></section>'; return; }
@@ -425,7 +458,7 @@ const Arcs = {
       const a = note[`${x.e.id}:${x.k}`];
       plat = a.s === 0 ? plat + 1 : 0;
       if (plat === 5) alertes.push(`Stagne depuis cinq scènes (jusqu'à ${Ecriture._code(x.e)}) : rien ne le fait avancer ni reculer.`);
-      if (avant && a.v && avant.v && a.v.trim().toLowerCase() !== avant.v.trim().toLowerCase()) alertes.push(`En ${Ecriture._code(x.e)}, il ne veut plus « ${avant.v} » mais « ${a.v} » : qu'est-ce qui l'a fait changer ?`);
+      if (avant && a.v && avant.v && a.v.trim().toLowerCase() !== avant.v.trim().toLowerCase()) alertes.push(`En ${Ecriture._code(x.e)}, l'objectif passe de « ${avant.v} » à « ${a.v} » : qu'est-ce qui l'a fait changer ?`);
       if (a.v) avant = a;
     });
     const min = Math.min(0, ...points.map(p => p[1])), max = Math.max(1, ...points.map(p => p[1]));
@@ -460,7 +493,7 @@ const Arcs = {
     const note = this._note(this.perso);
     note[cle] = { ...(note[cle] || {}), [champ]: champ === 's' ? Number(valeur) : String(valeur).slice(0, 120) };
     Ecriture.noterPlusTard(`arc:${this.perso}`, JSON.stringify(note));
-    this.rendre();
+    Saisie.apres(this);
   },
 };
 
@@ -471,11 +504,11 @@ const Continuite = {
 
   async ouvrir() {
     this.data = await api.get('ecriture_continuite');
-    this.rendre();
+    Saisie.garder(() => this.rendre());
   },
 
   rendre() {
-    const slot = Atelier.slot();
+    const slot = Atelier.slot('continuite');
     if (!slot || !this.data) return;
     const types = [...new Set(this.data.alertes.map(a => a.type))];
     const morts = this.data.morts || {};
@@ -503,8 +536,7 @@ const Continuite = {
   },
 
   async ecarter(cle) {
-    const liste = (() => { try { const v = JSON.parse(Ecriture.notes['continuite-ignores'] || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; } })();
-    liste.push(cle);
+    const liste = [...Ecriture._gardee('continuite-ignores', []), cle];
     await Ecriture.note('continuite-ignores', JSON.stringify(liste));
     await this.ouvrir();
   },
@@ -533,7 +565,7 @@ const Budget = {
   },
 
   async rendre() {
-    const slot = Atelier.slot();
+    const slot = Atelier.slot('budget');
     if (!slot) return;
     if (!Ecriture.film) Ecriture.film = await api.get('ecriture_film');
     if (!Ecriture.film.length) { slot.innerHTML = '<section class="an-carte"><p class="an-note">Importe d\'abord le scénario.</p></section>'; return; }
@@ -580,7 +612,7 @@ const Budget = {
     const n = objetNote(Ecriture.notes.budget);
     n[k] = Math.max(0, Number(v) || 0);
     Ecriture.noterPlusTard('budget', JSON.stringify(n));
-    this.rendre();
+    Saisie.apres(this);
   },
 
   defaut() {
@@ -597,14 +629,17 @@ const Prompteur = {
   miroir: false,
   enCours: false,
 
-  depuisTexte(texte, titre) {
-    let qui = null;
+  async depuisTexte(texte, titre) {
+    const { noms = null } = await api.essai.post('ecriture_lire', { texte });
+    let nom = null;
     const lignes = [];
-    Ecriture.classerLignes(texte).forEach(l => {
-      const t = l.ligne.trim();
-      if (l.type === 'vide' || l.type === 'note' || !t) { if (l.type === 'vide') qui = null; return; }
-      if (l.type === 'perso') { qui = t.replace(/\s*\(.*\)$/, ''); return; }
-      lignes.push({ type: l.type, qui: l.type === 'dialogue' || l.type === 'parenthese' ? qui : null, texte: t });
+    Ecriture.attribuer(Ecriture.lignesImprimees(texte), noms).forEach(l => {
+      if (l.type === 'vide') return;
+      if (l.type === 'perso') { nom = l.texte.replace(/\s*\(.*\)\.?$/, '').replace(/\s*(?:[:—–]|\.\s*[—–-]?)$/, ''); return; }
+      // « PAUL. — Bonjour. » se lit aussi en grand, avec le nom déjà devant ; dans un roman, tout se lit
+      const devant = l.qui && l.dit !== undefined && l.dit !== l.texte;
+      if (!l.qui || devant) nom = null;
+      lignes.push({ type: (l.qui && l.type !== 'parenthese') || Roman.actif ? 'dialogue' : l.type, qui: nom, texte: l.texte });
     });
     this.ouvrir(lignes, titre);
   },
@@ -626,7 +661,7 @@ const Prompteur = {
         <button type="button" data-a="miroir" title="Texte inversé, pour une vitre de prompteur">Miroir</button>
         <span class="prompteur-aide">Espace : lire/pause · ↑↓ : vitesse · Échap : fermer</span>
         <button type="button" data-a="fermer">Fermer</button></div>
-      <div class="prompteur-defile"><div class="prompteur-texte">${titre ? `<h1>${esc(titre)}</h1>` : ''}${lignes.map(l => {
+      <div class="prompteur-defile"><div class="prompteur-texte vo-brut">${titre ? `<h1>${esc(titre)}</h1>` : ''}${lignes.map(l => {
         const nom = l.qui && l.qui !== precedent ? `<p class="pr-qui">${esc(l.qui)}</p>` : '';
         precedent = l.qui || null;
         return `${nom}<p class="pr-${esc(l.type)}">${esc(l.texte)}</p>`;
@@ -787,13 +822,24 @@ const Sprint = {
   minuteur: null,
   minutes: 25,
 
+  gagnes: 0,
+
   _mots() {
-    return ((document.getElementById('ec-brouillon')?.value || '').match(/\S+/g) || []).length;
+    const zone = document.getElementById('ec-brouillon');
+    return zone ? (zone.value.match(/\S+/g) || []).length : null;
+  },
+
+  // Les mots gagnés s'additionnent d'un épisode à l'autre ; quitter le brouillon ou changer d'épisode ne compte ni ne perd rien
+  _compter() {
+    const n = this._mots();
+    if (n === null) return;
+    if (this.ep !== Ecriture.epId || this.depart === null) { this.acquis = this.gagnes; this.ep = Ecriture.epId; this.depart = n; }
+    this.gagnes = Math.max(0, this.acquis + n - this.depart);
   },
 
   basculer() {
     if (this.minuteur) { this.terminer(true); return; }
-    this.depart = this._mots();
+    Object.assign(this, { gagnes: 0, acquis: 0, ep: Ecriture.epId, depart: this._mots() });
     this.debut = Date.now();
     this.fin = this.debut + this.minutes * 60000;
     this.minuteur = setInterval(() => this._tic(), 1000);
@@ -803,8 +849,8 @@ const Sprint = {
   _tic() {
     const reste = Math.max(0, this.fin - Date.now());
     const b = document.getElementById('ec-sprint');
-    const gagnes = Math.max(0, this._mots() - this.depart);
-    if (b) b.textContent = `⏱ ${Math.floor(reste / 60000)}:${String(Math.floor((reste % 60000) / 1000)).padStart(2, '0')} · +${gagnes} mots`;
+    this._compter();
+    if (b) b.textContent = `⏱ ${Math.floor(reste / 60000)}:${String(Math.floor((reste % 60000) / 1000)).padStart(2, '0')} · +${accorder(this.gagnes, 'mots')}`;
     if (!reste) this.terminer(false);
   },
 
@@ -812,15 +858,14 @@ const Sprint = {
     clearInterval(this.minuteur);
     this.minuteur = null;
     const minutes = Math.round((Date.now() - this.debut) / 60000);
-    const mots = Math.max(0, this._mots() - this.depart);
+    this._compter();
+    const mots = this.gagnes;
     const b = document.getElementById('ec-sprint');
     if (b) b.textContent = '⏱ Sprint';
     if (minutes < 1) return;
-    let liste = [];
-    try { liste = JSON.parse(Ecriture.notes?.sprints || '[]'); } catch (e) { liste = []; }
-    liste = [...(Array.isArray(liste) ? liste : []), { date: new Date().toISOString(), minutes, mots }].slice(-200);
+    const liste = [...Ecriture._gardee('sprints', []), { date: new Date().toISOString(), minutes, mots }].slice(-200);
     Ecriture.note('sprints', JSON.stringify(liste)).catch(() => {});
-    toast(`${interrompu ? 'Sprint arrêté' : 'Sprint terminé'} : ${mots} mots en ${minutes} min.`, 'success');
+    toast(`${interrompu ? 'Sprint arrêté' : 'Sprint terminé'} : ${accorder(mots, 'mots')} en ${minutes} min.`, 'success');
   },
 
   libelle() {

@@ -22,7 +22,6 @@ const Storyboard = {
   animI: 0,
   _lecture: null,
   _images: new Map(),
-  _enregistrer: null,
 
   _note(cle, defaut) {
     return Ecriture.notes[cle] ?? defaut;
@@ -42,7 +41,7 @@ const Storyboard = {
     if (Ecriture.vue !== 'storyboard' || Ecriture.epId !== e.id) return;
     if (!this.data.scenes.some(s => s.i === this.scene)) this.scene = this.data.scenes[0]?.i ?? null;
     if (!this.data.scenes.length) {
-      slot.innerHTML = '<section class="an-carte"><p class="an-note">Pas encore de script pour cet épisode : le storyboard se découpe à partir des scènes.</p></section>';
+      slot.innerHTML = '<section class="an-carte"><p class="an-note">Pas encore de script pour cet épisode : le storyboard se découpe à partir des scènes.</p></section>' + this._deCote();
       return;
     }
     this.rendre();
@@ -51,9 +50,41 @@ const Storyboard = {
   rendre() {
     const slot = document.getElementById('ec-sb');
     if (!slot || !this.data) return;
-    slot.innerHTML = Roman.bd ? this._vueBD() : this._vueFilm();
+    slot.innerHTML = (Roman.bd ? this._vueBD() : this._vueFilm()) + this._deCote();
     if (Roman.bd) this._brancherGabarit();
     if (!Roman.bd && this.mode === 'sol') this._brancherSol();
+  },
+
+  // Ce qui était attaché à une scène retirée du script : gardé, et rattachable à la main si la scène ne revient pas telle quelle
+  _deCote() {
+    const cote = Array.isArray(this.data.cote) ? this.data.cote : [];
+    if (!cote.length) return '';
+    const s = this.data.scenes.find(x => x.i === this.scene);
+    const ici = s ? `« ${this._nomScene(s)} »` : '';
+    const ligne = c => {
+      const quoi = [c.plans ? `${c.plans} plan${c.plans > 1 ? 's' : ''}` : '', c.voix ? 'la voix enregistrée' : '', c.sol ? 'le plan au sol' : ''].filter(Boolean).join(', ');
+      return `<li>${c.e === Ecriture.epId ? '' : `<span class="an-note">S${String(c.episode[0]).padStart(2, '0')}E${String(c.episode[1]).padStart(2, '0')}</span> `}<strong>${esc(lieuScene(c.nom) || 'Scène sans nom')}</strong> <span class="an-note">${esc(quoi)}</span>
+        ${s ? `<button type="button" class="btn btn-ghost btn-sm" onclick="Storyboard.rattacher(${Number(c.e)}, ${Number(c.rang)})">Rattacher à ${esc(ici)}</button>` : ''}</li>`;
+    };
+    const miens = cote.filter(c => c.e === Ecriture.epId), autres = cote.filter(c => c.e !== Ecriture.epId);
+    return `<section class="an-carte sb-cote" aria-label="Scènes retirées du script">
+      ${miens.length ? `<h3 class="an-label">De côté : scènes retirées du script</h3><p class="an-note">Rien n'est perdu : tout revient seul si tu remets la scène. Sinon, choisis une scène plus haut et rattache.</p><ul class="sc-liste">${miens.map(ligne).join('')}</ul>` : ''}
+      ${autres.length ? `<details><summary class="an-note">De côté dans d'autres épisodes (${autres.length})</summary><ul class="sc-liste">${autres.map(ligne).join('')}</ul></details>` : ''}
+    </section>`;
+  },
+
+  async rattacher(de, rang) {
+    // Une note de plan tapée juste avant part d'abord : la réponse remplace tous les plans affichés
+    await Attentes.vider();
+    const res = await api.essai.post('ecriture_sb', { action: 'rattacher', de, rang, episode_id: Ecriture.epId, scene: this.scene });
+    if (res.error) { toast(res.error, 'error'); return; }
+    this.data = res;
+    this.data.sons = Array.isArray(res.sons) ? {} : res.sons || {};
+    const reste = (res.cote || []).find(c => c.e === de && c.rang === rang);
+    const [ancien, nouveau] = [`sb-sol:${de}:${rang}`, this._cleSol()];
+    if (!reste?.sol) for (const l of [Ecriture.notes, Ecriture._connues || {}]) if (l[ancien] != null) { l[nouveau] = l[ancien]; delete l[ancien]; }
+    toast(reste ? 'Rattaché. Cette scène a déjà sa voix ou son plan au sol : l\'ancien reste de côté.' : 'Rattaché.', reste ? 'info' : 'success');
+    this.rendre();
   },
 
   _plansScene(i = this.scene) {
@@ -62,9 +93,7 @@ const Storyboard = {
 
   // Un roman n'a pas d'en-tête INT./EXT. : ses scènes se nomment par leur rang et leur lieu
   _nomScene(s) {
-    if (!Roman.actif) return s.slug || 'Ouverture';
-    const n = this.data.scenes.indexOf(s) + 1;
-    return `Scène ${n}${s.lieu ? ` · ${s.lieu}` : ''}`;
+    return nomScene(Roman.actif ? s.lieu : s.slug, this.data.scenes.indexOf(s) + 1);
   },
 
   _sceneCourante() {
@@ -313,9 +342,9 @@ const Storyboard = {
     return this.data.plans.find(p => p.id === this.sel);
   },
 
-  async _sauver(p) {
-    const res = await api.post('ecriture_sb', { action: 'enregistrer', id: p.id, d: p.d });
-    if (res.error) toast(res.error, 'error');
+  // Chaque plan a son propre enregistrement en attente : en régler un autre ne lui fait rien perdre
+  _sauver(p, delai = 0) {
+    return Attentes.plusTard(`plan:${p.id}`, async () => !aReessayer(await api.essai.post('ecriture_sb', { action: 'enregistrer', id: p.id, d: p.d })), delai);
   },
 
   // Les champs à taper s'enregistrent un instant après la dernière touche, sans redessiner la page
@@ -325,14 +354,13 @@ const Storyboard = {
     // Une durée ou un objectif absurde est ramené dans des bornes raisonnables
     const borne = (v, max) => Math.max(0, Math.min(max, Number(v) || 0));
     p.d[cle] = cle === 'duree' ? borne(valeur, 600) : cle === 'focale' ? borne(valeur, 2000) : cle === 'ligne' ? (valeur === '' ? null : Number(valeur)) : valeur;
-    if (cle === 'statut') p.d.statut_date = new Date().toISOString().slice(0, 10);
+    if (cle === 'statut') p.d.statut_date = jourLocal();
     if (cle === 'ligne') {
       const l = this._sceneCourante().lignes.find(x => x.k === p.d.ligne);
       p.d.extrait = l ? l.texte.slice(0, 80) : '';
       if (l?.qui && !(p.d.persos || []).includes(l.qui)) p.d.persos = [...(p.d.persos || []), l.qui];
     }
-    clearTimeout(this._enregistrer);
-    this._enregistrer = setTimeout(() => this._sauver(p), frappe ? 600 : 0);
+    this._sauver(p, frappe ? 600 : 0);
     if (!frappe) {
       const focus = document.activeElement?.id;
       this.rendre();
@@ -354,7 +382,7 @@ const Storyboard = {
     const scene = this._sceneCourante();
     const avant = this._plan();
     const d = avant ? { ...avant.d, ligne: null, extrait: '', note: '' } : { valeur: 'PE', angle: 'normal', mvt: 'fixe', focale: 35, duree: 4, transition: 'cut', axe: 'A', persos: [...new Set(scene.lignes.map(l => l.qui).filter(Boolean))].slice(0, 3), ligne: null };
-    const p = await api.post('ecriture_sb', { action: 'enregistrer', episode_id: this.ep.id, scene: this.scene, d });
+    const p = await api.essai.post('ecriture_sb', { action: 'enregistrer', episode_id: this.ep.id, scene: this.scene, d });
     if (p.error) { toast(p.error, 'error'); return; }
     this.data.plans.push(p);
     this.sel = p.id;
@@ -362,7 +390,7 @@ const Storyboard = {
   },
 
   async generer() {
-    const res = await api.post('ecriture_sb', { action: 'generer', episode_id: this.ep.id, scene: this.scene });
+    const res = await api.essai.post('ecriture_sb', { action: 'generer', episode_id: this.ep.id, scene: this.scene });
     if (res.error) { toast(res.error, 'error'); return; }
     const avant = new Set(this.data.plans.map(p => p.id));
     this.data.plans = res.plans;
@@ -374,6 +402,7 @@ const Storyboard = {
   async supprimer() {
     const p = this._plan();
     if (!p || !confirm('Supprimer ce plan et son dessin ?')) return;
+    Attentes.oublier(`plan:${p.id}`);
     await api.post('ecriture_sb', { action: 'supprimer', id: p.id });
     this.data.plans = this.data.plans.filter(x => x.id !== p.id);
     this.sel = null;
@@ -405,7 +434,7 @@ const Storyboard = {
 
   async ajouterReferences(fichiers) {
     for (const f of [...fichiers]) {
-      const p = await api.post('ecriture_sb', { action: 'enregistrer', episode_id: this.ep.id, scene: this.scene, d: { ref: true, note: f.name.replace(/\.[^.]+$/, '') } });
+      const p = await api.essai.post('ecriture_sb', { action: 'enregistrer', episode_id: this.ep.id, scene: this.scene, d: { ref: true, note: f.name.replace(/\.[^.]+$/, '') } });
       if (p.error) { toast(p.error, 'error'); return; }
       this.data.plans.push(p);
       await this._envoyerImage(p, f);
@@ -686,9 +715,15 @@ const Storyboard = {
 
   async enregistrerVoix() {
     if (this._micro) { this._finirVoix(); return; }
+    if (this._demandeMicro) return;
+    // La voix va à la scène d'où l'enregistrement est parti, même si on change de scène entre-temps
+    const ep = this.ep.id, scene = this.scene, data = this.data;
     let flux;
+    this._demandeMicro = true;
     try { flux = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-    catch (e) { toast('Le micro n\'est pas accessible : autorise-le dans le navigateur.', 'error'); return; }
+    catch (e) { toast(window.bureau ? 'Le micro n\'est pas accessible : autorise Continuité dans les réglages du système (Confidentialité, Microphone).' : 'Le micro n\'est pas accessible : autorise-le dans le navigateur.', 'error'); return; }
+    finally { this._demandeMicro = false; }
+    if (Ecriture.vue !== 'storyboard' || this.ep.id !== ep || this.scene !== scene) { flux.getTracks().forEach(t => t.stop()); return; }
     const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t));
     const rec = new MediaRecorder(flux, type ? { mimeType: type } : {});
     const morceaux = [];
@@ -696,26 +731,27 @@ const Storyboard = {
     rec.onstop = async () => {
       flux.getTracks().forEach(t => t.stop());
       const blob = new Blob(morceaux, { type: rec.mimeType.split(';')[0] });
+      if (!blob.size) { toast('Rien n\'a été enregistré.', 'error'); return; }
       const octets = new Uint8Array(await blob.arrayBuffer());
       let binaire = '';
       for (let i = 0; i < octets.length; i += 0x8000) binaire += String.fromCharCode(...octets.subarray(i, i + 0x8000));
-      const res = await api.post('ecriture_sb', { action: 'son', episode_id: this.ep.id, scene: this.scene, type: blob.type, donnees: btoa(binaire) });
+      const res = await api.essai.post('ecriture_sb', { action: 'son', episode_id: ep, scene, type: blob.type, donnees: btoa(binaire) });
       if (res.error) { toast(res.error, 'error'); return; }
-      this.data.sons[this.scene] = res.maj;
+      data.sons[scene] = res.maj;
       toast('Voix enregistrée', 'success');
-      this.rendre();
+      if (this.data === data && this.scene === scene && !this._lecture) this.rendre();
     };
+    // Une lecture déjà lancée s'arrête d'abord : l'arrêter après couperait le micro
+    this.arreter();
     this._micro = rec;
     this.animI = 0;
     rec.start(250);
-    this._finLecture = () => this._finirVoix();
     this.lire(true);
   },
 
   _finirVoix() {
     const rec = this._micro;
     this._micro = null;
-    this._finLecture = null;
     this.arreter();
     if (rec && rec.state !== 'inactive') rec.stop();
   },
@@ -751,22 +787,25 @@ const Storyboard = {
 
   // ─── Images : importées ou dessinées ─────────────────────────────────────
 
-  async _envoyerImage(p, blob) {
-    const type = blob.type;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(type)) { toast('PNG, JPEG ou WebP seulement', 'error'); return; }
+  async _envoyerImage(p, blob, recue = null) {
+    const type = blob?.type;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(type)) { toast('PNG, JPEG ou WebP seulement', 'error'); return false; }
     const octets = new Uint8Array(await blob.arrayBuffer());
     let binaire = '';
     for (let i = 0; i < octets.length; i += 0x8000) binaire += String.fromCharCode(...octets.subarray(i, i + 0x8000));
-    const res = await api.post('ecriture_sb', { action: 'image', id: p.id, type, donnees: btoa(binaire) });
-    if (res.error) { toast(res.error, 'error'); return; }
-    Object.assign(p, res);
+    const res = await api.essai.post('ecriture_sb', { action: 'image', id: p.id, type, donnees: btoa(binaire) });
+    if (res.error) { toast(res.error, 'error'); return false; }
+    recue?.();
+    // Seulement l'image : les notes tapées pendant l'envoi sont plus récentes que celles du serveur
+    p.image = res.image;
     // Un plan qui reçoit son dessin passe à « dessiné »
     if (!p.d.ref && !p.d.fiche && (!p.d.statut || p.d.statut === 'esquisse')) {
       p.d.statut = 'dessine';
-      p.d.statut_date = new Date().toISOString().slice(0, 10);
+      p.d.statut_date = jourLocal();
       this._sauver(p);
     }
     this.rendre();
+    return true;
   },
 
   async importerImage(fichier) {
@@ -798,6 +837,7 @@ const Storyboard = {
   // Un carnet de dessin : crayon, feutre, gomme, annuler ; le croquis peut servir de fond
   async dessiner(p = this._plan(), retour = null) {
     if (!p) return;
+    const img = await this._chargerImage(p);
     const ratio = p.d.fiche ? 0.75 : Roman.bd ? 1.4 : this.ratio;
     const W = 1200, H = Math.round(W / ratio);
     modal.open(`
@@ -816,12 +856,12 @@ const Storyboard = {
     const ctx = c.getContext('2d');
     ctx.fillStyle = '#f6f3ea';
     ctx.fillRect(0, 0, W, H);
-    const img = await this._chargerImage(p);
     if (img) ctx.drawImage(img, 0, 0, W, H);
     this._carnet = { c, ctx, outil: 'crayon', couleur: '#111111', pile: [ctx.getImageData(0, 0, W, H)], plan: p, retour };
     let trace = false;
     const point = e => { const r = c.getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; };
     c.addEventListener('pointerdown', e => {
+      if (e.button || trace) return;
       trace = true;
       try { c.setPointerCapture(e.pointerId); } catch (err) {}
       const [x, y] = point(e);
@@ -844,8 +884,7 @@ const Storyboard = {
     const fin = () => {
       if (!trace) return;
       trace = false;
-      this._carnet.pile.push(ctx.getImageData(0, 0, W, H));
-      if (this._carnet.pile.length > 30) this._carnet.pile.shift();
+      this._empiler();
     };
     c.addEventListener('pointerup', fin);
     c.addEventListener('pointercancel', fin);
@@ -862,9 +901,19 @@ const Storyboard = {
     document.querySelectorAll('[data-couleur]').forEach(b => b.classList.toggle('actif', b.dataset.couleur === c));
   },
 
+  // Chaque trait se retient pour Annuler, et fait poser la question avant de fermer sans garder
+  _empiler() {
+    const k = this._carnet;
+    k.pile.push(k.ctx.getImageData(0, 0, k.c.width, k.c.height));
+    if (k.pile.length > 30) k.pile.shift();
+    k.traits = (k.traits || 0) + 1;
+    k.c.dataset.entame = '1';
+  },
+
   _annuler() {
     const k = this._carnet;
-    if (k.pile.length > 1) k.pile.pop();
+    if (k.pile.length > 1) { k.pile.pop(); k.traits--; }
+    if (!k.traits) delete k.c.dataset.entame;
     k.ctx.putImageData(k.pile[k.pile.length - 1], 0, 0);
   },
 
@@ -872,22 +921,26 @@ const Storyboard = {
     const k = this._carnet;
     k.ctx.fillStyle = '#f6f3ea';
     k.ctx.fillRect(0, 0, k.c.width, k.c.height);
-    k.pile.push(k.ctx.getImageData(0, 0, k.c.width, k.c.height));
+    this._empiler();
   },
 
   _fond() {
     const k = this._carnet;
     const d = k.plan.d.fiche ? { valeur: 'PM', angle: 'normal', persos: [k.plan.d.perso] } : Roman.bd ? { valeur: k.plan.d.cadrage || 'PM', angle: k.plan.d.angle, persos: this._persosCase(k.plan.scene) } : k.plan.d;
     this.croquisCanvas(k.ctx, d, k.c.width, k.c.height, '#b9b4a4', '#d6d1c2');
-    k.pile.push(k.ctx.getImageData(0, 0, k.c.width, k.c.height));
+    this._empiler();
   },
 
   _garderDessin() {
     const k = this._carnet;
+    if (k.envoi) return;
+    k.envoi = true;
+    // Refusé (disque plein, app coupée) : le dessin reste ouvert, on peut réessayer
     k.c.toBlob(async blob => {
-      modal.close();
-      await this._envoyerImage(k.plan, blob);
-      if (k.retour) k.retour();
+      const fermer = () => { if (k.c.isConnected) modal.close(); };
+      const garde = await this._envoyerImage(k.plan, blob, fermer).catch(() => false);
+      k.envoi = false;
+      if (garde && k.retour) k.retour();
     }, 'image/png');
   },
 
@@ -928,7 +981,7 @@ const Storyboard = {
 
   // Pendant un enregistrement, la lecture part du premier plan et ne joue pas la voix déjà enregistrée
   lire(enregistrement = false) {
-    if (this._lecture) { if (this._micro) this._finirVoix(); else { this.arreter(); } this.rendre(); return; }
+    if (this._lecture) { this.arreter(); this.rendre(); return; }
     const plans = this._plansScene();
     if (this.animI >= plans.length - 1) this.animI = 0;
     const url = this._urlSon();
@@ -950,9 +1003,7 @@ const Storyboard = {
       }
       this._lecture = setTimeout(() => {
         if (this.animI >= plans.length - 1) {
-          const fin = this._finLecture;
           this.arreter();
-          if (fin) fin();
           this.rendre();
           return;
         }
@@ -964,7 +1015,9 @@ const Storyboard = {
     suivant();
   },
 
+  // Arrêter la lecture arrête aussi le micro, et garde ce qui a été dit
   arreter() {
+    if (this._micro) { this._finirVoix(); return; }
     if (this._lecture && this._lecture !== true) clearTimeout(this._lecture);
     this._lecture = null;
     if (this._audio) { this._audio.pause(); this._audio = null; }
@@ -1003,11 +1056,11 @@ const Storyboard = {
     const flux = c.captureStream(30);
     // La voix enregistrée rejoint l'image dans la même vidéo
     const url = this._urlSon();
-    let audio = null;
+    let audio = null, ctxA = null;
     let pistes = flux;
     if (url) {
       audio = new Audio(url);
-      const ctxA = new AudioContext();
+      ctxA = new AudioContext();
       const dest = ctxA.createMediaStreamDestination();
       ctxA.createMediaElementSource(audio).connect(dest);
       pistes = new MediaStream([...flux.getVideoTracks(), ...dest.stream.getAudioTracks()]);
@@ -1019,25 +1072,30 @@ const Storyboard = {
     let annule = false;
     modal.open(`<h2 class="an-titre">Animatique en vidéo</h2><p class="an-note" id="sb-video-etat">Enregistrement en temps réel : ${this._duree(total)}.</p><button type="button" class="btn btn-ghost btn-sm" onclick="Storyboard._annulerVideo()">Arrêter</button>`);
     this._annulerVideo = () => { annule = true; };
+    // La petite fenêtre fermée (Échap, un clic à côté) arrête aussi l'enregistrement
+    const etat = document.getElementById('sb-video-etat');
+    const arrete = () => annule || !etat.isConnected;
     await this._image(ctx, plans[0], W, H, scene);
     rec.start(250);
     if (audio) audio.play().catch(() => {});
     for (const [i, p] of plans.entries()) {
-      if (annule) break;
+      if (arrete()) break;
       await this._image(ctx, p, W, H, scene);
-      const etat = document.getElementById('sb-video-etat');
-      if (etat) etat.textContent = `Plan ${i + 1} sur ${plans.length}…`;
+      etat.textContent = `Plan ${i + 1} sur ${plans.length}…`;
       // Le canvas doit changer pour que chaque image soit enregistrée : on le redessine pendant toute la durée
       const fin = performance.now() + Math.max(0.5, Number(p.d.duree) || 0) * 1000;
-      while (performance.now() < fin && !annule) {
+      while (performance.now() < fin && !arrete()) {
         await new Promise(r => setTimeout(r, 200));
         flux.getVideoTracks()[0].requestFrame?.();
       }
     }
     if (audio) audio.pause();
+    ctxA?.close().catch(() => {});
     await new Promise(r => { rec.onstop = r; rec.stop(); });
-    modal.close();
-    if (annule) return;
+    const abandon = arrete();
+    // Une fiche ouverte entre-temps reste ouverte
+    if (etat.isConnected) modal.close();
+    if (abandon) return;
     const ext = type.includes('mp4') ? 'mp4' : 'webm';
     this._telecharger(new Blob(morceaux, { type }), `${this._nomFichier()}.${ext}`);
   },
@@ -1048,7 +1106,7 @@ const Storyboard = {
 
   // « Acte 2 », « Pl.05 » : le code tel que l'app l'affiche pour ce type de projet
   _codeFichier() {
-    return this._slug(Roman.traduire(Ecriture._code(this.ep)));
+    return this._slug(Ecriture._codeDit(this.ep));
   },
 
   _nomFichier() {
@@ -1083,7 +1141,6 @@ const Storyboard = {
   },
 
   exporterCSV() {
-    const cellule = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const lignes = [['Scène', 'Plan', 'Position caméra', 'Valeur', 'Angle', 'Mouvement', 'Objectif (mm)', 'Durée (s)', 'Transition', 'Axe', 'Dans le cadre', 'Réplique', 'Son', 'Lumière', 'Notes']];
     const nom = (liste, k) => liste.find(x => x[0] === k)?.[1] || '';
     this.data.scenes.forEach(s => this._plansScene(s.i).forEach((p, n, tous) => {
@@ -1092,7 +1149,7 @@ const Storyboard = {
       lignes.push([this._nomScene(s), n + 1, position < 0 ? '' : position + 1, nom(SB_VALEURS, p.d.valeur), nom(SB_ANGLES, p.d.angle), nom(SB_MOUVEMENTS, p.d.mvt), p.d.focale, p.d.duree, nom(SB_TRANSITIONS, p.d.transition), p.d.axe, (p.d.persos || []).join(', '), l ? `${l.qui ? `${l.qui} — ` : ''}${l.texte}` : '', p.d.son, p.d.lumiere, p.d.note]);
     }));
     if (lignes.length === 1) { toast('Aucun plan dans cet épisode', 'error'); return; }
-    this._telecharger(new Blob(['﻿' + lignes.map(l => l.map(cellule).join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' }), `plans-${this._codeFichier()}.csv`);
+    this._telecharger(enCSV(lignes), `plans-${this._codeFichier()}.csv`);
   },
 
   // Une page à imprimer en PDF depuis le navigateur : 6 plans par page, avec leurs réglages
@@ -1188,8 +1245,8 @@ const Storyboard = {
     const lettrage = this._lettrage(g, ou, s);
     const alertes = [
       ...(lettrage.part > 0.3 ? [`Les bulles prendraient environ ${Math.round(lettrage.part * 100)} % de la case à ${String(lettrage.corps).replace('.', ',')} mm de corps : il restera peu de place pour le dessin.`] : []),
-      ...longues.map(b => `La bulle de ${b.qui} fait ${b.mots} mots : au-delà de ${limite}, elle mange la case.`),
-      ...(petite ? [`Case petite pour ${s.mots} mots : agrandis-la ou étale les bulles sur deux cases.`] : []),
+      ...longues.map(b => `La bulle de ${b.qui} fait ${accorder(b.mots, 'mots')} : au-delà de ${limite}, elle mange la case.`),
+      ...(petite ? [`Case petite pour ${accorder(s.mots, 'mots')} : agrandis-la ou étale les bulles sur deux cases.`] : []),
       ...this._desordres(this.scene).map(([a, b]) => `La bulle de ${b.qui} (« ${b.texte.slice(0, 24)}… ») se lit avant celle de ${a.qui}, alors qu'elle vient après dans le scénario.`),
     ];
     const desordres = this.data.scenes.filter(x => this._desordres(x.i).length).length;
@@ -1263,18 +1320,22 @@ const Storyboard = {
 
   // La case n'a son enregistrement qu'au premier réglage
   async _assurerCase() {
-    let p = this._planCase(this.scene);
+    const p = this._planCase(this.scene);
     if (p) return p;
-    p = await api.post('ecriture_sb', { action: 'enregistrer', episode_id: this.ep.id, scene: this.scene, d: { cadrage: 'PM', angle: 'normal' } });
-    this.data.plans.push(p);
-    return p;
+    // Deux réglages à la suite sur une case neuve attendent la même création
+    const cle = `${this.ep.id}:${this.scene}`, data = this.data;
+    this._casesEnCours ??= new Map();
+    if (!this._casesEnCours.has(cle)) {
+      this._casesEnCours.set(cle, api.post('ecriture_sb', { action: 'enregistrer', episode_id: this.ep.id, scene: this.scene, d: { cadrage: 'PM', angle: 'normal' } })
+        .then(n => { data.plans.push(n); return n; }).finally(() => this._casesEnCours.delete(cle)));
+    }
+    return this._casesEnCours.get(cle);
   },
 
   async modifierCase(cle, valeur, frappe = false) {
     const p = await this._assurerCase();
     p.d[cle] = valeur;
-    clearTimeout(this._enregistrer);
-    this._enregistrer = setTimeout(() => this._sauver(p), frappe ? 600 : 0);
+    this._sauver(p, frappe ? 600 : 0);
     if (!frappe) this.rendre();
   },
 
@@ -1409,7 +1470,7 @@ const Storyboard = {
 
   exporterDecoupage() {
     const nom = (liste, k) => liste.find(x => x[0] === k)?.[1] || '';
-    const texte = [`${Roman.traduire(Ecriture._code(this.ep))}${this.ep.t ? ` — ${this.ep.t}` : ''}`, ''];
+    const texte = [`${Ecriture._codeDit(this.ep)}${this.ep.t ? ` — ${this.ep.t}` : ''}`, ''];
     this.data.scenes.forEach(s => {
       const p = this._planCase(s.i);
       texte.push(`CASE ${s.i + 1}${p ? ` · ${nom(SB_VALEURS, p.d.cadrage || 'PM')} · ${nom(SB_ANGLES, p.d.angle || 'normal')}` : ''}`);

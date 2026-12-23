@@ -65,7 +65,7 @@ const Frise = {
 
   setView(mode) {
     this.viewMode = mode;
-    localStorage.setItem(cleProjet('lemenu_frise_view'), mode);
+    retenir(cleProjet('lemenu_frise_view'), mode);
     this.render();
   },
 
@@ -82,7 +82,7 @@ const Frise = {
 
     return `
       <div class="frise-calendar-shell">
-        ${seasonsHtml || this._renderEmpty('Aucun épisode', 'Ajoutez des épisodes pour construire la frise.')}
+        ${seasonsHtml || this._renderEmpty('Aucun épisode', 'Ajoute des épisodes pour construire la frise.')}
       </div>
     `;
   },
@@ -122,7 +122,7 @@ const Frise = {
         ${noDateEpisodes.length ? `
           <div style="margin-top:18px">
             <div style="font-family:var(--font-display);font-size:11px;text-transform:uppercase;letter-spacing:0.1em;color:var(--text3);margin-bottom:10px">
-              Sans date applicable (${noDateEpisodes.length} épisodes)
+              Sans date applicable (${accorder(noDateEpisodes.length, 'épisodes')})
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:6px">
               ${noDateEpisodes.map(ep => this._renderNoDateChip(ep)).join('')}
@@ -135,8 +135,8 @@ const Frise = {
 
   _renderMonthCalendar(monthKey, occurrences) {
     const [year, month] = monthKey.split('-').map(Number);
-    const firstDate = new Date(year, month - 1, 1);
-    const daysInMonth = new Date(year, month, 0).getDate();
+    const firstDate = this._jour(year, month, 1);
+    const daysInMonth = this._jour(year, month + 1, 0).getDate();
     const firstDay = (firstDate.getDay() + 6) % 7;
     const byDay = {};
 
@@ -179,7 +179,7 @@ const Frise = {
 
     return `
       <div class="frise-day-cell">
-        <div class="frise-day-num">${day}</div>
+        <div class="frise-day-num"${primary.length ? ` style="--sur-carte:${Interface.lettreSur((this.MOMENTS[primary[0].moment] || this.MOMENTS.inconnu).color)}"` : ''}>${day}</div>
         <div class="frise-day-primary" style="grid-template-columns:repeat(${Math.min(primary.length || 1, 2)}, minmax(0, 1fr))">
           ${primaryHtml}
         </div>
@@ -195,9 +195,9 @@ const Frise = {
     const title = this._occTitle(occ);
     return `
       <div class="frise-primary-card"
-           onclick="Frise.openDetail(${occ.ep.id})"
+           tabindex="0" data-clavier onclick="Frise.openDetail(${occ.ep.id})"
            title="${this._esc(title)}"
-           style="background:${moment.color};border:${occ.est_flashback ? '2px solid #fff' : '1px solid rgba(0,0,0,.12)'}">
+           style="background:${moment.color};color:${Interface.lettreSur(moment.color)};border:${occ.est_flashback ? '2px solid #fff' : '1px solid rgba(0,0,0,.12)'}">
         ${occ.est_flashback ? '<div class="frise-flash-tag">FB</div>' : ''}
         <div class="frise-primary-code">${occ.code}</div>
         <div class="frise-primary-moment">${moment.icon}</div>
@@ -209,7 +209,7 @@ const Frise = {
     const moment = this.MOMENTS[occ.moment] || this.MOMENTS.inconnu;
     return `
       <div class="frise-secondary-card"
-           onclick="Frise.openDetail(${occ.ep.id})"
+           tabindex="0" data-clavier onclick="Frise.openDetail(${occ.ep.id})"
            title="${this._esc(this._occTitle(occ))}"
            style="background:${moment.color};${occ.est_flashback ? 'border-color:#fff' : ''}">
       </div>
@@ -230,7 +230,7 @@ const Frise = {
       .filter(row => row.occurrences.length);
 
     if (!rows.length) {
-      return `<div class="frise-timeline-main">${this._renderEmpty('Aucune date renseignée', 'Ajoutez des plages principales ou secondaires dans les fiches épisode.')}</div>`;
+      return `<div class="frise-timeline-main">${this._renderEmpty('Aucune date renseignée', 'Ajoute des plages principales ou secondaires dans les fiches épisode.')}</div>`;
     }
 
     const sortedRows = this._sortTimelineRows(rows);
@@ -317,7 +317,7 @@ const Frise = {
         </div>
         <div class="suivi-row-track" style="position:relative;height:5px;">
           <svg class="suivi-track-svg" style="position:absolute;top:0;left:0;width:100%;height:5px;overflow:visible;display:block;"></svg>
-          <div class="suivi-tooltip" style="left:${tooltipLeft}%">${this._esc(ttText)}</div>
+          <div class="suivi-tooltip" style="left:${tooltipLeft}%;transform:translateX(-${tooltipLeft}%)">${this._esc(ttText)}</div>
         </div>
       </div>
     `;
@@ -330,6 +330,9 @@ const Frise = {
     const code = this._epCode(ep);
     const plages = this._getOccurrences(ep, true);
     const isFlash = parseInt(ep.est_flashback) === 1 || plages.some(p => p.est_flashback);
+    // Les champs du haut règlent le jour principal, pas les autres : un jour secondaire en flashback ne le fait pas basculer
+    const principal = plages.find(p => p.importance === 'principal') || plages[0] || null;
+    const flashPrincipal = principal ? Boolean(parseInt(principal.est_flashback || 0)) : parseInt(ep.est_flashback) === 1;
 
     const html = `
       <div style="padding:24px;min-width:460px;max-width:620px">
@@ -342,7 +345,7 @@ const Frise = {
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px">
           <div>
             <label style="font-size:10px;text-transform:uppercase;letter-spacing:0.08em;color:var(--text3);font-family:var(--font-display)">Date principale rapide</label>
-            <input type="date" id="frise-date-diege" value="${ep.date_diege || ''}"
+            <input type="date" id="frise-date-diege" value="${this._esc(ep.date_diege || '')}"
               style="display:block;width:100%;margin-top:6px;background:var(--bg3);border:1px solid var(--border);
                      color:var(--text1);padding:6px 10px;border-radius:6px;font-size:13px">
           </div>
@@ -360,14 +363,14 @@ const Frise = {
 
         <div style="margin-bottom:20px">
           <label style="display:flex;align-items:center;gap:10px;cursor:pointer">
-            <input type="checkbox" id="frise-flashback" ${isFlash ? 'checked' : ''}
+            <input type="checkbox" id="frise-flashback" ${flashPrincipal ? 'checked' : ''}
               onchange="document.getElementById('frise-flashback-date-wrap').style.display=this.checked?'block':'none'"
               style="width:16px;height:16px;accent-color:var(--accent)">
             <span style="font-size:13px">Épisode en flashback</span>
           </label>
-          <div id="frise-flashback-date-wrap" style="display:${isFlash ? 'block' : 'none'};margin-top:10px">
+          <div id="frise-flashback-date-wrap" style="display:${flashPrincipal ? 'block' : 'none'};margin-top:10px">
             <label style="font-size:10px;text-transform:uppercase;letter-spacing:0.08em;color:var(--text3);font-family:var(--font-display)">Date d'origine du flashback</label>
-            <input type="date" id="frise-flashback-date" value="${ep.date_flashback_origine || ''}"
+            <input type="date" id="frise-flashback-date" value="${this._esc(principal?.date_flashback_origine || ep.date_flashback_origine || '')}"
               style="display:block;width:100%;margin-top:6px;background:var(--bg3);border:1px solid var(--border);
                      color:var(--text1);padding:6px 10px;border-radius:6px;font-size:13px">
           </div>
@@ -401,7 +404,7 @@ const Frise = {
     const bg = occ.importance === 'principal' ? 'var(--accent)'
       : occ.importance === 'secondaire' ? 'var(--bg4)'
       : 'transparent';
-    const color = occ.importance === 'principal' ? '#000' : 'var(--text3)';
+    const color = occ.importance === 'principal' ? 'var(--sur-accent)' : 'var(--text3)';
 
     return `
       <div style="display:flex;align-items:center;gap:8px;padding:7px 9px;background:var(--bg3);border:1px solid var(--border);border-radius:6px;font-size:12px">
@@ -543,7 +546,8 @@ const Frise = {
     else if (span < 3 * MS_MONTH) step = 7 * MS_DAY;
     else if (span < 18 * MS_MONTH) step = MS_MONTH;
     else if (span < 4 * MS_YEAR) step = 3 * MS_MONTH;
-    else step = MS_YEAR;
+    // Une date antique, ou une année mal tapée : une vingtaine de repères au plus, pas un par an
+    else step = MS_YEAR * Math.max(1, Math.ceil(span / MS_YEAR / 20));
 
     const ticks = [];
     const d0 = new Date(minTs);
@@ -553,7 +557,7 @@ const Frise = {
     while (t <= maxTs) {
       if (t >= minTs) ticks.push(t);
       const d = new Date(t);
-      if (step >= MS_YEAR) d.setFullYear(d.getFullYear() + 1);
+      if (step >= MS_YEAR) d.setFullYear(d.getFullYear() + Math.round(step / MS_YEAR));
       else if (step >= 3 * MS_MONTH) d.setMonth(d.getMonth() + 3);
       else if (step >= MS_MONTH) d.setMonth(d.getMonth() + 1);
       else d.setDate(d.getDate() + Math.max(1, Math.round(step / MS_DAY)));
@@ -579,7 +583,14 @@ const Frise = {
     if (!dateStr) return null;
     const parts = String(dateStr).split('-').map(Number);
     if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
-    return new Date(parts[0], parts[1] - 1, parts[2]).getTime();
+    return this._jour(...parts).getTime();
+  },
+
+  // new Date(52, 2, 1) donnerait 1952 : l'année 52 reste l'année 52
+  _jour(annee, mois, jour) {
+    const d = new Date(2000, 0, 1);
+    d.setFullYear(annee, mois - 1, jour);
+    return d;
   },
 
   _monthKey(dateStr) {
@@ -587,9 +598,7 @@ const Frise = {
   },
 
   _fmtDate(dateStr) {
-    if (!dateStr) return '?';
-    const [y, m, d] = String(dateStr).split('-');
-    return `${d}/${m}/${String(y).slice(-2)}`;
+    return dateStr ? fmtDate(dateStr) : '?';
   },
 
   _momentLabel(momentKey) {

@@ -131,7 +131,7 @@ const { PhpServer, findPhp, checkPhp, devBundledPhp } = require('./php-server');
     await json('ecriture_import', { saison: 8, numero: 2, texte: "INT. BUREAU - NUIT\n\nOCTAVE\nJ'ai 39 ans, je te rappelle.\n" });
     await attendre('parcours : âges lus et incohérences signalées', s.request(`/api/index.php?path=parcours&id=${octave.id}`), 200, r => {
       const d = lire(r); const ages = d.episodes.flatMap(e => e.ages.map(a => a.age));
-      return ages.join(',') === '42,39' && d.alertes.some(a => /39 ans ici, alors qu'il en avait déjà 42/.test(a.texte)) && d.premier === 'S8E01';
+      return ages.join(',') === '42,39' && d.alertes.some(a => /39 ans ici, mais déjà 42/.test(a.texte)) && d.premier === 'S8E01';
     });
     await attendre('parcours : personnage inconnu', s.request('/api/index.php?path=parcours&id=999999'), 200, r => Boolean(lire(r).error));
     // La vue d'ensemble des lecteurs : qui a reçu quoi, et ce qui a changé depuis l'envoi
@@ -241,10 +241,37 @@ const { PhpServer, findPhp, checkPhp, devBundledPhp } = require('./php-server');
     await attendre('modèle perso : nom piégé refusé', json('projets/retirer_modele', { id: '../projets' }), 404);
     await attendre('modèle perso : retiré', json('projets/retirer_modele', { id: monModele.id }), 200);
 
+    // Données absurdes : refusées ou neutralisées, jamais une page cassée
+    const envoyerFichier = octets => {
+      const b = 'xxcontinuitexx';
+      const corps = Buffer.concat([Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="episode_id"\r\n\r\n${ep.id}\r\n--${b}\r\nContent-Disposition: form-data; name="fichier"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\n`), octets, Buffer.from(`\r\n--${b}--\r\n`)]);
+      return s.request('/api/index.php?path=upload', { method: 'POST', headers: { 'content-type': `multipart/form-data; boundary=${b}` }, body: corps });
+    };
+    const episode = () => s.request(`/api/index.php?path=episodes/${ep.id}`);
+    await attendre('script en Windows-1252 accepté', envoyerFichier(Buffer.from('INT. CAF\xc9 - JOUR\n\nGASTON\nJ\'ai \xe9t\xe9 l\xe0.\n', 'latin1')), 200);
+    await attendre('et relu avec ses accents', episode(), 200, r => /J'ai été là/.test(lire(r).texte_episode));
+    await attendre('script en UTF-16 accepté', envoyerFichier(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('INT. GARAGE - NUIT\n\nGASTON\nDéjà fini.\n', 'utf16le')])), 200);
+    await attendre('et relu sans signe parasite', episode(), 200, r => lire(r).texte_episode.startsWith('INT. GARAGE') && /Déjà fini/.test(lire(r).texte_episode));
+    await attendre('image à la place d\'un script refusée', envoyerFichier(Buffer.from(Array.from({ length: 5000 }, (_, i) => (i * 73) % 256))), 400);
+    await attendre('et le script est intact', episode(), 200, r => /Déjà fini/.test(lire(r).texte_episode));
+    await attendre('analyse toujours lisible', s.request('/api/index.php?path=analyse_data'), 200, r => Boolean(lire(r)));
+    await attendre('couleur piégée refusée', json('saisons', { numero: 9, nom: 'x', couleur: '"><img src=x>' }), 400);
+    for (const corps of ['"texte"', '12', 'true']) await attendre(`corps « ${corps} » sans plantage`, s.request('/api/index.php?path=personnages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: corps }), 400);
+    const lecteur = lire(await json('lecteurs', { nom: 'Relecteur' }));
+    await json(`lecteurs/${lecteur.id}/episodes`, { episode_id: ep.id, envoye_le: '2026-99-99' });
+    await attendre('date impossible : la vue des lecteurs tient', s.request('/api/index.php?path=lecteurs/ensemble'), 200);
+    await attendre('naissance impossible : refusée', json('personnages', { prenom: 'Gaston', date_naissance: '2024-99-99' }), 400);
+    const ne = lire(await json('personnages', { prenom: 'Gaston', date_naissance: '2024-02-29' }));
+    await attendre('né un 29 février : le parcours tient', s.request(`/api/index.php?path=parcours&id=${ne.id}`), 200);
+    await json('analyse_notes', { cle: 'feuille-style', valeur: JSON.stringify({ graphies: [{ bonne: 'Gaston Lebrun', variantes: ['Gaston'] }] }) }, 'PUT');
+    await json('upload', { episode_id: ep.id, texte: 'INT. GARAGE - NUIT\n\nPAUL\nGaston arrive avec Gaston Lebrun.\n' });
+    for (let k = 0; k < 2; k++) await json('feuille_style', { action: 'appliquer', ids: [ep.id] });
+    await attendre('graphie : corriger deux fois ne rallonge pas le nom', episode(), 200, r => lire(r).texte_episode.includes('Gaston Lebrun arrive avec Gaston Lebrun.'));
+
     await attendre('base créée dans le dossier choisi', Promise.resolve({ status: fs.existsSync(path.join(dossier, 'data', 'sitcom.db')) ? 200 : 0 }), 200);
   } finally {
     await s.stop();
-    fs.rmSync(dossier, { recursive: true, force: true });
+    fs.rmSync(dossier, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
   if (echecs.length) { console.error(`\n${echecs.length} échec(s)`); process.exit(1); }
   console.log('\nServeur PHP : tout est bon.');

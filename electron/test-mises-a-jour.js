@@ -84,7 +84,7 @@ function fauxFetch(reponseApi, { abime = false } = {}) {
     const refus = await m.download({ fetchImpl: fauxFetch(version({ sums: false })), release: sansSums, sys, dir: dossier });
     verifier('sans fichier d\'empreintes : refusé', !refus.ok && /empreintes/.test(refus.error));
   } finally {
-    fs.rmSync(dossier, { recursive: true, force: true });
+    fs.rmSync(dossier, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 
   if (echecs.length) { console.error(`\n${echecs.length} échec(s)`); process.exit(1); }

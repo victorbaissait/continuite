@@ -52,7 +52,7 @@ Le même code fonctionne aussi sans Electron, derrière un serveur web avec PHP 
 
 ```bash
 npm run test:serveur                     # serveur PHP : secret, dossiers interdits, app neuve, remplacer, fusionner, formats, modèles
-npm run test:sauvegarde && npm run test:mises-a-jour && npm run test:verrou && npm run test:surveillance && npm run test:lecture-reseau
+npm run test:sauvegarde && npm run test:mises-a-jour && npm run test:verrou && npm run test:surveillance && npm run test:lecture-reseau && npm run test:robustesse && npm run test:calculs
 LEMENU_BASE_URL=http://localhost:8888/lemenu/ node tools/smoke-test.mjs   # bout en bout sur un projet existant
 APP_SELFTEST=/tmp/essai APP_DATA_DIR_DESKTOP=/tmp/donnees APP_USER_DATA_DESKTOP=/tmp/profil npm start
 APP_SINGE=/tmp/singe APP_SINGE_ACTIONS=1000 APP_DATA_DIR_DESKTOP=/tmp/copie APP_USER_DATA_DESKTOP=/tmp/profil npm start
@@ -60,6 +60,7 @@ APP_SINGE=/tmp/singe APP_SINGE_ACTIONS=1000 APP_DATA_DIR_DESKTOP=/tmp/copie APP_
 
 - **`APP_SELFTEST`** : l'app ouvre quelques onglets, fait des captures, puis tente ce que ferait une page piégée : sortir de l'app, lire un fichier, appeler Internet, ouvrir le micro. Le rapport est dans `etat.json`.
 - **`APP_SINGE`** : un « utilisateur qui fait n'importe quoi » clique et tape au hasard, avec des textes piégés. Il note chaque erreur JavaScript et chaque injection dans `singe.json`.
+- Les deux essais tournent **sans rien afficher** : ni fenêtre, ni icône dans le Dock, ni question. `APP_ESSAI_VISIBLE=1` les montre, et essaie aussi le plein écran. `APP_SELFTEST_PARTIES=fiabilite` ne lance qu'une partie (`securite`, `bureau`, `nouveautes`, `fiabilite`).
 - Les deux essais se lancent toujours sur une **copie** des données (`APP_DATA_DIR_DESKTOP`) et avec un profil à part (`APP_USER_DATA_DESKTOP`).
 
 ## Fabriquer les installateurs

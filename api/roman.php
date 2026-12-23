@@ -16,6 +16,7 @@ function contexteProse(?PDO $db = null): array {
     if ($db === null) return $ctx;
     $persos = [];
     foreach ($db->query('SELECT prenom, nom, nom_affichage, sexe FROM personnages')->fetchAll() as $p) {
+        $p = array_map('typoSimple', $p);
         $canon = mb_strtoupper(trim($p['prenom'] ?: $p['nom']), 'UTF-8');
         if ($canon === '') continue;
         $variantes = array_filter([trim((string)$p['prenom']), trim((string)$p['nom']), trim($p['prenom'] . ' ' . $p['nom']), trim((string)$p['nom_affichage'])], fn($v) => mb_strlen($v) >= 2);
@@ -24,12 +25,17 @@ function contexteProse(?PDO $db = null): array {
     uksort($persos, fn($a, $b) => mb_strlen($b) <=> mb_strlen($a));
     $lieux = [];
     foreach ($db->query('SELECT nom FROM lieux')->fetchAll(PDO::FETCH_COLUMN) as $l) {
-        $plat = mb_strtolower(trim(preg_replace("/^(le |la |les |l')/iu", '', trim((string)$l))), 'UTF-8');
-        if (mb_strlen($plat) >= 3) $lieux[$plat] = mb_strtoupper(trim($l), 'UTF-8');
+        if (($plat = lieuProse((string)$l)) !== '') $lieux[$plat] = mb_strtoupper(trim(typoSimple($l)), 'UTF-8');
     }
     uksort($lieux, fn($a, $b) => mb_strlen($b) <=> mb_strlen($a));
     $ctx = ['persos' => $persos, 'lieux' => $lieux, 'h' => md5(json_encode([$persos, $lieux]))];
     return $ctx;
+}
+
+// Un décor tel que la prose le cite : « La cuisine » se retrouve dans « il entra dans sa cuisine »
+function lieuProse(string $nom): string {
+    $plat = mb_strtolower(trim(preg_replace("/^(le |la |les |l')/iu", '', trim(typoSimple($nom)))), 'UTF-8');
+    return mb_strlen($plat) >= 3 ? $plat : '';
 }
 
 // À ajouter aux clés de cache : la lecture d'un roman change quand une fiche est créée
@@ -38,7 +44,7 @@ function empreinteProse(): string {
 }
 
 function compterMotsProse(string $texte): int {
-    $texte = preg_replace('/^#{1,6}\s.*$/mu', '', $texte);
+    $texte = preg_replace('/^#{1,6}\s.*$/mu', '', sansCote($texte));
     return preg_match_all("/[\p{L}\p{N}][\p{L}\p{N}'’-]*/u", $texte);
 }
 
@@ -48,8 +54,10 @@ function regexNoms(array $noms): ?string {
 }
 
 // Les lignes coupées en plein milieu d'une phrase (PDF, texte brut) sont recollées
-function paragraphesBruts(string $texte): array {
-    $texte = str_replace(["\u{2019}", "\u{00A0}", "\u{202F}", "\r"], ["'", ' ', ' ', ''], $texte);
+// À l'export ($typo), les apostrophes et les espaces insécables de l'auteur restent les siennes
+function paragraphesBruts(string $texte, bool $typo = false): array {
+    $texte = sansCote(str_replace("\r", '', $texte));
+    if (!$typo) $texte = typoSimple($texte);
     $paras = [];
     $tampon = '';
     foreach (explode("\n", $texte) as $ligne) {
@@ -130,9 +138,15 @@ function lireProse(string $texte): array {
         }
 
         $qui = null;
-        if (preg_match($reInciseNom, $reste, $mi) && !preg_match('/^(je|il|elle|on|iel)$/iu', $mi[2])) {
-            $nom = trim($mi[2]);
-            $qui = $connu($nom)['n'] ?? mb_strtoupper($nom, 'UTF-8');
+        if (preg_match($reInciseNom, $reste, $mi, PREG_OFFSET_CAPTURE) && !preg_match('/^(je|il|elle|on|iel)$/iu', $mi[2][0])) {
+            $nom = trim($mi[2][0]);
+            $qui = $connu($nom)['n'] ?? null;
+            // « cria la mère de Paul » : la fiche de ce nom, pas une mère quelconque
+            if ($qui === null && !ancienneLecture()) {
+                $suite = mb_strtolower(substr($reste, $mi[2][1]), 'UTF-8');
+                foreach ($ctx['persos'] as $n => $p) if (strlen((string)$n) > strlen($nom) && str_starts_with($suite, (string)$n) && !preg_match('/^\p{L}/u', substr($suite, strlen((string)$n)))) { $qui = $p['n']; break; }
+            }
+            $qui ??= mb_strtoupper($nom, 'UTF-8');
         } elseif (preg_match($reIncisePronom, $reste, $mi)) {
             $pronom = mb_strtolower($mi[2], 'UTF-8');
             if ($pronom === 'je') $qui = 'NARRATEUR';
@@ -164,12 +178,7 @@ function proseVersScript(string $texte): string {
     $lignes = [];
     foreach (lireProse($texte) as $bloc) {
         if ($bloc['type'] === 'scene') $lignes[] = 'INT. ' . ($bloc['lieu'] ?? '');
-        elseif ($bloc['type'] === 'dialogue') $lignes[] = $bloc['qui'] . "\n" . $bloc['texte'];
-        else {
-            // Une phrase en capitales serait lue comme un nom de personnage
-            $t = $bloc['texte'];
-            $lignes[] = mb_strtoupper($t, 'UTF-8') === $t ? mb_convert_case($t, MB_CASE_TITLE, 'UTF-8') : $t;
-        }
+        else $lignes[] = $bloc['type'] === 'dialogue' ? repliqueLue($bloc['qui'], $bloc['texte']) : recitLu($bloc['texte']);
     }
     return implode("\n\n", $lignes);
 }
@@ -264,7 +273,7 @@ function handleExtraire(array $body): array {
     if ($nom === '' || $octets === false || $octets === '') return ['error' => 'Fichier vide ou illisible.'];
     if (strlen($octets) > FORMATS_TAILLE_MAX) return ['error' => 'Fichier trop lourd (40 Mo au plus).'];
     try {
-        $sortie = ['texte' => extraireTexte($nom, $octets)];
+        $sortie = ['texte' => texteLisible(extraireTexte($nom, $octets))];
         // Un fichier Montage garde aussi ses rôles et leurs notes : proposés ensuite pour les fiches personnages
         if (str_starts_with($octets, 'bplist00')) {
             try { $roles = rolesMontage($octets); if ($roles) $sortie['roles'] = $roles; } catch (RuntimeException $e) { /* sans rôles */ }

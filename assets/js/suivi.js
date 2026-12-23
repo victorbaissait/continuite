@@ -12,7 +12,7 @@
 
 function _toTs(dateStr) {
   if (!dateStr) return null;
-  const d = new Date(dateStr);
+  const d = dateLocale(dateStr);
   return isNaN(d) ? null : d.getTime();
 }
 
@@ -54,7 +54,8 @@ function _buildTicks(minTs, maxTs) {
   else if (span < 18 * MS_MONTH)  step = MS_MONTH;
   else if (span < 4 * MS_YEAR)    step = 3 * MS_MONTH;
   else if (span < 10 * MS_YEAR)   step = MS_YEAR;
-  else                             step = 2 * MS_YEAR;
+  // Une année mal tapée (0202) : une vingtaine de repères au plus
+  else                             step = MS_YEAR * Math.max(2, Math.ceil(span / MS_YEAR / 20));
 
   const ticks = [];
   const d0 = new Date(minTs);
@@ -78,9 +79,7 @@ function _pct(ts, minTs, maxTs) {
 
 function _fmtDate(dateStr) {
   if (!dateStr) return '?';
-  const d = new Date(dateStr);
-  if (isNaN(d)) return dateStr;
-  return `${String(d.getDate()).padStart(2,'0')}/${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getFullYear()).slice(-2)}`;
+  return isNaN(dateLocale(dateStr)) ? dateStr : fmtDate(dateStr);
 }
 
 function _qualPfx(q) {
@@ -160,12 +159,12 @@ function _renderRow(ep, minTs, maxTs, saisons) {
   return `
 <div class="suivi-row" id="${rowId}">
   <div class="suivi-row-label">
-    <span class="suivi-row-label-num" style="color:${ACCENT}">${saisonNum !== '' ? 'S' + saisonNum : ''}E${String(ep.numero_episode ?? '?').padStart(2,'0')}</span>
+    <span class="suivi-row-label-num" style="color:${Analyse._encre(ACCENT)}">${saisonNum !== '' ? 'S' + saisonNum : ''}E${String(ep.numero_episode ?? '?').padStart(2,'0')}</span>
     <span class="suivi-row-label-title">${esc(ep.titre ?? '')}</span>
   </div>
   <div class="suivi-row-track" style="position:relative;height:${TRACK_H}px;">
     <svg class="suivi-track-svg" style="position:absolute;top:0;left:0;width:100%;height:${TRACK_H}px;overflow:visible;display:block;"></svg>
-    <div class="suivi-tooltip" style="left:${tooltipLeft}%">${ttText}</div>
+    <div class="suivi-tooltip" style="left:${tooltipLeft}%;transform:translateX(-${tooltipLeft}%)">${ttText}</div>
   </div>
 </div>`;
 }
@@ -176,7 +175,7 @@ function _renderTimeline(episodes, saisons) {
     return `<div class="empty-state">
       <div class="empty-icon">📅</div>
       <div class="empty-title">Aucune date renseignée</div>
-      <div class="empty-sub">Ajoutez des dates d'écriture dans les fiches épisode.</div>
+      <div class="empty-sub">Ajoute des dates d'écriture dans les fiches épisode.</div>
     </div>`;
   }
   const { minTs, maxTs } = bounds;
@@ -232,7 +231,15 @@ const Suivi = {
     this.render();
   },
 
+  // Cocher un épisode redessine la vue : la liste ne remonte pas en haut
   render() {
+    const liste = () => document.querySelector('#tab-suivi .episode-select-list');
+    const haut = liste()?.scrollTop || 0;
+    Saisie.garder(() => this._dessiner());
+    if (haut && liste()) liste().scrollTop = haut;
+  },
+
+  _dessiner() {
     const tab = document.getElementById('tab-suivi');
     if (!tab) return;
 
@@ -265,7 +272,7 @@ const Suivi = {
                     onclick="Suivi.selectSaison(${s.id})">
                     ${esc(s.nom || 'Saison ' + s.numero)}
                     <span style="margin-left:auto;color:var(--text3)">
-                      ${eps.length} ep.${nbDates > 0 ? ` <span style="color:${s.couleur};font-weight:700">(${nbDates} 📅)</span>` : ''}
+                      ${eps.length} ep.${nbDates > 0 ? ` <span style="color:${Analyse._encre(s.couleur)};font-weight:700">(${nbDates} 📅)</span>` : ''}
                     </span>
                   </button>`;
               }).join('')}
@@ -279,7 +286,7 @@ const Suivi = {
                 const eps = this.episodes.filter(e => e.saison_id == s.id);
                 if (!eps.length) return '';
                 return `
-                  <div style="font-size:10px;color:${s.couleur};font-family:var(--font-display);font-weight:700;letter-spacing:0.08em;text-transform:uppercase;margin:8px 0 4px;padding-left:4px">
+                  <div style="font-size:10px;color:${Analyse._encre(s.couleur)};font-family:var(--font-display);font-weight:700;letter-spacing:0.08em;text-transform:uppercase;margin:8px 0 4px;padding-left:4px">
                     ${esc(s.nom || 'Saison ' + s.numero)}
                   </div>
                   ${eps.map(ep => {
@@ -287,11 +294,11 @@ const Suivi = {
                     const sel = this.selectedIds.has(ep.id);
                     return `
                       <div class="suivi-ep-item ${sel ? 'selected' : ''}"
-                        style="${!hasDates ? 'opacity:0.4;' : ''}"
-                        onclick="Suivi.toggleEp(${ep.id})">
+                        style="${!hasDates ? 'opacity:0.7;' : ''}"
+                        tabindex="0" data-clavier onclick="Suivi.toggleEp(${ep.id})">
                         <div class="ep-checkbox">${sel ? '✓' : ''}</div>
                         <span class="ep-select-label">
-                          <span class="suivi-ep-num" style="color:${s.couleur}">S${s.numero}E${String(ep.numero_episode).padStart(2,'0')}</span>
+                          <span class="suivi-ep-num" style="color:${Analyse._encre(s.couleur)}">S${s.numero}E${String(ep.numero_episode).padStart(2,'0')}</span>
                           ${ep.titre ? ' — ' + esc(ep.titre.substring(0,20)) + (ep.titre.length > 20 ? '…' : '') : ''}
                           ${hasDates ? '<span style="color:var(--accent);font-size:9px;margin-left:4px">📅</span>' : ''}
                         </span>
@@ -315,8 +322,8 @@ const Suivi = {
     if (selection.length === 0) {
       return `<div class="empty-state">
         <div class="empty-icon">📅</div>
-        <div class="empty-title">Sélectionnez des épisodes</div>
-        <div class="empty-sub">Choisissez des épisodes dans le panneau gauche.<br>Seuls ceux avec des dates d'écriture apparaîtront sur la timeline.</div>
+        <div class="empty-title">Sélectionne des épisodes</div>
+        <div class="empty-sub">Choisis des épisodes dans le panneau de gauche.<br>Il faut une date d'écriture pour apparaître sur la timeline.</div>
       </div>`;
     }
     if (this.sortMode === 'ecriture') {
@@ -326,9 +333,11 @@ const Suivi = {
         return ta - tb;
       });
     } else {
-      // ordre épisode : saison + numéro
+      // ordre épisode : numéro de saison (pas l'ordre où elles ont été créées) + numéro
+      const saison = new Map(this.saisons.map(s => [Number(s.id), Number(s.numero) || 0]));
+      const rang = e => saison.get(Number(e.saison_id)) ?? 0;
       selection = [...selection].sort((a, b) => {
-        if (a.saison_id !== b.saison_id) return (a.saison_id ?? 0) - (b.saison_id ?? 0);
+        if (rang(a) !== rang(b)) return rang(a) - rang(b);
         return (a.numero_episode ?? 0) - (b.numero_episode ?? 0);
       });
     }

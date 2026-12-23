@@ -42,46 +42,181 @@ function lignesParPage(array $r): int {
     return $r['papier'] === 'Letter' ? 54 : 58;
 }
 
-// Le scénario en éléments : séquence, action, personnage, parenthèse, dialogue, transition
-function blocsScenario(string $texte): array {
-    $texte = preg_replace('/\/\*.*?\*\//s', '', str_replace(["\r", "\u{2019}", "\u{00A0}", "\u{202F}"], ['', "'", ' ', ' '], $texte));
+// Le scénario en éléments : séquence, action, personnage, parenthèse, dialogue, transition. $titres : ceux du projet et de l'épisode
+// $notes à faux : les notes [[…]] restent, Fountain sait les lire et ne les imprime pas
+function blocsScenario(string $texte, array $titres = [], bool $notes = true): array {
+    $texte = espacerScenario(sansCote(str_replace("\r", '', $texte), $notes));
     $blocs = [];
-    $avantPremiere = true;
     $dialogue = false;
     $paragraphe = null;
-    $lignes = explode("\n", $texte);
-    $nomRe = '/^([A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ\s\'\-\d.]{0,35}?)\s*(\(.*\))?$/u';
+    // On reconnaît les blocs sur un texte simplifié ; ce qui sort garde les apostrophes et les espaces insécables de l'auteur
+    $brutes = explode("\n", $texte);
+    $lignes = explode("\n", typoSimple($texte));
+    // Avant la première séquence : la page de titre reste de côté ; tout le reste (prologue, voix off, carton) s'exporte
+    foreach ($lignes as $n => $l) if (estSlugline(trim($l))) { $debut = finPageDeTitre(array_slice($lignes, 0, $n), $titres); $lignes = array_slice($lignes, $debut); $brutes = array_slice($brutes, $debut); break; }
+    // Sans séquence (un sketch, un sujet), seule une page de titre Fountain se reconnaît à coup sûr : « Title: » en tout premier
+    if (!isset($debut) && preg_match('/^\s*(?:Title|Titre)\s*:.*(?:\n[ \t]*\S.*)*\n?/iu', $texte, $m) && trim(substr($texte, strlen($m[0]))) !== '') {
+        $lignes = array_slice($lignes, substr_count(rtrim($m[0]), "\n") + 1);
+        $brutes = array_slice($brutes, substr_count(rtrim($m[0]), "\n") + 1);
+    }
+    // Ceux qui parlent seuls quelque part : de quoi reconnaître « PAUL, MARIE » sans prendre « PARIS, 1942 » pour quelqu'un
+    $connus = array_fill_keys(array_keys(nomsDuProjet()), 1);
+    foreach ($lignes as $n => $l) if (trim($lignes[$n - 1] ?? '') === '' && trim($lignes[$n + 1] ?? '') !== '' && preg_match('/^@?(\p{Lu}[\p{Lu}\d\s\'.-]{0,40}?)\s*(\(.*\))?\s*[:^]?$/u', trim($l), $m) && !str_contains($m[1], ' - ')) $connus[$cle = normaliserNomPersoPourMatch($m[1])] = ($connus[$cle] ?? 0) + 1;
     foreach ($lignes as $i => $ligne) {
         $ligne = trim($ligne);
+        $brute = trim($brutes[$i]);
         if ($ligne === '') { $dialogue = false; $paragraphe = null; continue; }
-        if (estSlugline($ligne)) { $blocs[] = ['sequence', preg_replace('/\s*#[\w.-]+#\s*$/u', '', $ligne)]; $avantPremiere = false; $dialogue = false; $paragraphe = null; continue; }
-        if ($avantPremiere) continue;
-        if (estTransition($ligne) || (preg_match('/^[A-ZÀ-Ü\s\']+:$/u', $ligne) && mb_strlen($ligne) < 30)) { $blocs[] = ['transition', $ligne]; $paragraphe = null; continue; }
+        if (estSlugline($ligne)) { $blocs[] = ['sequence', sansNumeroScene($brute)]; $dialogue = false; $paragraphe = null; continue; }
+        // Fountain : « # Acte un », « = ce qui se passe » et « === » n'aident qu'à écrire ; « > FIN < » est centré. Les mêmes règles sont dans lignesImprimees (ecriture.js)
+        if ($notes && estScenario()) {
+            if (!$dialogue && preg_match('/^(?:={3,}|#{1,6}\s.*|=\s.*)$/u', $ligne)) continue;
+            if ((!$dialogue || transitionSousReplique($ligne)) && preg_match('/^>\s*(.*\S)\s*<$/u', $brute, $m)) { $blocs[] = ['action', $m[1]]; $dialogue = false; $paragraphe = null; continue; }
+        }
+        // Fountain force une action avec « ! »
+        if (!$dialogue && $paragraphe === null && preg_match('/^!\s*[^\s!]/u', $ligne)) { $blocs[] = ['action', ltrim($brute, '! ')]; $paragraphe = count($blocs) - 1; continue; }
         $suivante = trim($lignes[$i + 1] ?? '');
-        if (!$dialogue && $paragraphe === null && $suivante !== '' && preg_match($nomRe, $ligne, $m) && !estFauxPersonnage(trim($m[1]))) {
-            $blocs[] = ['personnage', $ligne];
+        $nom = !$dialogue && $paragraphe === null && $suivante !== '' && !estTransition($ligne) ? nomDeReplique($ligne, $connus) : null;
+        if ($nom === null && (!$dialogue || $ligne[0] === '>' || transitionSousReplique($ligne)) && (estTransition($ligne) || preg_match('/^>\s*[^<]+$/u', $ligne) || (preg_match('/^[A-ZÀ-Ü\s\']+:$/u', $ligne) && mb_strlen($ligne) < 30))) { $blocs[] = ['transition', ltrim($brute, '> ')]; $paragraphe = null; $dialogue = false; continue; }
+        if ($nom !== null) {
+            $blocs[] = ['personnage', $nom, str_ends_with($ligne, '^')];
             $dialogue = true;
             continue;
         }
         if ($dialogue) {
-            if (preg_match('/^\(.*\)$/u', $ligne)) { $blocs[] = ['parenthese', $ligne]; continue; }
+            if (preg_match('/^\(.*\)$/u', $ligne)) { $blocs[] = ['parenthese', $brute]; continue; }
             $n = count($blocs) - 1;
-            if ($blocs[$n][0] === 'dialogue') $blocs[$n][1] .= ' ' . $ligne;
-            else $blocs[] = ['dialogue', $ligne];
+            if ($blocs[$n][0] === 'dialogue') $blocs[$n][1] .= "\n" . $brute;
+            else $blocs[] = ['dialogue', $brute];
             continue;
         }
-        if ($paragraphe !== null) { $blocs[$paragraphe][1] .= ' ' . $ligne; continue; }
-        $blocs[] = ['action', $ligne];
+        if ($paragraphe !== null) { $blocs[$paragraphe][1] .= "\n" . $brute; continue; }
+        $blocs[] = ['action', $brute];
         $paragraphe = count($blocs) - 1;
     }
     return $blocs;
+}
+
+/**
+ * Un scénario venu de Word a une ligne vide entre tous ses paragraphes ; collé depuis un PDF, il n'en a plus aucune.
+ * On remet le nom contre sa réplique, et un espace avant chaque nom : c'est ce qui dit qui parle.
+ */
+function espacerScenario(string $texte): string {
+    $brutes = explode("\n", trim($texte, "\n"));
+    $lignes = array_map(fn($l) => trim(typoSimple($l)), $brutes);
+    $noms = [];
+    $sequence = false;
+    $vides = 0;
+    foreach ($lignes as $i => $l) {
+        if ($l === '') { $vides++; continue; }
+        if (preg_match('/\p{Ll}{2}/u', preg_replace('/\(.*\)$/u', '', $l)) || mb_strlen($l) > 60) continue;
+        if (estSlugline($l)) { $sequence = true; continue; }
+        if (estTransition($l) || preg_match('/[.!?…]$/u', $l) && !preg_match('/\b(M|DR|JR|SR)\.$/u', $l)) continue;
+        $nom = nomDeReplique($l);
+        if ($nom !== null && !estFauxPersonnage(trim(preg_replace('/\s*\(.*\)$/u', '', $nom)))) $noms[$i] = trim(preg_replace('/\s*\(.*\)$/u', '', $nom));
+    }
+    if (!$sequence || !$noms) return $texte;
+    $parole = fn($i) => ($lignes[$i] ?? '') !== '' && !isset($noms[$i]) && !estSlugline($lignes[$i]) && !transitionSousReplique($lignes[$i]);
+    // Aucune ligne vide, ou presque : un nom suivi d'un texte commence une réplique
+    if ($vides * 20 < count($lignes) - $vides) {
+        foreach ($noms as $i => $_) if ($parole($i + 1) && !isset($noms[$i - 1])) $brutes[$i] = "\n" . $brutes[$i];
+        return implode("\n", $brutes);
+    }
+    $loin = array_filter($noms, fn($i) => ($lignes[$i + 1] ?? null) === '' && $parole($i + 2), ARRAY_FILTER_USE_KEY);
+    $contre = count(array_filter($noms, fn($i) => $parole($i + 1), ARRAY_FILTER_USE_KEY));
+    // Il faut que ce soit l'habitude du texte, et que quelqu'un parle au moins deux fois : « NOIR COMPLET » seul reste une action
+    if (count($loin) < 3 || count($loin) <= 3 * $contre || max(array_count_values($loin)) < 2) return $texte;
+    foreach ($loin as $i => $_) {
+        unset($brutes[$i + 1]);
+        if (preg_match('/^\(.*\)$/u', $lignes[$i + 2]) && ($lignes[$i + 3] ?? '') === '' && $parole($i + 4)) unset($brutes[$i + 3]);
+    }
+    return implode("\n", $brutes);
+}
+
+/**
+ * Combien de lignes occupe la page de titre : jusqu'à la dernière mention qui ne peut être qu'un titre (« Title: », « écrit par »,
+ * un contact, le titre du projet). Dans le doute, tout reste : une ligne de trop s'efface, un prologue perdu ne se voit pas.
+ */
+function finPageDeTitre(array $lignes, array $titres): int {
+    $simple = fn($s) => trim(preg_replace('/[^\p{L}\p{N}]+/u', ' ', mb_strtolower((string)$s, 'UTF-8')));
+    $titres = array_filter(array_map($simple, $titres));
+    $mention = function (string $l) use ($simple, $titres): bool {
+        if (preg_match('/^(title|titre|credit|crédit|authors?|auteurs?|autrices?|source|draft date|date|contact|copyright|revision|révision|notes?|format|genre|version|durée|épisode|episode|saison)\s*:/iu', $l)) return true;
+        if (in_array($simple($l), $titres, true)) return true;
+        if (mb_strlen($l) > 100 || preg_match('/[.!?…]$/u', $l)) return false;
+        return (bool)preg_match('/^(un (film|téléfilm|scénario|(court|long)[- ]métrage)\b|une série\b|scénario\b|(co)?écrit(e|s)?( et \p{L}+)? par\b|réalis|written\b|screenplay\b|d\'après\b|adapt|version\s+(\d|du\b|de travail|finale|définitive|provisoire)|v\.?\s?\d|draft\b|©|copyright\b|tél\b|(épisode|episode|saison)\s+\S{1,8}(\s*[:—–-].*)?$)|\S+@\S+\.\w{2,}|(\d{2}[ .]){4}\d{2}/iu', $l)
+            || (bool)preg_match('/^(by|de|par|By|De|Par|DE|PAR|BY)\s+\p{Lu}/u', $l);
+    };
+    // Une date seule peut être un carton du film (« 6 juin 1944 ») : elle ne compte qu'à la suite d'une vraie mention
+    $date = fn(string $l): bool => (bool)preg_match('/^\D{0,12}\b\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}\b|^(le\s+)?(\d{1,2}(er)?\s+)?(janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)\s+\d{4}$/iu', $l);
+    $fin = 0;
+    $paragraphe = [];
+    foreach ([...$lignes, ''] as $n => $l) {
+        $l = trim($l);
+        if ($l !== '') { $paragraphe[] = $l; continue; }
+        if (!$paragraphe) continue;
+        // « LÉON », puis ce qu'il dit : une réplique, même dans un film qui s'appelle « Léon »
+        $dit = $paragraphe[1] ?? '';
+        if ($dit !== '' && !$mention($dit) && !$date($dit) && preg_match('/[.!?…]$|^\(.*\)$/u', $dit) && nomDeReplique($paragraphe[0]) !== null) break;
+        if (array_filter($paragraphe, $mention) || ($fin && array_filter($paragraphe, $date))) $fin = min($n + 1, count($lignes));
+        // Une phrase, une réplique, une transition : le texte a commencé
+        elseif (array_filter($paragraphe, fn($p) => mb_strlen($p) > 100 || estTransition($p) || preg_match('/[.!?…]$/u', $p)) || (count($paragraphe) > 1 && nomDeReplique($paragraphe[0]) !== null)) break;
+        $paragraphe = [];
+    }
+    return $fin;
+}
+
+// Les personnages déjà créés dans le projet, par leur prénom, leur nom ou leur nom d'usage
+function nomsDuProjet(): array {
+    static $noms = null;
+    if ($noms !== null) return $noms;
+    $noms = [];
+    try {
+        foreach (getDB()->query('SELECT prenom, nom, nom_affichage FROM personnages')->fetchAll(PDO::FETCH_NUM) as [$p, $n, $a]) {
+            foreach ([$p, $n, $a, trim("$p $n")] as $x) if (trim((string)$x) !== '') $noms[normaliserNomPersoPourMatch((string)$x)] = true;
+        }
+    } catch (Throwable $e) { /* sans la liste, le texte suffit */ }
+    return $noms;
+}
+
+// Le nom au-dessus d'une réplique, tel qu'il s'imprime : « M. DUPONT », « PAUL ET MARIE », « LA MÈRE DE PAUL (OFF) », « PAUL : »
+function nomDeReplique(string $ligne, array $connus = []): ?string {
+    // En Fountain, « PAUL ^ » parle en même temps que le précédent, et « @McDonald » est un nom malgré ses minuscules
+    $ligne = (string)preg_replace('/\s*\^$/u', '', $ligne);
+    if (preg_match('/^@(\p{Lu}[^()]{0,35}?)\s*(\(.*\))?$/u', $ligne, $m)) return trim(trim($m[1]) . ' ' . ($m[2] ?? ''));
+    // Un personnage créé dans le projet, écrit comme un nom : « R2-D2 », « McCOY », « HOMME DANS LA FOULE »
+    if (preg_match('/^@?([^()]{2,41}?)\s*(\(.*\))?$/u', $ligne, $m) && preg_match('/\p{Lu}/u', $m[1]) && !preg_match('/\p{Ll}{2}/u', $m[1]) && isset(nomsDuProjet()[normaliserNomPersoPourMatch($m[1])])) return trim($m[1] . ' ' . ($m[2] ?? ''));
+    if (!preg_match('/^@?([\p{Lu}\d][\p{Lu}\s\'\-\d.,\/#&]{0,40}?)\s*(\(.*\))?\s*(:)?$/u', $ligne, $m) || !preg_match('/\p{Lu}/u', $m[1])) return null;
+    $nom = trim($m[1]);
+    $rendu = trim($nom . ' ' . ($m[2] ?? ''));
+    // « UN HOMME, LA TRENTAINE », « GROS PLAN - PAUL », « 3 HEURES » : une indication, sauf si chaque partie est quelqu'un
+    $rang = '\d+(?:ER|RE|E|ÈRE|EME|ÈME|ND|NDE)\b';
+    if (preg_match("/^$rang\s+(\p{Lu}[\p{Lu}'\s-]*)$/u", $nom, $x) && !estFauxPersonnage($x[1])) return $rendu;
+    if (preg_match('/[,\/&]|\s-\s|^\d/u', $nom)) {
+        foreach (preg_split('/\s*[,\/&]\s*|\s+-\s+|\s+ET\s+/u', $nom, -1, PREG_SPLIT_NO_EMPTY) as $p) if (!isset($connus[normaliserNomPersoPourMatch($p)])) return null;
+        return $rendu;
+    }
+    if (!estFauxPersonnage($nom)) return $rendu;
+    // « COUPE À : », « PLUS TARD : » restent des indications
+    if (!empty($m[3])) return null;
+    $regle = reglesNoms()[normaliserNomPersoPourMatch($nom)] ?? null;
+    if ($regle) return null;
+    // L'analyse écarte ces noms par prudence ; à l'export, les fondre dans l'action perdrait la réplique. Mais « UN COUP DE FEU »,
+    // « LE TÉLÉPHONE DE PAUL SONNE » sont des actions : on n'accepte que « quelqu'un DE quelqu'un », « quelqu'un ET quelqu'un »,
+    // et ce qui revient au moins trois fois au-dessus d'un texte (« LA VOIX DANS LE MUR »)
+    if (str_ends_with($nom, '.') || preg_match('/^(UN|UNE|DEUX|TROIS|QUATRE|GROS|TRÈS|PLANS?|VUE|INSERT|FLASH|FLASHBACK|MONTAGE|SILENCE|NOIR|ÉCRAN|CARTON|TITRE|FIN|DÉBUT|SOUDAIN|RETOUR|PLUS|PENDANT|APRÈS|AVANT|MÊME|AU|AUX|À|EN|DANS|SUR|(LE |LA |LES |L\')?(BRUITS?|SONS?|MUSIQUE|COUPS?|CRIS?|LENDEMAIN|PORTE|JOUR|NUIT))\b|\b(TARD|TÔT)$/u', $nom)) return null;
+    if (($connus[normaliserNomPersoPourMatch($nom)] ?? 0) >= 3) return $rendu;
+    $qui = '(?:(?:LE |LA |LES |L\')?[\p{Lu}-]{2,}(?: [\p{Lu}-]{3,})?)';
+    if (!preg_match("/^$qui (?:DE LA |DE L'|DE |DU |DES |D'|AU |AUX |À LA |À L')(?!UNE? )[\p{Lu}-]{2,}$|^$qui(?: ET $qui)+$/u", $nom)) return null;
+    foreach (preg_split('/ (?:ET|DE LA|DE|DU|DES|AUX?|À LA) | (?:DE L|À L|D)\'/u', $nom, -1, PREG_SPLIT_NO_EMPTY) as $p) if (estFauxPersonnage($p)) return null;
+    return $rendu;
 }
 
 function couperLignes(string $texte, int $largeur): array {
     // Au caractère près, accents compris (wordwrap compte les octets)
     $sortie = [];
     $courante = '';
-    foreach (preg_split('/\s+/u', trim($texte)) as $mot) {
+    // Une espace insécable reste collée au mot : pas de « ? » seul en début de ligne
+    foreach (preg_split('/[ \t\n]+/', trim($texte)) as $mot) {
         if ($courante === '') { $courante = $mot; continue; }
         if (mb_strlen($courante . ' ' . $mot) <= $largeur) $courante .= ' ' . $mot;
         else { $sortie[] = $courante; $courante = $mot; }
@@ -182,7 +317,7 @@ function exportFdx(array $blocs, array $r, string $titre): string {
     $num = 0;
     $paras = array_map(function ($b) use ($types, &$num, $r) {
         $attr = $b[0] === 'sequence' && $r['numeros'] ? ' Number="' . (++$num) . '"' : '';
-        return '<Paragraph Type="' . $types[$b[0]] . '"' . $attr . '><Text>' . xmlEchappe($b[1]) . '</Text></Paragraph>';
+        return '<Paragraph Type="' . $types[$b[0]] . '"' . $attr . '><Text>' . xmlEchappe(str_replace("\n", ' ', $b[1])) . '</Text></Paragraph>';
     }, $blocs);
     $titrePage = '<TitlePage><Content><Paragraph Alignment="Center"><Text>' . xmlEchappe(mb_strtoupper($titre, 'UTF-8')) . '</Text></Paragraph>'
         . ($r['auteur'] ? '<Paragraph Alignment="Center"><Text>' . xmlEchappe(($r['mentions'] === 'en' ? 'Written by ' : 'Écrit par ') . $r['auteur']) . '</Text></Paragraph>' : '')
@@ -195,12 +330,16 @@ function exportFountain(array $blocs, array $r, string $titre): string {
     $sortie = '';
     $prec = null;
     $num = 0;
-    foreach ($blocs as [$t, $x]) {
+    foreach ($blocs as $b) {
+        [$t, $x] = $b;
         $colle = in_array($t, ['parenthese', 'dialogue'], true) && in_array($prec, ['personnage', 'parenthese', 'dialogue'], true);
         if ($t === 'episode') $x = "===\n\n# $x";
         if ($t === 'sequence') $x = mb_strtoupper($x, 'UTF-8') . ($r['numeros'] ? ' #' . (++$num) . '#' : '');
         if ($t === 'transition') $x = '> ' . mb_strtoupper($x, 'UTF-8');
-        if ($t === 'personnage') $x = mb_strtoupper($x, 'UTF-8');
+        // « McDonald » garde ses minuscules grâce à « @ », et « ^ » dit que deux personnages parlent en même temps
+        if ($t === 'personnage') $x = (preg_match('/\p{Ll}/u', preg_replace('/\(.*\)$/u', '', $x)) ? "@$x" : mb_strtoupper($x, 'UTF-8')) . (!empty($b[2]) ? ' ^' : '');
+        // « PARIS, 1942 » suivi d'une ligne se relirait comme un nom et sa réplique : « ! » dit que c'est de l'action
+        if ($t === 'action' && preg_match('/^([^\n]*\p{Lu}[^\n]*)\n/u', $x, $m) && mb_strtoupper($m[1], 'UTF-8') === $m[1]) $x = "!$x";
         $sortie .= ($sortie === '' ? '' : ($colle ? "\n" : "\n\n")) . $x;
         $prec = $t;
     }
@@ -236,16 +375,24 @@ function exportDocxScenario(array $blocs, array $r, string $titre): string {
     if ($r['titre']) {
         $corps .= str_repeat(paraDocx('Titre', ''), 18) . paraDocx('Titre', $titre) . ($r['auteur'] ? paraDocx('Titre', '') . paraDocx('Titre', $r['auteur']) : '') . ($r['contact'] ? paraDocx('Action', $r['contact']) : '');
     }
-    foreach ($blocs as $k => [$t, $x]) $corps .= paraDocx($noms[$t], $x, ($r['titre'] && $k === 0) || ($t === 'episode' && $k > 0));
+    foreach ($blocs as $k => [$t, $x]) $corps .= paraDocx($noms[$t], str_replace("\n", ' ', $x), ($r['titre'] && $k === 0) || ($t === 'episode' && $k > 0));
     return docxMinimal($corps, $styles, '2160');
 }
 
 // La pièce, acte par acte : pour chaque scène, les présents puis les répliques et les didascalies dans l'ordre
+// La lecture simplifie apostrophes et espaces insécables : si l'auteur en mettait, l'export les remet
+function typoDeSource(string $t, string $source): string {
+    if (str_contains($source, "\u{2019}")) $t = preg_replace("/(?<=\\p{L})'/u", "\u{2019}", $t);
+    if (preg_match('/[\x{A0}\x{202F}]/u', $source, $m)) $t = preg_replace(['/ (?=[:;!?»])/u', '/(?<=«) /u'], $m[0], $t);
+    return $t;
+}
+
 function pieceTheatre(PDO $db, array $ids): array {
     $actes = [];
     foreach (episodesExport($db, $ids) as $e) {
         $lu = lireTheatre((string)$e['texte_episode']);
-        $actes[(int)$e['livre']][] = ['n' => (int)$e['numero_episode'], 'titre' => (string)$e['titre'], 'presents' => $lu['debut'], 'evenements' => $lu['evenements']];
+        $ev = array_map(fn($x) => [$x[0], typoDeSource((string)$x[1], (string)$e['texte_episode'])] + $x, $lu['evenements']);
+        $actes[(int)$e['livre']][] = ['n' => (int)$e['numero_episode'], 'titre' => (string)$e['titre'], 'presents' => $lu['debut'], 'evenements' => $ev];
     }
     return array_map(fn($sc, $n) => ['n' => $n, 'scenes' => $sc], $actes, array_keys($actes));
 }
@@ -284,13 +431,38 @@ function chapitresManuscrit(PDO $db, array $ids): array {
     $chapitres = [];
     foreach (episodesExport($db, $ids) as $e) {
         $paras = [];
-        foreach (paragraphesBruts((string)$e['texte_episode']) as $p) {
-            if (preg_match('/^#\s/u', $p)) continue;
-            $paras[] = preg_match(PROSE_SEPARATEUR, $p) ? '***' : preg_replace('/(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1/u', '$2', $p);
+        foreach (paragraphesBruts((string)$e['texte_episode'], true) as $n => $p) {
+            // Le titre du chapitre, déjà imprimé en tête ; un autre titre reste un intertitre
+            $titreP = preg_match('/^#{1,6}\s+(.*)$/u', $p, $m) ? trim($m[1], " #") : null;
+            if ($n === 0 && $titreP !== null && (trim((string)$e['titre']) === '' || empreinteSequence($titreP) === empreinteSequence((string)$e['titre']) || preg_match('/^chapitre\b/iu', $titreP))) continue;
+            $paras[] = $titreP !== null && $titreP !== '' ? "## $titreP" : (preg_match(PROSE_SEPARATEUR, $p) ? '***' : $p);
         }
         $chapitres[] = ['n' => (int)$e['numero_episode'], 'livre' => (int)$e['livre'], 'titre' => (string)$e['titre'], 'paragraphes' => $paras];
     }
     return $chapitres;
+}
+
+// L'italique et le gras écrits en Markdown (*mot*, **mot**, _mot_), en morceaux [texte, gras, italique] ; « nom_de_fichier » reste tel quel
+function morceauxEmphase(string $p, bool $gras = false, bool $italique = false): array {
+    if (!preg_match('/^(.*?)(?<![\p{L}\p{N}*_])(\*\*\*|\*\*|__|\*|_)(?=\S)(?![*_]++(?:\s|$))(.+?)(?<=\S)\2(?![\p{L}\p{N}*_])(.*)$/us', $p, $m)) return $p === '' ? [] : [[$p, $gras, $italique]];
+    return [...($m[1] === '' ? [] : [[$m[1], $gras, $italique]]),
+        ...morceauxEmphase($m[3], $gras || strlen($m[2]) >= 2, $italique || strlen($m[2]) !== 2),
+        ...morceauxEmphase($m[4], $gras, $italique)];
+}
+
+function sansEmphase(string $p): string {
+    return implode('', array_column(morceauxEmphase($p), 0));
+}
+
+function paraDocxRiche(string $style, string $texte): string {
+    $runs = implode('', array_map(fn($x) => '<w:r>' . ($x[1] || $x[2] ? '<w:rPr>' . ($x[1] ? '<w:b/>' : '') . ($x[2] ? '<w:i/>' : '') . '</w:rPr>' : '') . '<w:t xml:space="preserve">' . xmlEchappe($x[0]) . '</w:t></w:r>', morceauxEmphase($texte)));
+    return '<w:p><w:pPr><w:pStyle w:val="' . $style . '"/></w:pPr>' . $runs . '</w:p>';
+}
+
+function paraEpub(string $p): string {
+    if ($p === '***') return '<p class="sep">* * *</p>';
+    if (str_starts_with($p, '## ')) return '<h2>' . xmlEchappe(substr($p, 3)) . '</h2>';
+    return '<p>' . implode('', array_map(fn($x) => ($x[1] ? '<strong>' : '') . ($x[2] ? '<em>' : '') . xmlEchappe($x[0]) . ($x[2] ? '</em>' : '') . ($x[1] ? '</strong>' : ''), morceauxEmphase($p))) . '</p>';
 }
 
 function exportDocxRoman(array $chapitres, array $r, string $titre): string {
@@ -298,11 +470,11 @@ function exportDocxRoman(array $chapitres, array $r, string $titre): string {
     $taille = (int)$r['taille_roman'] * 2;
     $police = xmlEchappe($r['police_roman']);
     $style = fn($id, $aligne, $retrait, $avant) => '<w:style w:type="paragraph" w:styleId="' . $id . '"><w:name w:val="' . $id . '"/><w:pPr><w:spacing w:before="' . $avant . '" w:after="0" w:line="' . $ligne . '" w:lineRule="auto"/><w:ind w:firstLine="' . $retrait . '"/><w:jc w:val="' . $aligne . '"/></w:pPr><w:rPr><w:rFonts w:ascii="' . $police . '" w:hAnsi="' . $police . '"/><w:sz w:val="' . $taille . '"/></w:rPr></w:style>';
-    $styles = $style('Texte', 'both', $r['alinea'] ? 567 : 0, 0) . $style('Chapitre', 'center', 0, $r['chapitre_page'] ? 2880 : 480) . $style('Centre', 'center', 0, 0);
+    $styles = $style('Texte', 'both', $r['alinea'] ? 567 : 0, 0) . $style('Chapitre', 'center', 0, $r['chapitre_page'] ? 2880 : 480) . $style('Centre', 'center', 0, 0) . $style('Intertitre', 'center', 0, 360);
     $corps = $r['titre'] ? str_repeat(paraDocx('Centre', ''), 10) . paraDocx('Centre', mb_strtoupper($titre, 'UTF-8')) . ($r['auteur'] ? paraDocx('Centre', $r['auteur']) : '') : '';
     foreach ($chapitres as $k => $c) {
         $corps .= paraDocx('Chapitre', 'Chapitre ' . $c['n'] . ($c['titre'] ? ' — ' . $c['titre'] : ''), $r['chapitre_page'] && ($k > 0 || $r['titre']));
-        foreach ($c['paragraphes'] as $p) $corps .= paraDocx($p === '***' ? 'Centre' : 'Texte', $p);
+        foreach ($c['paragraphes'] as $p) $corps .= $p === '***' ? paraDocx('Centre', '***') : (str_starts_with($p, '## ') ? paraDocx('Intertitre', substr($p, 3)) : paraDocxRiche('Texte', $p));
     }
     return docxMinimal($corps, $styles);
 }
@@ -314,18 +486,18 @@ function exportEpub(array $chapitres, array $r, string $titre): string {
     $zip->addFromString('mimetype', 'application/epub+zip');
     $zip->setCompressionName('mimetype', ZipArchive::CM_STORE);
     $zip->addFromString('META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
-    $id = 'urn:uuid:' . md5($titre . count($chapitres));
+    $id = 'urn:uuid:' . preg_replace('/^(.{8})(.{4}).(.{3}).(.{3})(.{12})$/', '$1-$2-4$3-8$4-$5', md5($titre . count($chapitres)));
     $items = $spine = $nav = '';
     foreach ($chapitres as $k => $c) {
         $nom = 'chapitre-' . ($k + 1) . '.xhtml';
         $intitule = 'Chapitre ' . $c['n'] . ($c['titre'] ? ' — ' . $c['titre'] : '');
-        $corps = implode("\n", array_map(fn($p) => $p === '***' ? '<p class="sep">* * *</p>' : '<p>' . xmlEchappe($p) . '</p>', $c['paragraphes']));
+        $corps = implode("\n", array_map('paraEpub', $c['paragraphes']));
         $zip->addFromString("OEBPS/$nom", '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xml:lang="fr"><head><title>' . xmlEchappe($intitule) . '</title><link rel="stylesheet" href="style.css"/></head><body><h1>' . xmlEchappe($intitule) . "</h1>\n$corps</body></html>");
         $items .= '<item id="c' . $k . '" href="' . $nom . '" media-type="application/xhtml+xml"/>';
         $spine .= '<itemref idref="c' . $k . '"/>';
         $nav .= '<li><a href="' . $nom . '">' . xmlEchappe($intitule) . '</a></li>';
     }
-    $zip->addFromString('OEBPS/style.css', 'body{font-family:serif;line-height:1.5}p{text-indent:1.5em;margin:0;text-align:justify}h1{text-align:center;margin:3em 0 2em}.sep{text-align:center;text-indent:0;margin:1em 0}');
+    $zip->addFromString('OEBPS/style.css', 'body{font-family:serif;line-height:1.5}p{text-indent:1.5em;margin:0;text-align:justify}h1{text-align:center;margin:3em 0 2em}h2{text-align:center;font-size:1.1em;margin:2em 0 1em}.sep{text-align:center;text-indent:0;margin:1em 0}');
     $zip->addFromString('OEBPS/nav.xhtml', '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="fr"><head><title>Table des matières</title></head><body><nav epub:type="toc"><h1>Table des matières</h1><ol>' . $nav . '</ol></nav></body></html>');
     $zip->addFromString('OEBPS/content.opf', '<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">' . $id . '</dc:identifier><dc:title>' . xmlEchappe($titre) . '</dc:title><dc:language>fr</dc:language>' . ($r['auteur'] ? '<dc:creator>' . xmlEchappe($r['auteur']) . '</dc:creator>' : '') . '<meta property="dcterms:modified">' . gmdate('Y-m-d\TH:i:s\Z') . '</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="css" href="style.css" media-type="text/css"/>' . $items . '</manifest><spine>' . $spine . '</spine></package>');
     $zip->close();
@@ -366,11 +538,11 @@ function handleExport(PDO $db): array {
     }
     if (estRoman()) {
         $chapitres = chapitresManuscrit($db, $ids);
-        $signes = array_sum(array_map(fn($c) => array_sum(array_map(fn($p) => mb_strlen($p), $c['paragraphes'])), $chapitres));
+        $signes = array_sum(array_map(fn($c) => array_sum(array_map(fn($p) => mb_strlen(sansEmphase($p)), $c['paragraphes'])), $chapitres));
         return match ($format) {
             'docx' => ['nom' => "$fichier.docx", 'type' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'donnees' => base64_encode(exportDocxRoman($chapitres, $r, $titre))],
             'epub' => ['nom' => "$fichier.epub", 'type' => 'application/epub+zip', 'donnees' => base64_encode(exportEpub($chapitres, $r, $titre))],
-            'md' => ['nom' => "$fichier.md", 'type' => 'text/markdown', 'texte' => "# $titre\n\n" . implode("\n\n", array_map(fn($c) => '## Chapitre ' . $c['n'] . ($c['titre'] ? ' — ' . $c['titre'] : '') . "\n\n" . implode("\n\n", $c['paragraphes']), $chapitres)) . "\n"],
+            'md' => ['nom' => "$fichier.md", 'type' => 'text/markdown', 'texte' => "# $titre\n\n" . implode("\n\n", array_map(fn($c) => '## Chapitre ' . $c['n'] . ($c['titre'] ? ' — ' . $c['titre'] : '') . "\n\n" . implode("\n\n", array_map(fn($p) => str_starts_with($p, '## ') ? "#$p" : $p, $c['paragraphes'])), $chapitres)) . "\n"],
             default => ['titre' => $titre, 'reglages' => $r, 'chapitres' => $chapitres, 'signes' => $signes, 'pages' => (int)ceil($signes / max(500, (int)$r['signes'])) + count($chapitres)],
         };
     }
@@ -379,7 +551,7 @@ function handleExport(PDO $db): array {
     $blocs = [];
     foreach ($eps as $e) {
         if (!estFilm() && count($eps) > 1) $blocs[] = ['episode', sprintf('S%dE%02d', $e['livre'], $e['numero_episode']) . ($e['titre'] ? ' — ' . $e['titre'] : '')];
-        array_push($blocs, ...blocsScenario((string)$e['texte_episode']));
+        array_push($blocs, ...blocsScenario((string)$e['texte_episode'], [$titre, (string)$e['titre'], preg_replace('/^.*[:—–-]\s+/u', '', (string)$e['titre'])], $format !== 'fountain'));
     }
     return match ($format) {
         'fdx' => ['nom' => "$fichier.fdx", 'type' => 'application/xml', 'texte' => exportFdx($blocs, $r, $titre)],
@@ -397,30 +569,42 @@ function unitesTexte(string $texte): array {
     $texte = str_replace("\r", '', $texte);
     $avant = '';
     $unites = [];
+    // Les réglages de Beat ne partent pas avec la dernière scène : ils restent à la fin de leur script
+    $fin = '';
+    if (preg_match('/(' . BLOC_BEAT . ')\s*$/D', $texte, $m, PREG_OFFSET_CAPTURE)) [$texte, $fin] = [substr($texte, 0, $m[0][1]), $m[1][0]];
     // Chaque unité garde la ligne qui l'ouvre (en-tête, séparateur de scène, CASE n)
     $ouvre = estRoman()
         ? fn(string $l) => (bool)preg_match(PROSE_SEPARATEUR, $l)
         : (estBD() ? fn(string $l) => (bool)preg_match(BD_CASE, preg_replace('/^#{1,6}\s+|\*\*|__/u', '', $l)) : fn(string $l) => estSlugline(str_replace("\u{00A0}", ' ', $l)));
-    foreach (explode("\n", $texte) as $l) {
-        if ($ouvre(trim($l))) { $unites[] = $l . "\n"; continue; }
+    // Une scène mise de côté entre /* et */ reste dans le texte de celle qui la précède
+    $dehors = lignesHorsCote($texte);
+    if (estPub()) {
+        $signe = preg_grep(PUB_PLAN, array_map('trim', $dehors)) ? PUB_PLAN : PUB_IMAGE;
+        $ouvre = fn(string $l) => (bool)preg_match($signe, $l);
+    }
+    foreach (explode("\n", $texte) as $i => $l) {
+        if ($ouvre(trim($dehors[$i] ?? ''))) { $unites[] = $l . "\n"; continue; }
         if ($unites) $unites[count($unites) - 1] .= $l . "\n";
         else $avant .= $l . "\n";
     }
     // Dans un roman, le texte d'avant le premier séparateur est la première scène
     if (estRoman() && trim($avant) !== '') { array_unshift($unites, $avant); $avant = ''; }
-    return ['avant' => $avant, 'unites' => array_map('rtrim', $unites)];
+    return ['avant' => $avant, 'unites' => array_map('rtrim', $unites), 'fin' => $fin];
 }
 
 // L'empreinte d'une carte ne dépend pas de son numéro de case : renuméroter une BD garde ses notes
 function empreinteUnite(string $texte): string {
-    return empreinteSequence(preg_replace('/^(\s*(?:case|vignette|panel|panneau|image|cadre)\s*)\d+/iu', '$1', $texte));
+    return empreinteSequence(preg_replace(UNITE_NUMERO, '$1', $texte));
 }
+// « CASE 3 », « ## Case 3 », « PLAN 3 » : le numéro change quand on déplace l'unité, pas ce qui s'y passe
+const UNITE_NUMERO = '/^(\s*(?:#{1,6}\s+|[-*•]\s+)?(?:\*\*|__)?\s*(?:case|vignette|panel|panneau|image|cadre|plan)\s*)\d+/iu';
 
 function cartesLiege(PDO $db, array $ids): array {
     $cartes = [];
     foreach (episodesExport($db, $ids) as $e) {
         $u = unitesTexte((string)$e['texte_episode']);
-        foreach ($u['unites'] as $k => $texte) {
+        foreach ($u['unites'] as $k => $brut) {
+            $texte = sansCote($brut);
             $lignes = array_values(array_filter(array_map('trim', explode("\n", $texte)), fn($l) => $l !== ''));
             $titre = $lignes[0] ?? '';
             $persos = [];
@@ -432,16 +616,24 @@ function cartesLiege(PDO $db, array $ids): array {
                     foreach ($c['bulles'] as $b) if ($b['type'] === 'bulle') $persos[$b['qui']] = ($persos[$b['qui']] ?? 0) + 1;
                     $titre = mb_substr($c['desc'] ?: ($c['bulles'][0]['texte'] ?? ''), 0, 60);
                 }
+            } elseif (estPub()) {
+                foreach (lirePub($texte)['plans'] as $n => $p) {
+                    foreach ($p['sons'] as [$quoi, $qui]) if ($quoi === 'dit') $persos[$qui] = ($persos[$qui] ?? 0) + 1;
+                    if (!$n) $titre = mb_substr($p['image'] ?: ($p['sons'][0][2] ?? $titre), 0, 60);
+                }
             } else {
                 foreach ((lireLignesEpisode($texte)['lignes'] ?? []) as $l) if ($l[1] !== null) $persos[$l[1]] = ($persos[$l[1]] ?? 0) + 1;
             }
             arsort($persos);
             $corps = trim(implode(' ', array_slice($lignes, 1)));
+            $h = empreinteUnite($brut);
+            // Jusqu'à la version 0.1.1, l'empreinte comptait les réglages de Beat (dernière carte) et le numéro de « ## Case 3 »
+            $h0 = empreinteSequence(preg_replace('/^(\s*(?:case|vignette|panel|panneau|image|cadre)\s*)\d+/iu', '$1', $u['fin'] !== '' && $k === count($u['unites']) - 1 ? "$brut {$u['fin']}" : $brut));
             $cartes[] = [
-                'e' => (int)$e['id'], 'k' => $k, 'h' => empreinteUnite($texte),
+                'e' => (int)$e['id'], 'k' => $k, 'h' => $h, ...($h0 !== $h ? ['h0' => $h0] : []),
                 'titre' => $titre, 'extrait' => mb_substr($corps, 0, 140),
                 'mots' => preg_match_all("/[\p{L}\p{N}][\p{L}\p{N}'’-]*/u", $texte),
-                'pages' => estRoman() || estBD() ? null : pagesScenario($texte),
+                'pages' => estScenario() ? pagesScenario($texte) : null,
                 'persos' => array_slice(array_keys($persos), 0, 4),
             ];
         }
@@ -449,13 +641,17 @@ function cartesLiege(PDO $db, array $ids): array {
     return $cartes;
 }
 
-// La signature de chaque scène du storyboard : son contenu, sans son numéro
-function signaturesStoryboard(string $texte): array {
-    $sig = [];
-    foreach ($texte === '' ? [] : scenesStoryboard($texte) as $s) {
-        $sig[$s['i']] = md5(json_encode([estBD() ? ($s['desc'] ?? '') : $s['slug'], array_map(fn($l) => [$l['qui'], $l['texte']], $s['lignes'])]));
+// Plusieurs scripts réécrits d'un coup : tous, ou aucun ; les plans, voix et notes suivent leur scène d'un épisode à l'autre
+function remplacerScripts(PDO $db, array $avant, array $apres): void {
+    suiviSuspendu(true);
+    try {
+        toutOuRien($db, function () use ($db, $avant, $apres) {
+            foreach ($apres as $id => $texte) if ($texte !== (string)$avant[$id]) enregistrerScriptEpisode($db, (int)$id, $texte);
+            suivreScenes($db, array_map('strval', $avant), $apres);
+        });
+    } finally {
+        suiviSuspendu(false);
     }
-    return $sig;
 }
 
 // Le nouvel ordre : chaque épisode reçoit ses unités dans l'ordre donné ; aucune ne se perd ni ne se double
@@ -492,7 +688,7 @@ function reordonnerLiege(PDO $db, array $body): array {
 
     $textes = [];
     foreach ($nouveaux as $id => $unites) {
-        if (estBD()) $unites = array_map(fn($u, $n) => preg_replace('/^(\s*(?:#{1,6}\s+)?(?:\*\*|__)?\s*(?:case|vignette|panel|panneau|image|cadre)\s*)\d+/iu', '${1}' . ($n + 1), $u, 1), $unites, array_keys($unites));
+        if (estBD() || estPub()) $unites = array_map(fn($u, $n) => preg_replace(UNITE_NUMERO, '${1}' . ($n + 1), $u, 1), $unites, array_keys($unites));
         // Une scène de roman qui n'avait pas de séparateur en prend un si elle n'est plus la première
         // et la première perd un simple *** devenu inutile (un titre de scène, lui, reste)
         if (estRoman()) $unites = array_map(function ($u, $n) {
@@ -501,50 +697,8 @@ function reordonnerLiege(PDO $db, array $body): array {
             return $n > 0 && !preg_match(PROSE_SEPARATEUR, $tete) ? "***\n\n" . $u : $u;
         }, $unites, array_keys($unites));
         $avant = trim($decoupes[$id]['avant']) !== '' ? rtrim($decoupes[$id]['avant']) . "\n\n" : '';
-        $textes[$id] = $avant . implode("\n\n", $unites) . "\n";
+        $textes[$id] = $avant . implode("\n\n", $unites) . "\n" . ($decoupes[$id]['fin'] !== '' ? "\n{$decoupes[$id]['fin']}\n" : '');
     }
-    // Les scènes du storyboard, avant et après, reconnues à leur contenu
-    $avantSig = array_map(fn($e) => signaturesStoryboard((string)$e['texte_episode']), $eps);
-    $apresSig = [];
-    foreach ($textes as $id => $t) $apresSig[$id] = signaturesStoryboard($t);
-    $libres = [];
-    foreach ($apresSig as $id => $sigs) foreach ($sigs as $i => $sig) $libres[$sig][] = [$id, $i];
-    $deplacements = [];
-    foreach ($avantSig as $id => $sigs) foreach ($sigs as $i => $sig) {
-        if (empty($libres[$sig])) continue;
-        [$vers, $j] = array_shift($libres[$sig]);
-        if ($vers !== $id || $j !== $i) $deplacements[] = [$id, $i, $vers, $j];
-    }
-
-    foreach ($textes as $id => $texte) {
-        if ($texte === (string)$eps[$id]['texte_episode']) continue;
-        ob_start();
-        handleUpload($db, ['episode_id' => $id, 'texte' => $texte]);
-        ob_end_clean();
-    }
-    if (!$deplacements) return ['ok' => true];
-    // Les plans, les voix et le plan au sol suivent leur scène ; les fiches de personnage ne bougent pas
-    assurerStoryboard($db);
-    $db->beginTransaction();
-    try {
-        $plans = $db->prepare('UPDATE storyboard_plans SET episode_id = ?, scene = ? WHERE episode_id = ? AND scene = ?');
-        $sons = $db->prepare('UPDATE storyboard_sons SET episode_id = ?, scene = ? WHERE episode_id = ? AND scene = ?');
-        foreach ($deplacements as $n => [$src, $i]) { $plans->execute([-1 - $n, 0, $src, $i]); $sons->execute([-1 - $n, 0, $src, $i]); }
-        foreach ($deplacements as $n => [, , $vers, $j]) { $plans->execute([$vers, $j, -1 - $n, 0]); $sons->execute([$vers, $j, -1 - $n, 0]); }
-        $lire = $db->prepare('SELECT valeur FROM analyse_notes WHERE cle = ?');
-        $suppr = $db->prepare('DELETE FROM analyse_notes WHERE cle = ?');
-        $ajout = $db->prepare('INSERT OR REPLACE INTO analyse_notes (cle, valeur) VALUES (?, ?)');
-        $sol = [];
-        foreach ($deplacements as [$src, $i]) {
-            $lire->execute(["sb-sol:$src:$i"]);
-            $sol["$src:$i"] = $lire->fetchColumn();
-        }
-        foreach ($deplacements as [$src, $i]) if ($sol["$src:$i"] !== false) $suppr->execute(["sb-sol:$src:$i"]);
-        foreach ($deplacements as [$src, $i, $vers, $j]) if ($sol["$src:$i"] !== false) $ajout->execute(["sb-sol:$vers:$j", $sol["$src:$i"]]);
-        $db->commit();
-    } catch (Throwable $e) {
-        $db->rollBack();
-        throw $e;
-    }
+    remplacerScripts($db, array_map(fn($e) => (string)$e['texte_episode'], $eps), $textes);
     return ['ok' => true];
 }

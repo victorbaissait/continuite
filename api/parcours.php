@@ -28,31 +28,27 @@ function nombreEnLettres(string $t): ?int {
     return $total >= 1 && $total <= 120 ? $total : null;
 }
 
+// « 20 ans de métier », « dix ans que j'attends », « trois ans d'avance » : une durée, pas un âge
+const PAS_UN_AGE = "(?!\\s+(?:de|du|des|que|qu'|d'|après|avant|plus tard|pour|ferme)(?!\\p{L}))";
+
 function ageDit(string $brut): ?int {
     return ctype_digit($brut) ? (int)$brut : nombreEnLettres($brut);
 }
 
 // Les âges dits dans un script : « j'ai 34 ans » dans ses répliques, « Paul a 34 ans » dans la bouche des autres
 function agesDansScript(string $texte, array $personnage, array $personnages): array {
-    $prenom = trim((string)$personnage['prenom']);
+    if (!preg_match('/(?<!\p{L})ans(?!\p{L})/iu', $texte)) return [];
+    $prenom = trim(typoSimple($personnage['prenom']));
     $trouves = [];
-    $qui = null;
-    $lignes = explode("\n", str_replace(["\r", "\u{2019}"], ['', "'"], $texte));
-    foreach ($lignes as $ligne) {
-        $t = trim($ligne);
-        if ($t === '') { $qui = null; continue; }
-        // Un nom de réplique : une ligne courte en capitales, qui n'est pas un en-tête de scène
-        if (mb_strlen($t) <= 40 && $t === mb_strtoupper($t) && preg_match('/\p{Lu}/u', $t) && !estSlugline($t)) {
-            $nom = trim(preg_replace('/\s*\(.*$/u', '', $t), " .:");
-            $p = matcherPersonnageDepuisNom($nom, $personnages);
-            $qui = $p ? (int)$p['id'] : -1;
-            continue;
-        }
-        $nombre = "(\\d{1,3}|[\\p{L}]+(?:[\\s-]+(?:et[\\s-]+)?[\\p{L}]+){0,3})";
-        if ($qui === (int)$personnage['id'] && preg_match("/\\bj'ai\\s+$nombre\\s+ans\\b/iu", $t, $m) && ($age = ageDit($m[1])) !== null) {
-            $trouves[] = ['age' => $age, 'qui' => 'lui', 'extrait' => mb_substr($t, 0, 160)];
-        } elseif ($prenom !== '' && mb_strlen($prenom) >= 2 && preg_match('/(?<![\p{L}])' . preg_quote($prenom, '/') . "(?![\\p{L}])[^.!?\\n]{0,30}?\\b(?:a|aura|avait|fête ses|vient d'avoir)\\s+$nombre\\s+ans\\b/iu", $t, $m) && ($age = ageDit($m[1])) !== null) {
-            $trouves[] = ['age' => $age, 'qui' => 'autre', 'extrait' => mb_substr($t, 0, 160)];
+    $nombre = "(\\d{1,3}|[\\p{L}]+(?:[\\s-]+(?:et[\\s-]+)?[\\p{L}]+){0,3})";
+    foreach (lireLignesEpisode($texte)['lignes'] as [, $nom, $dit]) {
+        $sien = $nom !== null && (int)(matcherPersonnageDepuisNom($nom, $personnages)['id'] ?? 0) === (int)$personnage['id'];
+        foreach (preg_split('/(?<=[.!?…])\s+/u', $dit) as $t) {
+            if ($sien && preg_match("/\\bj'ai\\s+$nombre\\s+ans\\b" . PAS_UN_AGE . '/iu', $t, $m) && ($age = ageDit($m[1])) !== null) {
+                $trouves[] = ['age' => $age, 'qui' => 'lui', 'extrait' => mb_substr($t, 0, 160)];
+            } elseif ($prenom !== '' && mb_strlen($prenom) >= 2 && preg_match('/(?<![\p{L}])' . preg_quote($prenom, '/') . "(?![\\p{L}])[^.,;:!?\\n]{0,30}?\\b(?:a|fête ses|vient d'avoir)\\s+$nombre\\s+ans\\b" . PAS_UN_AGE . '/iu', $t, $m) && ($age = ageDit($m[1])) !== null) {
+                $trouves[] = ['age' => $age, 'qui' => 'autre', 'extrait' => mb_substr($t, 0, 160)];
+            }
         }
     }
     return array_slice($trouves, 0, 10);
@@ -64,7 +60,7 @@ function parcoursPersonnage(PDO $db, int $id): array {
     $p = $st->fetch();
     if (!$p) return ['error' => 'Personnage introuvable.'];
     $personnages = $db->query('SELECT id, prenom, nom, nom_affichage FROM personnages')->fetchAll();
-    $episodes = $db->query('SELECT e.id, e.numero_episode, e.titre, e.date_diege, e.texte_episode, s.numero AS saison FROM episodes e JOIN saisons s ON s.id = e.saison_id ORDER BY s.numero, e.numero_episode, e.id')->fetchAll();
+    $episodes = $db->query('SELECT e.id, e.numero_episode, e.titre, e.date_diege, COALESCE(e.est_flashback, 0) AS flash, e.texte_episode, s.numero AS saison FROM episodes e JOIN saisons s ON s.id = e.saison_id ORDER BY s.numero, e.numero_episode, e.id')->fetchAll();
 
     $repliques = [];
     $st = $db->prepare('SELECT episode_id, nb_repliques, present FROM episode_personnages WHERE personnage_id = ?');
@@ -87,7 +83,7 @@ function parcoursPersonnage(PDO $db, int $id): array {
         if ($e['fin'] !== null) $fins[$e['fin']][] = $libelle;
     }
 
-    $naissance = preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$p['date_naissance']) ? new DateTime($p['date_naissance']) : null;
+    $naissance = dateReelle($p['date_naissance']);
     $ageFiche = is_numeric($p['age']) ? (int)$p['age'] : null;
     $sortie = [];
     $alertes = [];
@@ -113,12 +109,16 @@ function parcoursPersonnage(PDO $db, int $id): array {
         }
         $ages = trim((string)$e['texte_episode']) !== '' ? agesDansScript((string)$e['texte_episode'], $p, $personnages) : [];
         $attendu = null;
-        if ($naissance && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$e['date_diege'])) $attendu = $naissance->diff(new DateTime($e['date_diege']))->y;
+        $jour = $naissance ? dateReelle($e['date_diege']) : null;
+        // Un épisode qui se passe avant la naissance n'a pas d'âge à vérifier
+        if ($jour && $jour >= $naissance) $attendu = $naissance->diff($jour)->y;
         foreach ($ages as $a) {
             if ($attendu !== null && abs($a['age'] - $attendu) > 1) $alertes[] = ['ep' => $eid, 'code' => $code, 'texte' => "{$a['age']} ans dans le dialogue, mais {$attendu} ans d'après sa date de naissance et la date de l'épisode."];
-            if ($dernierAge && $a['age'] < $dernierAge['age']) $alertes[] = ['ep' => $eid, 'code' => $code, 'texte' => "{$a['age']} ans ici, alors qu'il en avait déjà {$dernierAge['age']} en {$dernierAge['code']}."];
-            if ($attendu === null && $ageFiche !== null && abs($a['age'] - $ageFiche) > 2 && !$naissance) $alertes[] = ['ep' => $eid, 'code' => $code, 'texte' => "{$a['age']} ans dans le dialogue, la fiche dit {$ageFiche} ans."];
-            $dernierAge = ['age' => $a['age'], 'code' => $code];
+            // Un retour en arrière rajeunit tout le monde : la fiche et l'âge d'avant ne s'y comparent pas
+            $passe = (int)$e['flash'] === 1 || ($dernierAge && $dernierAge['date'] && (string)$e['date_diege'] !== '' && (string)$e['date_diege'] < $dernierAge['date']);
+            if ($dernierAge && !$passe && $a['age'] < $dernierAge['age']) $alertes[] = ['ep' => $eid, 'code' => $code, 'texte' => "{$a['age']} ans ici, mais déjà {$dernierAge['age']} en {$dernierAge['code']}."];
+            if ($attendu === null && !$passe && $ageFiche !== null && abs($a['age'] - $ageFiche) > 2 && !$naissance) $alertes[] = ['ep' => $eid, 'code' => $code, 'texte' => "{$a['age']} ans dans le dialogue, la fiche dit {$ageFiche} ans."];
+            if (!$passe) $dernierAge = ['age' => $a['age'], 'code' => $code, 'date' => (string)$e['date_diege']];
         }
         $evenement = $la || isset($moments[$eid]) || isset($debuts[$eid]) || isset($fins[$eid]) || $ages;
         if (!$evenement) continue;

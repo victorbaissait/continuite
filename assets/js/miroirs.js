@@ -51,7 +51,7 @@ const Miroirs = {
           <div class="empty-state">
             <div class="empty-icon">⇄</div>
             <div class="empty-title">Aucun miroir détecté</div>
-            <div class="empty-sub">Baissez le seuil ou ajoutez thèmes, lieux, personnages, arcs et résumés pour enrichir la détection.</div>
+            <div class="empty-sub">Baisse le seuil ou ajoute des thèmes, lieux, personnages, arcs et résumés pour enrichir la détection.</div>
           </div>
         `}
       </div>
@@ -80,7 +80,7 @@ const Miroirs = {
           ${this.renderEpisodeBox(pair.b)}
         </div>
         <div class="miroir-reasons">
-          ${pair.reasons.map(r => `<span class="miroir-reason">${this.escape(r)}</span>`).join('')}
+          ${pair.reasons.map(([quoi, noms]) => `<span class="miroir-reason">${quoi}${noms ? ` : <span class="vo-brut">${this.escape(noms)}</span>` : ''}</span>`).join('')}
         </div>
       </div>
     `;
@@ -88,7 +88,7 @@ const Miroirs = {
 
   renderEpisodeBox(ep) {
     return `
-      <div class="miroir-ep" onclick="Episodes.openDetail(${ep.id})" title="${this.escape(ep.titre || '')}">
+      <div class="miroir-ep" tabindex="0" data-clavier onclick="Episodes.openDetail(${ep.id})" title="${this.escape(ep.titre || '')}">
         <div class="miroir-ep-code">${this.code(ep)}</div>
         <div class="miroir-ep-title">${this.escape(ep.titre || 'Sans titre')}</div>
       </div>
@@ -120,7 +120,7 @@ const Miroirs = {
     const themeScore = this.sharedThemes(a, b);
     if (themeScore.names.length) {
       score += Math.min(30, themeScore.score);
-      reasons.push(`thèmes : ${themeScore.names.slice(0, 3).join(', ')}`);
+      reasons.push(['thèmes', themeScore.names.slice(0, 3).join(', ')]);
     }
 
     const aPersos = (a.personnages_principaux || a.personnages || []).filter(p => parseInt(p.present ?? 1) === 1);
@@ -128,7 +128,7 @@ const Miroirs = {
     const chars = this.sharedNames(aPersos, bPersos, x => x.prenom || x.nom);
     if (chars.length) {
       score += Math.min(18, chars.length * 5);
-      reasons.push(`personnages : ${chars.slice(0, 3).join(', ')}`);
+      reasons.push(['personnages', chars.slice(0, 3).join(', ')]);
     }
 
     const aLieux = (a.lieux || []).filter(l => (l.statut || 'present') === 'present');
@@ -136,35 +136,35 @@ const Miroirs = {
     const lieux = this.sharedNames(aLieux, bLieux, x => x.lieu_nom || x.nom).filter(Boolean);
     if (lieux.length) {
       score += Math.min(12, lieux.length * 4);
-      reasons.push(`lieux : ${lieux.slice(0, 2).join(', ')}`);
+      reasons.push(['lieux', lieux.slice(0, 2).join(', ')]);
     }
 
     if (a.arc_nom && b.arc_nom && a.arc_nom === b.arc_nom) {
       score += 28;
-      reasons.push(`même arc : ${a.arc_nom}`);
+      reasons.push(['même arc', a.arc_nom]);
     }
 
     if (this.hasExplicitLink(a, b)) {
       score += 35;
-      reasons.push('lien narratif explicite');
+      reasons.push(['lien narratif explicite']);
     }
 
     const text = this.textSimilarity(a, b);
     if (text.score >= 8) {
       score += Math.min(18, text.score);
-      reasons.push(`motifs : ${text.words.slice(0, 4).join(', ')}`);
+      reasons.push(['motifs', text.words.slice(0, 4).join(', ')]);
     }
 
     if (this.sameChronoShape(a, b)) {
       score += 8;
-      reasons.push('structure chronologique proche');
+      reasons.push(['structure chronologique proche']);
     }
 
     return {
       a,
       b,
       score: Math.min(100, Math.round(score)),
-      reasons: reasons.length ? reasons : ['similarité faible mais mesurable'],
+      reasons: reasons.length ? reasons : [['similarité faible mais mesurable']],
     };
   },
 

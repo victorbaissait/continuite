@@ -36,7 +36,7 @@ const Interface = {
   async charger() {
     try {
       const notes = await api.get('analyse_notes');
-      if (notes.interface) this.config = { ...INTERFACE_DEFAUT, ...JSON.parse(notes.interface) };
+      if (notes.interface) this.config = this._reglagesSurs(JSON.parse(notes.interface));
       this.config.couleurs = { sombre: {}, clair: {}, ...this.config.couleurs };
       this.config.couleursEpisodes = { sombre: {}, clair: {}, ...this.config.couleursEpisodes };
       this.config.accessibilite = { ...ACCESSIBILITE_DEFAUT, ...this.config.accessibilite };
@@ -45,6 +45,27 @@ const Interface = {
       console.error('Réglages de l\'interface illisibles', e);
     }
     this.appliquer();
+  },
+
+  // Les réglages viennent parfois d'un projet reçu ou d'une note abîmée : ce qui n'a pas la bonne forme reprend sa valeur d'origine
+  _reglagesSurs(lus) {
+    const objet = v => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+    const config = { ...INTERFACE_DEFAUT, ...objet(lus) };
+    for (const [cle, defaut] of Object.entries(INTERFACE_DEFAUT)) {
+      const v = config[cle];
+      if (Array.isArray(defaut)) config[cle] = Array.isArray(v) ? v.filter(x => typeof x === 'string' && !/["'<>&`\\]/.test(x)) : [...defaut];
+      else if (typeof v !== typeof defaut || v === null || Array.isArray(v)) config[cle] = defaut;
+    }
+    const couleurs = v => Object.fromEntries(Object.entries(objet(v)).filter(([k, c]) => /^[\w*-]+$/.test(k) && /^#[0-9a-f]{3,8}$/i.test(c)));
+    for (const cle of ['couleurs', 'couleursEpisodes']) config[cle] = { sombre: couleurs(config[cle].sombre), clair: couleurs(config[cle].clair) };
+    config.taillesEpisodes = Object.fromEntries(Object.entries(config.taillesEpisodes).map(([k, px]) => [k, Number(px)]).filter(([k, px]) => /^[\w*-]+$/.test(k) && px >= 4 && px <= 40));
+    if (!['sombre', 'clair'].includes(config.theme)) config.theme = INTERFACE_DEFAUT.theme;
+    const a = { ...ACCESSIBILITE_DEFAUT, ...objet(config.accessibilite) };
+    for (const [cle, defaut] of Object.entries(ACCESSIBILITE_DEFAUT)) if (typeof a[cle] !== typeof defaut) a[cle] = defaut;
+    const borner = (cle, min, max) => { a[cle] = Number.isFinite(a[cle]) ? Math.min(max, Math.max(min, a[cle])) : ACCESSIBILITE_DEFAUT[cle]; };
+    borner('zoom', 80, 200); borner('intensite', 10, 100); borner('edTaille', 8, 60); borner('edInterligne', 1, 4);
+    config.accessibilite = a;
+    return config;
   },
 
   // Les anciennes vues regroupées reprennent la place de leur vue d'arrivée
@@ -57,7 +78,7 @@ const Interface = {
   },
 
   async enregistrer() {
-    const res = await api.put('analyse_notes', { cle: 'interface', valeur: JSON.stringify(this.config) });
+    const res = await api.essai.put('analyse_notes', { cle: 'interface', valeur: JSON.stringify(this.config) });
     if (res.error) toast(res.error, 'error');
   },
 
@@ -92,10 +113,27 @@ const Interface = {
     return this.vuesEcriture(groupe).filter(([k]) => !this.config[`masques${groupe}`].includes(k));
   },
 
-  // Noir ou blanc, selon ce qui se lit le mieux sur cette couleur
-  _texteSur(hex) {
+  // Clarté d'une couleur telle que l'œil la perçoit, de 0 (noir) à 1 (blanc)
+  _clarte(hex) {
+    const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  },
+
+  // Noir ou blanc, selon ce qui se lit le mieux sur cette couleur : du blanc sur une teinte soutenue, jamais sur une teinte trop claire pour lui
+  texteSur(hex) {
+    if (!/^#[0-9a-f]{6}/i.test(hex || '')) return '#0a0a0a';
     const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
-    return (r * 299 + g * 587 + b * 114) / 1000 > 140 ? '#0a0a0a' : '#ffffff';
+    return (r * 299 + g * 587 + b * 114) / 1000 > 140 || this._clarte(hex) > 0.3 ? '#0a0a0a' : '#ffffff';
+  },
+
+  // L'initiale posée sur la couleur d'un personnage : noire, sauf si cette couleur est trop sombre pour elle
+  lettreSur(hex) {
+    return /^#[0-9a-f]{6}/i.test(hex || '') && this._clarte(hex) < 0.18 ? '#ffffff' : '#000000';
+  },
+
+  // Une couleur posée à moitié sur une autre : ce qu'on voit (part de 0 à 1)
+  melange(hex, part, fond) {
+    return `#${[1, 3, 5].map(i => Math.round(parseInt(hex.slice(i, i + 2), 16) * part + parseInt(fond.slice(i, i + 2), 16) * (1 - part)).toString(16).padStart(2, '0')).join('')}`;
   },
 
   // « Système » : le thème suit celui de macOS, Windows ou Linux, et bascule avec lui
@@ -125,7 +163,7 @@ const Interface = {
     Object.entries(choix).forEach(([v, c]) => racine.style.setProperty(`--${v}`, c));
     if (choix.accent) {
       racine.style.setProperty('--accent3', choix.accent);
-      racine.style.setProperty('--sur-accent', this._texteSur(choix.accent));
+      racine.style.setProperty('--sur-accent', this.texteSur(choix.accent));
     }
     // Les nuances intermédiaires suivent le fond, les panneaux et le texte choisis
     if (choix.bg || choix.bg2 || choix.text) {
@@ -153,6 +191,8 @@ const Interface = {
     const racine = document.documentElement;
     ['contraste', 'espacement', 'animations', 'focus', 'cibles', 'soulignes'].forEach(o => racine.classList.toggle(`a11y-${o}`, Boolean(a[o])));
     racine.style.setProperty('--zoom-page', a.zoom / 100);
+    // La police, les espacements et le zoom changent la largeur du menu
+    requestAnimationFrame(() => this.ajusterMenu());
 
     let svg = document.getElementById('filtre-daltonisme-svg');
     if (a.daltonisme && DALTONISME[a.daltonisme]) {
@@ -349,7 +389,7 @@ const Interface = {
   setAccessibilite(cle, valeur) {
     this.config.accessibilite = { ...ACCESSIBILITE_DEFAUT, ...this.config.accessibilite, [cle]: valeur };
     this.appliquerTheme();
-    this.rendreAccessibilite();
+    Saisie.garder(() => this.rendreAccessibilite());
     return this.enregistrer();
   },
 
@@ -387,6 +427,19 @@ const Interface = {
       bouton.style.display = c.masquesMenu.includes(bouton.dataset.tab) ? 'none' : '';
       nav.appendChild(bouton);
     });
+    this.ajusterMenu();
+  },
+
+  // Le menu tient toujours en entier : plus serré, puis sans icônes, puis sur deux lignes
+  ajusterMenu() {
+    const racine = document.documentElement, nav = document.getElementById('main-nav'), entete = document.getElementById('header');
+    if (!nav || !entete) return;
+    for (const niveau of ['', 'serre', 'sans-icones', 'lignes']) {
+      racine.dataset.menu = niveau;
+      if (niveau !== 'lignes' && nav.scrollWidth <= nav.clientWidth + 1) break;
+    }
+    if (racine.dataset.menu === 'lignes') racine.style.setProperty('--header-h', `${entete.offsetHeight}px`);
+    else racine.style.removeProperty('--header-h');
   },
 
   // Sans onglet visible actif, on ouvre le premier du menu
@@ -433,7 +486,7 @@ const Interface = {
       <div class="interface-listes">
         ${this._liste('Menu du haut', menu, 'Menu')}
         ${this._liste('Liste de l\'Analyse', this.vuesAnalyse(), 'Analyse')}
-        ${this._liste('Écriture : série et saisons', this.vuesEcriture('EcritureSerie'), 'EcritureSerie')}
+        ${this._liste(Roman.type === 'serie' ? 'Écriture : série et saisons' : 'Écriture : le projet entier', this.vuesEcriture('EcritureSerie'), 'EcritureSerie')}
         ${this._liste('Écriture : un épisode', this.vuesEcriture('EcritureEpisode'), 'EcritureEpisode')}
       </div>
       <button type="button" class="btn btn-ghost btn-sm" onclick="Interface.reinitialiser()">Réinitialiser</button>
@@ -686,7 +739,7 @@ const Interface = {
     localStorage.removeItem(cleProjet(INTERFACE_THEME_KEY));
     // L'ordre d'origine vient du HTML : on le retrouve au rechargement
     await api.put('analyse_notes', { cle: 'interface', valeur: null });
-    location.reload();
+    if (await peutPartir()) location.reload();
   },
 };
 
@@ -698,3 +751,6 @@ try {
     Interface.appliquerTheme();
   }
 } catch (e) {}
+
+window.addEventListener('resize', () => Interface.ajusterMenu());
+document.fonts?.ready.then(() => Interface.ajusterMenu());

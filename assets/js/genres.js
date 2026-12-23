@@ -56,7 +56,7 @@ const Genres = {
 
   _presence() {
     const actes = this._actes();
-    if (!actes.length) return this._vide('Aucune scène dans ce choix. Importe la pièce dans Config → Projets.');
+    if (!actes.length) return this._vide('Aucun épisode dans ce choix. Importe la pièce dans Config → Projets.');
     const a = actes.find(x => x.n === this.acte) || actes[0];
     this.acte = a.n;
     const noms = this.donnees.noms.filter(n => a.scenes.some(s => s.presents.includes(n)));
@@ -66,36 +66,37 @@ const Genres = {
       let suite = 0, debut = 0;
       a.scenes.forEach((s, i) => {
         if (s.muets.includes(n)) { if (!suite) debut = i; suite++; } else suite = 0;
-        if (suite === 3) alertes.push(['Muet longtemps', `${n}, scènes ${a.scenes[debut].n} à ${s.n}`, 'En scène sans dire un mot pendant trois scènes : une entrée ou une sortie oubliée dans les didascalies ?']);
+        if (suite === 3) alertes.push(['Muet longtemps', `${n}, épisodes ${a.scenes[debut].n} à ${s.n}`, Roman.traduire('En scène sans dire un mot pendant trois épisodes : une entrée ou une sortie oubliée dans les didascalies ?')]);
       });
     });
     a.scenes.slice(1).forEach((s, i) => {
       const avant = a.scenes[i];
-      avant.sorties.filter(n => s.entrees.includes(n)).forEach(n => alertes.push(['Sortie et retour', `${n}, scènes ${avant.n} → ${s.n}`, 'Il sort et rentre d\'une scène à l\'autre : à prévoir si son comédien joue aussi un autre rôle.']));
+      avant.sorties.filter(n => s.entrees.includes(n)).forEach(n => alertes.push(['Sortie et retour', `${n}, épisodes ${avant.n} → ${s.n}`, Roman.traduire('Il sort et rentre d\'un épisode à l\'autre : à prévoir si son comédien joue aussi un autre rôle.')]));
     });
     const peuplee = [...a.scenes].sort((x, y) => y.presents.length - x.presents.length)[0];
-    if (peuplee) alertes.push(['Scène la plus peuplée', `${peuplee.presents.length} personnages`, `Scène ${peuplee.n} : ${peuplee.presents.join(', ')}.`]);
+    const plein = `Épisode ${Roman.unite.f ? 'la plus peuplée' : 'le plus peuplé'}`;
+    if (peuplee) alertes.push([plein, `${accorder(peuplee.presents.length, 'personnages')}`, `${Roman.traduire(`Épisode ${peuplee.n}`)} : ${peuplee.presents.join(', ')}.`]);
     const implicites = a.scenes.reduce((t, s) => t + s.sans_entree.length, 0);
     return `
       <section class="an-carte">
-        <div class="an-entete"><h2 class="an-titre">Qui est en scène · acte ${a.n}</h2>${actes.length > 1 ? this._pilules(actes.map(x => [x.n, `Acte ${x.n}`]), a.n, 'Genres.choisirActe') : ''}</div>
+        <div class="an-entete"><h2 class="an-titre">Qui est en scène · saison ${a.n}</h2>${actes.length > 1 ? this._pilules(actes.map(x => [x.n, `Saison ${x.n}`]), a.n, 'Genres.choisirActe') : ''}</div>
         <div class="an-table"><table class="th-grille">
-          <thead><tr><th scope="col">Personnage</th>${a.scenes.map(s => `<th scope="col">${Ecriture._lien(`sc. ${s.n}`, 'ouvrirEpisode', s.id)}</th>`).join('')}</tr></thead>
+          <thead><tr><th scope="col">Personnage</th>${a.scenes.map(s => `<th scope="col">${Ecriture._lien(`${Roman.unite.abr.toLowerCase()} ${s.n}`, 'ouvrirEpisode', s.id)}</th>`).join('')}</tr></thead>
           <tbody>${noms.map(n => `<tr><td>${esc(n)}</td>${a.scenes.map(s => {
             const parle = s.parle[n] !== undefined, muet = s.muets.includes(n);
-            return `<td><span class="th-case ${parle ? 'parle' : muet ? 'muet' : ''}" title="Scène ${s.n} : ${parle ? `parle (${s.parle[n]} mots)` : muet ? 'en scène, muet' : 'hors scène'}${s.entrees.includes(n) ? ' · entre' : ''}${s.sorties.includes(n) ? ' · sort' : ''}"></span></td>`;
+            return `<td><span class="th-case ${parle ? 'parle' : muet ? 'muet' : ''}" title="Épisode ${s.n} : ${parle ? `parle (${accorder(s.parle[n], 'mots')})` : muet ? 'en scène, muet' : 'hors scène'}${s.entrees.includes(n) ? ' · entre' : ''}${s.sorties.includes(n) ? ' · sort' : ''}"></span></td>`;
           }).join('')}</tr>`).join('')}</tbody>
         </table></div>
-        <p class="an-note">Case pleine : le personnage parle. Hachurée : en scène sans parler, d'après les didascalies « entre », « reste », « sort » et la liste des présents sous le titre de la scène. Vide : hors scène.${implicites ? ` ${implicites} entrée(s) sans didascalie : le personnage parle sans qu'on l'ait vu entrer.` : ''}</p>
+        <p class="an-note">Case pleine : le personnage parle. Hachurée : en scène sans parler, d'après les didascalies « entre », « reste », « sort » et la liste des présents sous le titre de l'épisode. Vide : hors scène.${implicites ? ` ${implicites} entrée(s) sans didascalie : le personnage parle sans qu'on l'ait vu entrer.` : ''}</p>
       </section>
-      <div class="sb-controles">${alertes.slice(0, 6).map(([t, v, d]) => `<section class="an-carte"><span class="an-label">${esc(t)}</span><strong class="sb-chiffre ${t === 'Scène la plus peuplée' ? '' : 'ec-orange'}">${esc(v)}</strong><p class="an-note vo-brut">${esc(d)}</p></section>`).join('')}</div>
+      <div class="sb-controles">${alertes.slice(0, 6).map(([t, v, d]) => `<section class="an-carte"><span class="an-label">${esc(t)}</span><strong class="sb-chiffre ${t === plein ? '' : 'ec-orange'}">${esc(v)}</strong><p class="an-note vo-brut">${esc(d)}</p></section>`).join('')}</div>
     `;
   },
 
   // Deux rôles jamais en scène ensemble peuvent être joués par le même comédien
   _distribution() {
     const scenes = this._actes().flatMap(a => a.scenes);
-    if (!scenes.length) return this._vide('Aucune scène dans ce choix.');
+    if (!scenes.length) return this._vide('Aucun épisode dans ce choix.');
     const noms = this.donnees.noms.filter(n => scenes.some(s => s.presents.includes(n)));
     const ensemble = (a, b) => scenes.some(s => s.presents.includes(a) && s.presents.includes(b));
     const serre = (a, b) => scenes.some((s, i) => i && ((s.presents.includes(a) && scenes[i - 1].presents.includes(b)) || (s.presents.includes(b) && scenes[i - 1].presents.includes(a))));
@@ -129,7 +130,7 @@ const Genres = {
 
   _parole() {
     const actes = this._actes();
-    if (!actes.length) return this._vide('Aucune scène dans ce choix.');
+    if (!actes.length) return this._vide('Aucun épisode dans ce choix.');
     const total = {};
     actes.forEach(a => a.scenes.forEach(s => Object.entries(s.parle).forEach(([n, m]) => { total[n] = (total[n] || 0) + m; })));
     const somme = Object.values(total).reduce((x, y) => x + y, 0) || 1;
@@ -140,11 +141,11 @@ const Genres = {
     return `
       <section class="an-carte">
         <h2 class="an-titre">Temps de parole</h2>
-        <div class="ec-rythme">${liste.map(([n, m]) => `<div class="ec-rythme-ligne"><span>${Ecriture._lien(esc(n), 'voirPerso', n)}</span><div class="ec-rythme-barre" aria-hidden="true"><i style="width:${Math.round(100 * m / liste[0][1])}%"></i></div><span>${Math.round(100 * m / somme)} % · ${m.toLocaleString('fr-FR')} mots</span></div>`).join('')}</div>
+        <div class="ec-rythme">${liste.map(([n, m]) => `<div class="ec-rythme-ligne"><span>${Ecriture._lien(esc(n), 'voirPerso', n)}</span><div class="ec-rythme-barre" aria-hidden="true"><i style="width:${Math.round(100 * m / liste[0][1])}%"></i></div><span>${Math.round(100 * m / somme)} % · ${accorder(m.toLocaleString('fr-FR'), 'mots')}</span></div>`).join('')}</div>
       </section>
       <section class="an-carte">
         <div class="an-entete"><h2 class="an-titre">Durée de représentation</h2><span class="an-note">environ ${minutes(actes.reduce((t, a) => t + duree(a), 0))} sans entracte</span></div>
-        <ul class="ec-liste">${actes.map(a => `<li><span>Acte ${a.n} · ${a.scenes.length} scène(s)</span><span>${minutes(duree(a))}</span></li>`).join('')}</ul>
+        <ul class="ec-liste">${actes.map(a => `<li><span>Saison ${a.n} · ${a.scenes.length} épisode(s)</span><span>${minutes(duree(a))}</span></li>`).join('')}</ul>
         <p class="an-note">Environ 150 mots dits par minute, plus le temps du jeu muet décrit dans les didascalies.</p>
       </section>
       ${this._fatigue(actes, liste.map(([n]) => n))}
@@ -161,13 +162,13 @@ const Genres = {
         let cours = { scenes: 0, mots: 0, debut: null };
         a.scenes.forEach(sc => {
           const t = (sc.tirade || {})[n] || 0;
-          if (t > tirade.mots) tirade = { mots: t, ou: `acte ${a.n}, scène ${sc.n}` };
+          if (t > tirade.mots) tirade = { mots: t, ou: `saison ${a.n}, épisode ${sc.n}` };
           // En scène sans sortir : la présence continue, jusqu'à ce qu'il sorte ou que la scène suivante ne le compte plus
           if (sc.presents.includes(n)) {
             if (!cours.scenes) cours.debut = sc.n;
             cours.scenes++;
             cours.mots += sc.mots + sc.mots_did / 2;
-            if (cours.scenes > suite.scenes || (cours.scenes === suite.scenes && cours.mots > suite.mots)) suite = { scenes: cours.scenes, mots: cours.mots, ou: `acte ${a.n}, scènes ${cours.debut} à ${sc.n}` };
+            if (cours.scenes > suite.scenes || (cours.scenes === suite.scenes && cours.mots > suite.mots)) suite = { scenes: cours.scenes, mots: cours.mots, ou: `saison ${a.n}, épisodes ${cours.debut} à ${sc.n}` };
             if (sc.sorties.includes(n)) cours = { scenes: 0, mots: 0, debut: null };
           } else cours = { scenes: 0, mots: 0, debut: null };
         });
@@ -180,24 +181,24 @@ const Genres = {
       <div class="an-entete"><h2 class="an-titre">La fatigue des comédiens</h2><span class="an-note">${lignes.filter(lourd).length} rôle(s) à surveiller</span></div>
       <p class="an-note">Pour chaque rôle : sa plus longue tirade (à apprendre d'un seul bloc), et le plus long moment passé en scène sans sortir, en temps de jeu estimé. Au-delà de 250 mots d'affilée, ou de 25 minutes sans pause, le comédien n'a pas le temps de souffler ni de se changer.</p>
       <div class="an-table"><table><thead><tr><th scope="col">Rôle</th><th scope="col">Plus longue tirade</th><th scope="col">En scène sans sortir</th></tr></thead>
-      <tbody>${lignes.map(x => `<tr class="${lourd(x) ? 'ec-orange' : ''}"><td>${esc(x.n)}</td><td>${x.tirade.mots ? `${x.tirade.mots} mots · ${esc(x.tirade.ou)}` : '—'}</td><td>${x.suite.scenes} scène(s), environ ${minutes(x.suite.mots) || 'moins d\'une'} min · ${esc(x.suite.ou)}</td></tr>`).join('')}</tbody></table></div>
+      <tbody>${lignes.map(x => `<tr class="${lourd(x) ? 'ec-orange' : ''}"><td>${esc(x.n)}</td><td>${x.tirade.mots ? `${accorder(x.tirade.mots, 'mots')} · ${esc(x.tirade.ou)}` : '—'}</td><td>${x.suite.scenes} épisode(s), environ ${minutes(x.suite.mots) || 'moins d\'une'} min · ${esc(x.suite.ou)}</td></tr>`).join('')}</tbody></table></div>
     </section>`;
   },
 
   _didascalies() {
     const scenes = this._actes().flatMap(a => a.scenes.map(s => ({ ...s, acte: a.n })));
-    if (!scenes.length) return this._vide('Aucune scène dans ce choix.');
+    if (!scenes.length) return this._vide('Aucun épisode dans ce choix.');
     return `
       <section class="an-carte">
-        <h2 class="an-titre">Didascalies, scène par scène</h2>
+        <h2 class="an-titre">Didascalies, épisode par épisode</h2>
         <div class="an-table"><table>
-          <thead><tr><th scope="col">Scène</th><th scope="col">Mots dits</th><th scope="col">Didascalies</th><th scope="col">Part</th><th scope="col">Entrent</th><th scope="col">Sortent</th></tr></thead>
+          <thead><tr><th scope="col">Épisode</th><th scope="col">Mots dits</th><th scope="col">Didascalies</th><th scope="col">Part</th><th scope="col">Entrent</th><th scope="col">Sortent</th></tr></thead>
           <tbody>${scenes.map(s => {
             const part = Math.round(100 * s.mots_did / ((s.mots + s.mots_did) || 1));
-            return `<tr class="${part > 40 ? 'ec-orange' : ''}"><td>${Ecriture._lien(`Acte ${s.acte}, sc. ${s.n}`, 'ouvrirEpisode', s.id)}</td><td>${s.mots}</td><td>${s.mots_did}</td><td>${part} %</td><td class="vo-brut">${esc(s.entrees.join(', ') || '—')}</td><td class="vo-brut">${esc(s.sorties.join(', ') || '—')}</td></tr>`;
+            return `<tr class="${part > 40 ? 'ec-orange' : ''}"><td>${Ecriture._lien(`Saison ${s.acte}, ${Roman.unite.abr.toLowerCase()} ${s.n}`, 'ouvrirEpisode', s.id)}</td><td>${s.mots}</td><td>${s.mots_did}</td><td>${part} %</td><td class="vo-brut">${esc(s.entrees.join(', ') || '—')}</td><td class="vo-brut">${esc(s.sorties.join(', ') || '—')}</td></tr>`;
           }).join('')}</tbody>
         </table></div>
-        <p class="an-note">Au-delà de 40 % de didascalies, la scène se joue surtout sans paroles : à vérifier avec la mise en scène.</p>
+        <p class="an-note">Au-delà de 40 % de didascalies, l'épisode se joue surtout sans paroles : à vérifier avec la mise en scène.</p>
       </section>
     `;
   },
@@ -211,7 +212,7 @@ const Genres = {
 
   setDuree(id, v) {
     Ecriture.noterPlusTard(`pub-duree:${id}`, String(v));
-    this.rendre();
+    Saisie.apres(this);
   },
 
   _brief(sa) {
@@ -222,24 +223,24 @@ const Genres = {
     const b = this._brief(sa);
     b[cle] = String(valeur).slice(0, 200);
     Ecriture.noterPlusTard(`pub-brief:${sa}`, JSON.stringify(b));
-    this.rendre();
+    Saisie.apres(this);
   },
 
   // Les contrôles d'un spot, partagés par la vue Campagne et la vue du spot
   _controles(spot, e) {
     const visee = this._dureeVisee(e.id);
     const plans = spot.plans;
-    const marque = (this._brief(e.sa).marque || '').trim().toLowerCase();
+    const marque = sansAccent(this._brief(e.sa).marque).trim();
     const parles = plans.filter(p => p.mots);
     const tempsParle = parles.reduce((t, p) => t + p.duree, 0);
     const debit = tempsParle ? plans.reduce((t, p) => t + p.mots, 0) / tempsParle : 0;
     let citee = null, fois = 0;
-    if (marque) plans.forEach(p => p.sons.forEach(([type, , t]) => { if (type !== 'son' && t.toLowerCase().includes(marque)) { fois++; if (citee === null) citee = p.debut; } }));
+    if (marque) plans.forEach(p => p.sons.forEach(([type, , t]) => { if (type !== 'son' && sansAccent(t).includes(marque)) { fois++; if (citee === null) citee = p.debut; } }));
     const dernier = plans[plans.length - 1];
     const mention = plans.find(p => p.mots_mention);
     return [
       ['Durée', spot.total > visee ? `${spot.total - visee} s de trop` : spot.total < visee - 3 ? `${visee - spot.total} s de libre` : 'tient', spot.total > visee],
-      ['Débit des voix', debit ? `${(Math.round(debit * 10) / 10).toLocaleString('fr-FR')} mots/s${debit > 3 ? ' · trop rapide' : ''}` : 'aucune voix', debit > 3],
+      ['Débit des voix', debit ? `${accorder((Math.round(debit * 10) / 10).toLocaleString('fr-FR'), 'mots')}/s${debit > 3 ? ' · trop rapide' : ''}` : 'aucune voix', debit > 3],
       ['Marque citée', marque ? (fois ? `${fois} fois, d'abord à ${citee} s` : 'jamais') : 'à renseigner dans le brief', marque && !fois],
       ['Packshot final', dernier?.packshot ? `présent · ${dernier.duree} s` : 'absent', !dernier?.packshot],
       ['Mention légale', mention ? (mention.mots ? 'présente · lue pendant que la voix parle' : 'présente') : 'absente', !mention || Boolean(mention.mots)],
@@ -282,7 +283,8 @@ const Genres = {
     const garde = s.plans.filter(p => p.garder);
     const court = garde.reduce((t, p) => t + p.duree, 0);
     const dernier = s.plans[s.plans.length - 1];
-    const muets = s.plans.filter(p => !p.sons.length).length;
+    // Un texte à l'écran ne s'entend pas à la radio
+    const muets = s.plans.filter(p => p.sons.every(([type]) => ['mention', 'ecran'].includes(type))).length;
     const larges = s.plans.filter(p => p.large).length;
     const declinaisons = [
       [`Version courte (${garde.length} plan(s) à garder)`, garde.length ? `${court} s` : 'aucun plan marqué [garder]', !garde.length],
@@ -297,9 +299,9 @@ const Genres = {
           <div class="an-entete"><h2 class="an-titre">Script · image et son</h2><strong class="${s.total > visee ? 'ec-orange' : ''}">${s.total} s / ${visee} s</strong></div>
           <div class="pub-script">
             <span class="an-label">Temps</span><span class="an-label">Image</span><span class="an-label">Son</span>
-            ${s.plans.map(p => `<span class="pub-t">${p.debut}–${p.debut + p.duree} s${p.garder ? '<br><small>garder</small>' : ''}</span><span class="vo-brut">${esc(p.image || '—')}</span><span class="vo-brut">${p.sons.map(([type, qui, t]) => `<span class="${type === 'mention' ? 'ec-orange' : ''}"><strong>${esc(qui)}</strong> ${esc(t)}</span>`).join('<br>') || '—'}</span>`).join('')}
+            ${s.plans.map(p => `<span class="pub-t">${p.debut}–${p.debut + p.duree} s${p.garder ? '<br><small>garder</small>' : ''}</span><span class="vo-brut">${esc(p.image || '—')}</span><span class="vo-brut">${p.sons.map(([type, qui, t, ton]) => `<span class="${type === 'mention' ? 'ec-orange' : ''}"><strong>${esc(qui)}</strong> ${ton ? `<em>(${esc(ton)})</em> ` : ''}${esc(t)}</span>`).join('<br>') || '—'}</span>`).join('')}
           </div>
-          <p class="an-note">Le temps d'un plan vient de ce qui s'y dit, à ${String(this.donnees.debit).replace('.', ',')} mots par seconde ; une mention à l'écran se lit à ${this.donnees.mention} mots par seconde ; « (3 s) » dans l'image fixe un minimum.</p>
+          <p class="an-note">Le temps d'un plan vient de ce qui s'y dit, à ${accorder(String(this.donnees.debit).replace('.', ','), 'mots')} par seconde ; une mention à l'écran se lit à ${accorder(this.donnees.mention, 'mots')} par seconde ; « (3 s) » dans l'image fixe un minimum.</p>
         </section>
         <div class="sb-detail">
           <section class="an-carte"><h2 class="an-titre">Contrôles</h2><ul class="ec-liste">${this._controles(s, e).map(([l, v, ko]) => `<li class="${ko ? 'ec-orange' : ''}"><span>${l}</span><span>${esc(v)}</span></li>`).join('')}</ul></section>
@@ -314,7 +316,7 @@ const Genres = {
   // La marque à l'écran : à quelle seconde elle est nommée ou montrée pour la première fois
   _marque(s, e) {
     const noms = String(Ecriture.notes?.['pub-marque'] || '').split(',').map(x => x.trim()).filter(Boolean);
-    const plat = t => String(t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const plat = sansAccent;
     const trouve = p => noms.length && [p.image || '', ...p.sons.map(x => x[2] || '')].some(t => noms.some(n => plat(t).includes(plat(n))));
     const total = s.plans.reduce((t, p) => Math.max(t, p.debut + p.duree), 0) || 1;
     const premier = s.plans.find(trouve);
@@ -322,7 +324,7 @@ const Genres = {
     const tard = premier && premier.debut > total * 0.66;
     return `<section class="an-carte">
       <div class="an-entete"><h2 class="an-titre">La marque à l'écran</h2>
-        <label class="an-ligne"><span class="an-label">Marque, produit</span><input type="text" value="${esc(noms.join(', '))}" placeholder="Nom de la marque, du produit…" aria-label="Noms de la marque et du produit" onchange="Ecriture.note('pub-marque', this.value).then(() => Genres.rendre())"></label></div>
+        <label class="an-ligne"><span class="an-label">Marque, produit</span><input type="text" value="${esc(noms.join(', '))}" placeholder="Nom de la marque, du produit…" aria-label="Noms de la marque et du produit" onchange="Ecriture.note('pub-marque', this.value).then(() => Saisie.apres(Genres))"></label></div>
       ${!noms.length ? '<p class="an-note">Écris le nom de la marque et du produit (séparés par des virgules) : l\'app cherche quand le spot les montre ou les dit.</p>'
         : !premier ? '<p class="ec-orange">La marque n\'est ni montrée ni dite dans ce spot.</p>'
         : `<div class="marque-frise" role="img" aria-label="Moments où la marque apparaît">${s.plans.map(p => `<span style="flex:${p.duree} 1 0" class="${trouve(p) ? 'oui' : ''}" title="${p.debut}–${p.debut + p.duree} s"></span>`).join('')}</div>
@@ -386,7 +388,7 @@ const Genres = {
 
   // Les mots à traduire : tout le texte du jeu, par chapitre et par type, pour estimer une traduction
   _aTraduire() {
-    const chapitres = this.donnees?.jeu?.chapitres || [];
+    const chapitres = this.donnees?.chapitres || [];
     if (!chapitres.length) return '';
     const mots = t => (String(t || '').match(/[\p{L}\p{N}]+/gu) || []).length;
     const parQui = {};
@@ -401,7 +403,7 @@ const Genres = {
     });
     const total = lignes.reduce((t, l) => t + l.total, 0);
     return `<section class="an-carte">
-      <div class="an-entete"><h2 class="an-titre">Mots à traduire</h2><span class="an-note">${total.toLocaleString('fr-FR')} mots dans tout le jeu</span></div>
+      <div class="an-entete"><h2 class="an-titre">Mots à traduire</h2><span class="an-note">${accorder(total.toLocaleString('fr-FR'), 'mots')} dans tout le jeu</span></div>
       <p class="an-note">Pour demander un devis de traduction ou prévoir l'enregistrement des voix : les mots de chaque chapitre, par type de texte, et ceux de chaque personnage. Les descriptions longues des lieux ne sont comptées qu'en partie (240 premiers caractères).</p>
       <div class="an-table"><table><thead><tr><th scope="col">Chapitre</th><th scope="col">Dialogues</th><th scope="col">Choix</th><th scope="col">Lieux</th><th scope="col">Objets</th><th scope="col">Total</th></tr></thead>
       <tbody>${lignes.map(l => `<tr><td>${esc(String(l.n))}${l.titre ? ` · ${esc(l.titre)}` : ''}</td><td>${l.dialogues}</td><td>${l.choix}</td><td>${l.descriptions}</td><td>${l.objets}</td><td><strong>${l.total}</strong></td></tr>`).join('')}</tbody></table></div>
@@ -481,7 +483,7 @@ const Genres = {
       if (coupe >= 0 && d.niv <= coupe) coupe = -1;
       const ferme = coupe >= 0 || d.si.some(o => !inv.has(o));
       if (coupe < 0 && d.si.some(o => !inv.has(o))) coupe = d.niv;
-      return `<div class="jeu-ligne ${d.type} ${ferme ? 'ec-orange' : ''}" style="padding-left:${d.niv * 20}px"><span class="an-note">${d.type === 'choix' ? '»' : esc(d.qui)}</span><span class="vo-brut">${d.si.length ? `<em>[si ${esc(d.si.join(' + '))}]</em> ` : ''}${esc(d.texte)}</span></div>`;
+      return `<div class="jeu-ligne ${d.type} ${ferme ? 'ec-orange' : ''}" style="padding-left:${d.niv * 20}px"><span class="an-note">${d.type === 'choix' ? '»' : esc(d.qui)}</span><span class="vo-brut">${d.si.length ? `<em>[si ${esc(d.si.join(' + '))}]</em> ` : ''}${d.ton ? `<em>(${esc(d.ton)})</em> ` : ''}${esc(d.texte)}</span></div>`;
     });
     const fermees = sel.dialogue.filter(d => d.si.some(o => !inv.has(o))).length;
     return `

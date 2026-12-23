@@ -29,7 +29,7 @@ const cssTexte = t => String(t || '').replace(/[^\p{L}\p{N} .,'’()-]/gu, '').s
 const couleurSure = (c, defaut) => (/^#[0-9a-f]{3,8}$/i.test(String(c)) ? c : defaut);
 const JOURS_SEMAINE = ['dim.', 'lun.', 'mar.', 'mer.', 'jeu.', 'ven.', 'sam.'];
 // Les noms des mots qu'on peut choisir, pour les menus de Config
-const VOCAB_LIBELLES = { saison: 'Saison', livre: 'Livre', tome: 'Tome', partie: 'Partie', volume: 'Volume', album: 'Album', film: 'Film', episode: 'Épisode', chapitre: 'Chapitre', planche: 'Planche', page: 'Page', acte: 'Acte' };
+const VOCAB_LIBELLES = Object.fromEntries(Object.entries(VOCAB_NOMS).map(([k, n]) => [k, n.s.charAt(0).toUpperCase() + n.s.slice(1)]));
 const LIEGE_PALETTE = ['#67cbac', '#e8a85c', '#9fb7e8', '#f08fb0', '#c9b8ff', '#9be38f', '#ff9f9f', '#7fe0d4', '#ffd36e', '#b0b0b0'];
 
 // Les intrigues du projet : A, B, C (si elle n'est pas masquée) et celles ajoutées, avec un nom et une couleur
@@ -72,18 +72,18 @@ const Intrigues = {
   },
 
   async regler(l, cle, valeur) {
-    const notes = MiseEnPage.notes || Ecriture.notes;
+    const notes = Ecriture.notes;
     const d = objetNote(notes.intrigues);
     if (cle === 'couleur' && !couleurSure(valeur, null)) return;
     d[l] = { ...(typeof d[l] === 'object' && d[l] ? d[l] : {}), [cle]: String(valeur).slice(0, 80) };
     notes.intrigues = JSON.stringify(d);
-    if (Ecriture.notes && Ecriture.notes !== notes) Ecriture.notes.intrigues = notes.intrigues;
-    await api.put('analyse_notes', { cle: 'intrigues', valeur: notes.intrigues });
+    await Ecriture.note('intrigues', notes.intrigues);
   },
 };
 
 const MiseEnPage = {
-  notes: null,
+  // Les mêmes notes que l'onglet Écriture, une frappe en attente comprise
+  get notes() { return Ecriture.notes; },
 
   // Une valeur abîmée ou du mauvais type reprend sa valeur par défaut
   lire(notes = Ecriture.notes) {
@@ -102,12 +102,11 @@ const MiseEnPage = {
   },
 
   async ecrire(changements) {
-    const notes = this.notes || Ecriture.notes;
+    const notes = this.notes;
     const r = { ...this.lire(notes), ...changements };
     const valeur = JSON.stringify(r);
     notes['mise-en-page'] = valeur;
-    if (Ecriture.notes && Ecriture.notes !== notes) Ecriture.notes['mise-en-page'] = valeur;
-    await api.put('analyse_notes', { cle: 'mise-en-page', valeur });
+    await Ecriture.note('mise-en-page', valeur);
     return r;
   },
 
@@ -116,7 +115,7 @@ const MiseEnPage = {
   async rendrePanel() {
     const slot = document.getElementById('mise-en-page-panel');
     if (!slot) return;
-    this.notes = await api.get('analyse_notes');
+    await Ecriture.relireNotes();
     const r = this.lire(this.notes);
     const coche = (cle, label, aide) => `<label class="mep-coche"><input type="checkbox" ${r[cle] ? 'checked' : ''} onchange="MiseEnPage.regler('${cle}', this.checked)"><span>${label}${aide ? `<small>${aide}</small>` : ''}</span></label>`;
     const champ = (cle, label, type = 'text', attrs = '') => `<label class="mep-champ"><span class="an-label">${label}</span><input type="${type}" value="${esc(r[cle] ?? '')}" ${attrs} onchange="MiseEnPage.regler('${cle}', this.type === 'number' ? Number(this.value) : this.value)"></label>`;
@@ -188,17 +187,17 @@ const MiseEnPage = {
 
   // Les mots s'appliquent au chargement de l'app : on recharge pour que tout l'écran les reprenne
   async changerMots() {
-    const res = await api.post('projets/mots', { slug: PROJET, haut: document.getElementById('mep-mot-haut').value, unite: document.getElementById('mep-mot-unite').value });
+    const res = await api.essai.post('projets/mots', { slug: PROJET, haut: document.getElementById('mep-mot-haut').value, unite: document.getElementById('mep-mot-unite').value });
     if (res.error) { toast(res.error, 'error'); return; }
-    await Ecriture.viderNotes?.();
-    location.reload();
+    if (await peutPartir()) location.reload();
   },
 
   async basculerRepos(i, coche) {
-    const r = this.lire(this.notes || Ecriture.notes);
+    const r = this.lire(this.notes);
     const repos = new Set(r.repos);
     if (coche) repos.add(i);
     else repos.delete(i);
+    if (repos.size > 6) { toast('Il faut au moins un jour de tournage par semaine.', 'error'); this.rendrePanel(); return; }
     await this.ecrire({ repos: [...repos].sort() });
   },
 };
@@ -287,7 +286,7 @@ const Export = {
         <button type="button" class="btn btn-secondary btn-sm" onclick="Export.pdfAnnoter()">PDF à annoter</button>
         <span class="an-note">Grande marge à droite, lignes numérotées, interligne double : pour relire au stylo.</span>
       </div>
-      ${(Ecriture.d?.parleurs || []).length ? `<div class="an-ligne">
+      ${(Ecriture.d?.parleurs || []).length && !Roman.actif ? `<div class="an-ligne">
         <select id="exp-role" aria-label="Rôle">${Ecriture.d.parleurs.slice(0, 80).map(p => `<option value="${esc(p.n)}">${esc(p.n)}</option>`).join('')}</select>
         <button type="button" class="btn btn-secondary btn-sm" onclick="Export.pdfRole(document.getElementById('exp-role').value)">PDF du rôle</button>
         <span class="an-note">Pour une lecture publique : tout le texte, avec les répliques de ce rôle surlignées, et le nombre de ses répliques.</span>
@@ -299,18 +298,24 @@ const Export = {
     </section>`;
   },
 
-  async pdfAnnoter() {
+  // Les épisodes à imprimer : au-delà de 120 d'un coup, la page ne s'ouvrirait plus
+  _aImprimer() {
     const ids = this._ids() ? this._ids().split(',').map(Number) : Ecriture.ensemble().map(e => e.id);
-    if (!ids.length) { toast('Rien à imprimer.', 'info'); return; }
-    toast('Préparation du PDF…', 'info');
+    toast(ids.length > 120 ? 'Préparation du PDF, limité à 120 épisodes. Choisis une saison pour avoir les autres.' : ids.length ? 'Préparation du PDF…' : 'Rien à imprimer.', 'info');
+    return ids.slice(0, 120);
+  },
+
+  async pdfAnnoter() {
+    const ids = this._aImprimer();
+    if (!ids.length) return;
     const sections = [];
-    for (const id of ids.slice(0, 120)) {
+    for (const id of ids) {
       const ep = await api.get(`episodes/${id}`);
       const texte = String(Ecriture.notes?.[`brouillon:${id}`] || ep.texte_episode || '');
       if (!texte.trim()) continue;
       const e = Ecriture.ordre[Ecriture.rang.get(id)];
-      const titre = `${e ? Ecriture._code(e) : ''}${ep.titre ? ` — ${ep.titre}` : ''}`;
-      sections.push(`<section><h1>${esc(titre)}</h1>${texte.split('\n').map(l => (l.trim() ? `<p class="l">${esc(l)}</p>` : '<p class="vide"></p>')).join('')}</section>`);
+      const titre = `${Ecriture._codeDit(e)}${ep.titre ? ` — ${ep.titre}` : ''}`;
+      sections.push(`<section><h1>${esc(titre)}</h1>${sansCote(texte).split('\n').map(l => (l.trim() ? `<p class="l">${esc(l)}</p>` : '<p class="vide"></p>')).join('')}</section>`);
     }
     if (!sections.length) { toast('Ces épisodes n\'ont pas encore de texte.', 'info'); return; }
     const r = MiseEnPage.lire();
@@ -331,29 +336,28 @@ const Export = {
     fenetre.document.close();
   },
 
-  // Le script d'un comédien : tout le texte, ses répliques surlignées (le nom au-dessus et la réplique)
+  // Le script d'un comédien : tout le texte, ses répliques surlignées (avec le nom, au-dessus ou devant). Le serveur dit à qui revient
+  // chaque nom écrit : « PAUL » et « PAUL MARTIN » sont le même rôle
   async pdfRole(nom) {
     if (!nom) return;
-    const ids = this._ids() ? this._ids().split(',').map(Number) : Ecriture.ensemble().map(e => e.id);
-    toast('Préparation du PDF…', 'info');
-    const cle = t => String(t).trim().replace(/\s*\(.*\)$/, '').toUpperCase();
+    const ids = this._aImprimer();
+    if (!ids.length) return;
     let total = 0;
-    const sections = [];
-    for (const id of ids.slice(0, 120)) {
+    const lire = async id => {
       const ep = await api.get(`episodes/${id}`);
       const texte = String(Ecriture.notes?.[`brouillon:${id}`] || ep.texte_episode || '');
-      if (!texte.trim()) continue;
-      let sien = false, n = 0;
-      const lignes = Ecriture.classerLignes(texte).filter(l => l.type !== 'note').map(l => {
-        if (l.type === 'perso') { sien = cle(l.ligne) === cle(nom); if (sien) n++; }
-        else if (l.type === 'vide' || l.type === 'scene') sien = false;
-        return `<p class="${esc(l.type)}${sien && l.type !== 'vide' ? ' sien' : ''}">${esc(l.ligne.trim()) || '&nbsp;'}</p>`;
-      });
-      if (!n) continue;
+      if (!texte.trim()) return '';
+      const { noms } = await api.post('ecriture_lire', { texte });
+      const lignes = Ecriture.attribuer(Ecriture.lignesImprimees(texte), noms).map(l => ({ ...l, sien: Boolean(l.qui?.includes(nom)) }));
+      const n = lignes.filter(l => l.sien && l.debut).length;
+      if (!n) return '';
       total += n;
       const e = Ecriture.ordre[Ecriture.rang.get(id)];
-      sections.push(`<section><h1>${esc(e ? Ecriture._code(e) : '')}${ep.titre ? ` — ${esc(ep.titre)}` : ''} <small>${n} réplique(s)</small></h1>${lignes.join('')}</section>`);
-    }
+      return `<section><h1>${esc(Ecriture._codeDit(e))}${ep.titre ? ` — ${esc(ep.titre)}` : ''} <small>${n} réplique(s)</small></h1>${lignes.map(l => `<p class="${esc(l.type)}${l.sien ? ' sien' : ''}">${esc(l.texte) || '&nbsp;'}</p>`).join('')}</section>`;
+    };
+    // Quatre à la fois : une saison entière se prépare en quelques secondes
+    const sections = [];
+    for (let i = 0; i < ids.length; i += 4) sections.push(...(await Promise.all(ids.slice(i, i + 4).map(lire))).filter(Boolean));
     if (!sections.length) { toast(`${nom} ne parle dans aucun de ces épisodes.`, 'info'); return; }
     const r = MiseEnPage.lire();
     const fenetre = window.open('', '_blank');
@@ -393,7 +397,7 @@ const Export = {
     const ecrits = (Array.isArray(episodes) ? episodes : []).filter(e => e.has_texte);
     const saisons = new Set((episodes || []).map(e => e.saison_numero)).size;
     const p = Projets.actuel() || {};
-    const photo = id => (/^data:image\/(jpeg|png|webp);base64,/.test(images[id] || '') ? `<img src="${images[id]}" alt="">` : '');
+    const photo = id => (imageSure(images[id]) ? `<img src="${images[id]}" alt="">` : '');
     const r = MiseEnPage.lire();
     const fenetre = window.open('', '_blank');
     if (!fenetre) { toast('Autorise les fenêtres pour exporter en PDF', 'error'); return; }
@@ -448,20 +452,32 @@ const Export = {
 
   _pageScenario(lignes, n, r) {
     const rev = Roman.film ? this._revisionPage(lignes) : null;
-    return `<div class="exp-page scenario ${r.papier === 'Letter' ? 'letter' : ''}">
+    return `<div class="exp-page vo-brut scenario ${r.papier === 'Letter' ? 'letter' : ''}">
       ${n ? `<span class="exp-num">${n + 1}.</span>` : ''}
       ${rev ? `<span class="exp-rev" style="color:${Ecriture._couleurRev(rev.couleur)}">Révision ${esc(rev.couleur.toLowerCase())} · ${new Date(rev.date.replace(' ', 'T') + 'Z').toLocaleDateString('fr-FR')}</span>` : ''}
       ${lignes.map(([t, x, num]) => `<div class="exp-l ${t}">${esc(x) || '&nbsp;'}${t === 'sequence' && num && r.numeros ? `<span class="exp-sn g">${num}</span><span class="exp-sn d">${num}</span>` : ''}</div>`).join('')}
     </div>`;
   },
 
+  // *italique*, **gras** et intertitres écrits en Markdown ; « nom_de_fichier » reste tel quel (même règle que morceauxEmphase, api/export.php)
+  _paragraphe(p, alinea) {
+    if (p.startsWith('## ')) return `<p style="text-align:center;font-weight:700;margin:1.5em 0 .5em">${esc(p.slice(3))}</p>`;
+    const riche = t => {
+      const m = t.match(/^(.*?)(?<![\p{L}\p{N}*_])(\*\*\*|\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\2(?![\p{L}\p{N}*_])(.*)$/su);
+      if (!m) return esc(t);
+      const [o, f] = m[2].length === 3 ? ['<b><i>', '</i></b>'] : m[2].length === 2 ? ['<b>', '</b>'] : ['<i>', '</i>'];
+      return `${esc(m[1])}${o}${riche(m[3])}${f}${riche(m[4])}`;
+    };
+    return `<p style="text-indent:${alinea}">${riche(p)}</p>`;
+  },
+
   _pageRoman(r) {
     const c = this.donnees.chapitres[0];
     if (!c) return '<p class="an-note">Aucun chapitre.</p>';
-    return `<div class="exp-page roman" style="font-family:'${esc(r.police_roman)}',serif;font-size:${r.taille_roman * 0.72}px;line-height:${r.interligne}">
+    return `<div class="exp-page vo-brut roman" style="font-family:'${esc(r.police_roman)}',serif;font-size:${r.taille_roman * 0.72}px;line-height:${r.interligne}">
       ${r.entete_roman ? `<span class="exp-num">${esc(r.auteur || 'Auteur')} · ${esc(this.donnees.titre)} · 1</span>` : ''}
       <div class="exp-chap" style="margin-top:${r.chapitre_page ? '30%' : '0'}">Chapitre ${c.n}${c.titre ? `<br>${esc(c.titre)}` : ''}</div>
-      ${c.paragraphes.slice(0, 14).map(p => (p === '***' ? '<p class="exp-sep">* * *</p>' : `<p style="text-indent:${r.alinea ? '1.25em' : '0'}">${esc(p)}</p>`)).join('')}
+      ${c.paragraphes.slice(0, 14).map(p => (p === '***' ? '<p class="exp-sep">* * *</p>' : this._paragraphe(p, r.alinea ? '1.25em' : '0'))).join('')}
     </div>`;
   },
 
@@ -474,12 +490,12 @@ const Export = {
     let resume = '', apercu = '';
     if (Roman.theatre) {
       const scenes = d.piece.reduce((t, a) => t + a.scenes.length, 0);
-      resume = `${d.piece.length} acte(s), ${scenes} scène(s), ${d.mots.toLocaleString('fr-FR')} mots dits.`;
-      apercu = `<div class="exp-page piece">${this._htmlPiece(d.piece.slice(0, 1).map(a => ({ ...a, scenes: a.scenes.slice(0, 2) })), r)}</div>`;
+      resume = `${d.piece.length} saison(s), ${scenes} épisode(s), ${accorder(d.mots.toLocaleString('fr-FR'), 'mots')} dits.`;
+      apercu = `<div class="exp-page vo-brut piece">${this._htmlPiece(d.piece.slice(0, 1).map(a => ({ ...a, scenes: a.scenes.slice(0, 2) })), r)}</div>`;
     } else if (Roman.pub) {
       const eps = Ecriture.ensemble().filter(e => d.pub.spots[e.id]);
       resume = `${eps.length} spot(s), ${eps.reduce((t, e) => t + d.pub.spots[e.id].total, 0)} s en tout.`;
-      apercu = `<div class="exp-page piece">${this._htmlPub(eps.slice(0, 1))}</div>`;
+      apercu = `<div class="exp-page vo-brut piece">${this._htmlPub(eps.slice(0, 1))}</div>`;
     } else {
       const c = d.jeu.chapitres;
       resume = `${c.reduce((t, x) => t + x.lieux.length, 0)} lieu(x) dans ${c.length} chapitre(s). Les sorties vers un lieu qui n'existe pas restent en commentaire pour que le fichier se compile.`;
@@ -494,7 +510,8 @@ const Export = {
           <div class="an-ligne"><button type="button" class="btn btn-primary btn-sm" onclick="Export.exporter()">Exporter</button></div>
         </section>
         <section class="an-carte"><h2 class="an-titre">Aperçu</h2><div class="exp-apercu">${apercu}</div></section>
-      </div>`;
+      </div>
+      ${this._htmlAutres()}`;
   },
 
   _htmlPiece(actes, r) {
@@ -519,9 +536,9 @@ const Export = {
       const s = d.pub.spots[e.id];
       const b = objetNote(Ecriture.notes[`pub-brief:${e.sa}`]);
       return `<section class="pub-exp" style="${k ? 'break-before:page;' : ''}">
-        <h2>${esc(Roman.traduire(Ecriture._code(e)))}${e.t ? ` — ${esc(e.t)}` : ''}</h2>
+        <h2>${esc(Ecriture._codeDit(e))}${e.t ? ` — ${esc(e.t)}` : ''}</h2>
         <p class="pub-exp-brief">${[['Cible', b.cible], ['Message', b.message], ['Ton', b.ton], ['Durée', s ? `${s.total} s` : '']].filter(x => x[1]).map(([l, v]) => `<b>${l} :</b> ${esc(v)}`).join(' · ')}</p>
-        <table><thead><tr><th>Temps</th><th>Image</th><th>Son</th></tr></thead><tbody>${(s?.plans || []).map(p => `<tr><td>${p.debut}–${p.debut + p.duree} s</td><td>${esc(p.image)}</td><td>${p.sons.map(([, qui, t]) => `<b>${esc(qui)}</b> ${esc(t)}`).join('<br>')}</td></tr>`).join('')}</tbody></table>
+        <table><thead><tr><th>Temps</th><th>Image</th><th>Son</th></tr></thead><tbody>${(s?.plans || []).map(p => `<tr><td>${p.debut}–${p.debut + p.duree} s</td><td>${esc(p.image)}</td><td>${p.sons.map(([, qui, t, ton]) => `<b>${esc(qui)}</b> ${ton ? `(${esc(ton)}) ` : ''}${esc(t)}`).join('<br>')}</td></tr>`).join('')}</tbody></table>
       </section>`;
     }).join('');
   },
@@ -552,7 +569,7 @@ const Export = {
       @page { size: ${r.papier === 'Letter' ? 'letter' : 'A4'}; margin: 2.2cm; } body { font: 12pt Georgia, serif; color: #000; margin: 0; }
       .exp-page-titre { text-align: center; padding-top: 30vh; break-after: page; font-size: 16pt; }
       ${GENRE_CSS}
-    </style></head><body>${titre}${corps}<script>window.onload = () => setTimeout(() => print(), 300)<\/script></body></html>`);
+    </style></head><body>${htmlFiligrane(r.filigrane)}${titre}${corps}<script>window.onload = () => setTimeout(() => print(), 300)<\/script></body></html>`);
     fenetre.document.close();
   },
 
@@ -563,7 +580,7 @@ const Export = {
     if (!fenetre) { toast('Autorise les fenêtres pour ce site pour exporter en PDF', 'error'); return; }
     const titre = r.titre ? `<div class="exp-page ${Roman.actif ? 'roman' : 'scenario'} ${r.papier === 'Letter' ? 'letter' : ''} titre"><div class="exp-titre"><b>${esc(d.titre.toUpperCase())}</b>${r.auteur ? `<br><br>${Roman.actif ? '' : (r.mentions === 'en' ? 'Written by' : 'Écrit par')}<br>${esc(r.auteur)}` : ''}${r.version ? `<br><br>${esc(r.version)}` : ''}${Roman.actif ? `<br><br>${d.signes.toLocaleString('fr-FR')} signes` : ''}</div>${r.contact ? `<div class="exp-contact">${esc(r.contact)}</div>` : ''}</div>` : '';
     const corps = Roman.actif
-      ? d.chapitres.map((c, i) => `<section class="exp-flux roman" style="font-family:'${esc(r.police_roman)}',serif;font-size:${r.taille_roman}pt;line-height:${r.interligne};${r.chapitre_page && (i || r.titre) ? 'break-before:page;' : ''}"><div class="exp-chap" style="margin-top:${r.chapitre_page ? '8cm' : '1cm'}">Chapitre ${c.n}${c.titre ? `<br>${esc(c.titre)}` : ''}</div>${c.paragraphes.map(p => (p === '***' ? '<p class="exp-sep">* * *</p>' : `<p style="text-indent:${r.alinea ? '1.25cm' : '0'}">${esc(p)}</p>`)).join('')}</section>`).join('')
+      ? d.chapitres.map((c, i) => `<section class="exp-flux roman" style="font-family:'${esc(r.police_roman)}',serif;font-size:${r.taille_roman}pt;line-height:${r.interligne};${r.chapitre_page && (i || r.titre) ? 'break-before:page;' : ''}"><div class="exp-chap" style="margin-top:${r.chapitre_page ? '8cm' : '1cm'}">Chapitre ${c.n}${c.titre ? `<br>${esc(c.titre)}` : ''}</div>${c.paragraphes.map(p => (p === '***' ? '<p class="exp-sep">* * *</p>' : this._paragraphe(p, r.alinea ? '1.25cm' : '0'))).join('')}</section>`).join('')
       : d.pages.map((p, i) => this._pageScenario(p, i, r)).join('');
     const format = r.papier === 'Letter' ? 'letter' : 'A4';
     fenetre.document.write(`<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>${esc(d.titre)}</title><style>
@@ -628,21 +645,27 @@ const Liege = {
   async ouvrir() {
     const slot = document.getElementById('ec-liege');
     if (!slot) return;
-    this.cartes = await api.get(`ecriture_liege&ids=${this._ids()}`);
-    this.ordre = this.cartes.map(c => ({ ...c, cible: c.e }));
+    const ids = this._ids();
+    const cartes = await api.get(`ecriture_liege&ids=${ids}`);
+    if (!slot.isConnected || ids !== this._ids()) return;
+    // Un ordre essayé mais pas encore écrit reste sur le tableau tant que les scènes sont les mêmes
+    const memes = JSON.stringify(cartes.map(c => [c.e, c.k, c.h])) === JSON.stringify(this.cartes.map(c => [c.e, c.k, c.h]));
+    const essai = memes ? new Map(cartes.map(c => [this._cle(c), c])) : null;
+    this.cartes = cartes;
+    this.ordre = essai ? this.ordre.map(c => ({ ...essai.get(this._cle(c)), cible: c.cible })) : cartes.map(c => ({ ...c, cible: c.e }));
     this.mode = this.mode || MiseEnPage.lire().liege_couleur;
     if (!this.cartes.some(c => `${c.e}:${c.k}` === this.sel)) this.sel = this.cartes[0] ? `${this.cartes[0].e}:${this.cartes[0].k}` : null;
     this.rendre();
   },
 
   _meta(c) {
-    return objetNote(Ecriture.notes[`liege:${c.h}`]);
+    return objetNote(Ecriture.notes[`liege:${c.h}`] ?? Ecriture.notes[`liege:${c.h0}`]);
   },
 
   _couleur(c) {
     if (this.mode === 'perso') return c.persos[0] ? Analyse._couleur(c.persos[0]) : '#b0b0b0';
     if (this.mode === 'lieu') {
-      const lieu = (c.titre.match(/^(?:INT\.?\/EXT\.?|INT\.?|EXT\.?)\s*([^—–-]+)/i)?.[1] || c.titre).trim();
+      const lieu = c.titre.replace(EN_TETE, '').split(/\s+[-–—]\s+/)[0].trim() || c.titre;
       let h = 0;
       for (const ch of lieu) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
       return LIEGE_PALETTE[h % LIEGE_PALETTE.length];
@@ -652,15 +675,15 @@ const Liege = {
   },
 
   _groupes() {
-    if (!Roman.film) return [{ id: Ecriture.epId, l: Roman.traduire(Ecriture._code(Ecriture.ordre[Ecriture.rang.get(Ecriture.epId)])) }];
-    return Ecriture.ordre.filter(e => this.cartes.some(c => c.e === e.id)).map(e => ({ id: e.id, l: Roman.traduire(Ecriture._code(e)) }));
+    if (!Roman.film) return [{ id: Ecriture.epId, l: Ecriture._codeDit(Ecriture.ordre[Ecriture.rang.get(Ecriture.epId)]) }];
+    return Ecriture.ordre.filter(e => this.cartes.some(c => c.e === e.id)).map(e => ({ id: e.id, l: Ecriture._codeDit(e) }));
   },
 
   _cle: c => `${c.e}:${c.k}`,
 
   // Les cartes qui passent avant une carte dont elles dépendent
   _conflits() {
-    const rang = new Map(this.ordre.map((c, i) => [c.h, i]));
+    const rang = new Map(this.ordre.flatMap((c, i) => [[c.h0, i], [c.h, i]]));
     return this.ordre.flatMap((c, i) => {
       const apres = this._meta(c).apres;
       if (!apres || !rang.has(apres) || rang.get(apres) < i) return [];
@@ -671,9 +694,13 @@ const Liege = {
   rendre() {
     const slot = document.getElementById('ec-liege');
     if (!slot) return;
-    if (!this.cartes.length) { slot.innerHTML = '<section class="an-carte"><p class="an-note">Rien à étaler : il faut d\'abord un texte.</p></section>'; return; }
+    if (!this.cartes.length) {
+      const signe = { serie: ' avec des scènes (INT. ou EXT.)', film: ' avec des scènes (INT. ou EXT.)', bd: ' découpé en cases (CASE 1, CASE 2…)', pub: ' découpé en plans (PLAN 1, PLAN 2…)' }[Roman.type] || '';
+      slot.innerHTML = `<section class="an-carte"><p class="an-note">Rien à étaler : il faut d'abord un texte${signe}.</p></section>`;
+      return;
+    }
     let n = 0;
-    const unite = Roman.film ? 'Séq.' : Roman.bd ? 'Case' : 'Scène';
+    const [unite, unites, une] = { film: ['Séq.', 'séquences', 'séquence'], bd: ['Case', 'cases', 'case'], pub: ['Plan', 'plans', 'plan'] }[Roman.type] || ['Scène', 'scènes', 'scène'];
     const groupes = this._groupes().map(g => `
       <div class="lg-groupe" data-groupe="${g.id}">
         ${Roman.film ? `<span class="lg-titre">${esc(g.l)}</span>` : ''}
@@ -684,7 +711,7 @@ const Liege = {
           return `<button type="button" class="lg-carte ${on ? 'actif' : ''}" draggable="true" data-cle="${this._cle(c)}" aria-pressed="${on}" style="border-top-color:${this._couleur(c)}" onclick="Liege.choisir('${this._cle(c)}')">
             <strong>${unite} ${n} · <span class="vo-brut">${esc(m.titre || c.titre)}</span></strong>
             <span class="lg-resume vo-brut">${esc(m.resume || c.extrait)}</span>
-            <small>${c.pages ? `${Ecriture._pages(c.pages)} p.` : `${c.mots} mots`}${c.persos.length ? ` · ${esc(c.persos.join(', '))}` : ''}</small>
+            <small>${c.pages ? `${Ecriture._pages(c.pages)} p.` : `${accorder(c.mots, 'mots')}`}${c.persos.length ? ` · ${esc(c.persos.join(', '))}` : ''}</small>
           </button>`;
         }).join('')}<span class="lg-fin" data-fin="${g.id}" aria-hidden="true"></span></div>
       </div>`).join('');
@@ -701,20 +728,20 @@ const Liege = {
           <h2 class="an-titre">Carte choisie</h2>
           <div class="an-ligne"><button type="button" class="btn btn-secondary btn-sm" onclick="Liege.deplacer(-1)">◂ Avancer</button><button type="button" class="btn btn-secondary btn-sm" onclick="Liege.deplacer(1)">Reculer ▸</button>
             ${Roman.film ? '<button type="button" class="btn btn-secondary btn-sm" onclick="Liege.changerGroupe(-1)">Acte précédent</button><button type="button" class="btn btn-secondary btn-sm" onclick="Liege.changerGroupe(1)">Acte suivant</button>' : ''}</div>
-          <label class="sb-champ" for="lg-titre"><span class="an-label">Titre de la carte</span><input id="lg-titre" type="text" value="${esc(m.titre || '')}" placeholder="${esc(sel.titre)}" onchange="Liege.noter('titre', this.value)"></label>
-          <label class="sb-champ" for="lg-resume"><span class="an-label">Résumé</span><textarea id="lg-resume" rows="2" placeholder="${esc(sel.extrait)}" onchange="Liege.noter('resume', this.value)">${esc(m.resume || '')}</textarea></label>
+          <label class="sb-champ" for="lg-titre"><span class="an-label">Titre de la carte</span><input id="lg-titre" class="vo-brut" type="text" value="${esc(m.titre || '')}" placeholder="${esc(sel.titre)}" onchange="Liege.noter('titre', this.value)"></label>
+          <label class="sb-champ" for="lg-resume"><span class="an-label">Résumé</span><textarea id="lg-resume" class="vo-brut" rows="2" placeholder="${esc(sel.extrait)}" onchange="Liege.noter('resume', this.value)">${esc(m.resume || '')}</textarea></label>
           <div class="sb-champs">
             <label class="sb-champ" for="lg-tag"><span class="an-label">Intrigue</span><select id="lg-tag" onchange="Liege.noter('tag', this.value)">${Intrigues.details().map(i => `<option value="${i.l}" ${(m.tag || 'A') === i.l ? 'selected' : ''}>${i.l}${i.nom ? ` · ${esc(i.nom)}` : ''}</option>`).join('')}</select></label>
-            <label class="sb-champ" for="lg-apres"><span class="an-label">Doit venir après</span><select id="lg-apres" onchange="Liege.noter('apres', this.value)"><option value="">Rien</option>${this.ordre.filter(c => c !== sel).map(c => `<option value="${c.h}" ${m.apres === c.h ? 'selected' : ''}>${esc((this._meta(c).titre || c.titre).slice(0, 50))}</option>`).join('')}</select></label>
+            <label class="sb-champ" for="lg-apres"><span class="an-label">Doit venir après</span><select id="lg-apres" onchange="Liege.noter('apres', this.value)"><option value="">Rien</option>${this.ordre.filter(c => c !== sel).map(c => `<option class="vo-brut" value="${c.h}" ${m.apres && [c.h, c.h0].includes(m.apres) ? 'selected' : ''}>${esc((this._meta(c).titre || c.titre).slice(0, 50))}</option>`).join('')}</select></label>
           </div>
           <p class="an-note">Tire une carte sur une autre pour la placer devant, ou au bout d'une rangée. Le titre, le résumé et l'intrigue restent attachés à la carte quand elle bouge.</p>
         </section>` : ''}
         <section class="an-carte">
           <h2 class="an-titre">Avant d'écrire le nouvel ordre</h2>
           <ul class="ec-liste">${!bouge ? '<li><span>Rien n\'a bougé : le texte est dans cet ordre.</span></li>' : `
-            <li><span>✓ Les ${Roman.film ? 'séquences' : Roman.bd ? 'cases' : 'scènes'} sont renumérotées${Roman.film ? ' ; une version figée garde ses anciens numéros' : ''}.</span></li>
-            <li><span>✓ Les plans du storyboard et leur plan au sol suivent leur ${Roman.film ? 'séquence' : Roman.bd ? 'case' : 'scène'}.</span></li>
-            ${conflits.map(([c, d]) => `<li class="ec-orange"><span>« ${esc(this._meta(c).titre || c.titre)} » passe avant « ${esc(this._meta(d).titre || d.titre)} », alors qu'elle doit venir après.</span></li>`).join('')}
+            <li><span>✓ Les ${unites} sont ${Roman.pub ? 'renumérotés' : 'renumérotées'}${Roman.film ? ' ; une version figée garde ses anciens numéros' : ''}.</span></li>
+            <li><span>✓ ${Roman.pub ? 'Le storyboard et le plan au sol' : 'Les plans du storyboard et leur plan au sol'} suivent leur ${une}.</span></li>
+            ${conflits.map(([c, d]) => `<li class="ec-orange"><span>« <span class="vo-brut">${esc(this._meta(c).titre || c.titre)}</span> » passe avant « <span class="vo-brut">${esc(this._meta(d).titre || d.titre)}</span> », alors qu'elle doit venir après.</span></li>`).join('')}
             ${conflits.length ? '' : '<li><span>✓ Aucune carte ne passe avant une carte dont elle dépend.</span></li>'}`}</ul>
           <div class="an-ligne"><button type="button" class="btn btn-primary btn-sm" ${bouge ? '' : 'disabled'} onclick="Liege.appliquer()">Réécrire le texte dans cet ordre</button><button type="button" class="btn btn-ghost btn-sm" ${bouge ? '' : 'disabled'} onclick="Liege.annuler()">Revenir à l'ordre du texte</button></div>
         </section>
@@ -736,7 +763,7 @@ const Liege = {
     if (valeur) m[cle] = valeur;
     else delete m[cle];
     Ecriture.noterPlusTard(`liege:${c.h}`, Object.keys(m).length ? JSON.stringify(m) : '');
-    this.rendre();
+    Saisie.apres(this);
   },
 
   deplacer(sens) {
@@ -808,7 +835,7 @@ const Liege = {
     if (conflits.length && !confirm(`${conflits.length} carte(s) passent avant une carte dont elles dépendent. Réécrire quand même ?`)) return;
     if (this._envoi) return;
     this._envoi = true;
-    const res = await api.post('ecriture_liege', { ordre: this.ordre.map(c => [c.cible, c.k, c.e, c.h]) }).finally(() => { this._envoi = false; });
+    const res = await api.essai.post('ecriture_liege', { ordre: this.ordre.map(c => [c.cible, c.k, c.e, c.h]) }).finally(() => { this._envoi = false; });
     if (res.error) { toast(res.error, 'error'); return; }
     toast('Nouvel ordre écrit', 'success');
     window.DataStore?.invalidateForMutation('upload');
@@ -836,11 +863,14 @@ const Tournage = {
 
   // Les dates des jours de tournage, en sautant les jours de repos
   _dates(n, r) {
-    if (!r.premier_jour) return Array.from({ length: n }, () => null);
+    const debut = new Date(`${r.premier_jour}T12:00:00`);
+    if (!r.premier_jour || isNaN(debut)) return Array.from({ length: n }, () => null);
+    // Sept jours de repos sur sept : il n'y aurait jamais de jour de tournage
+    const repos = r.repos.length < 7 ? r.repos : [];
     const dates = [];
-    const d = new Date(`${r.premier_jour}T12:00:00`);
+    const d = debut;
     while (dates.length < n) {
-      if (!r.repos.includes(d.getDay())) dates.push(d.toISOString().slice(0, 10));
+      if (!repos.includes(d.getDay())) dates.push(jourLocal(d));
       d.setDate(d.getDate() + 1);
     }
     return dates;
@@ -937,7 +967,7 @@ const Tournage = {
     const n = this._roles[ri];
     casting[n] = { ...(casting[n] || {}), [cle]: valeur };
     this._garder(casting);
-    this.rendre();
+    Saisie.apres(this);
   },
 
   basculer(ri, i) {
@@ -964,9 +994,9 @@ const Tournage = {
     const octets = new Uint8Array(await fichier.arrayBuffer());
     let binaire = '';
     for (let i = 0; i < octets.length; i += 0x8000) binaire += String.fromCharCode(...octets.subarray(i, i + 0x8000));
-    const res = await api.post('ecriture_sb', { action: 'image', id: f.id, type: fichier.type, donnees: btoa(binaire) });
+    const res = await api.essai.post('ecriture_sb', { action: 'image', id: f.id, type: fichier.type, donnees: btoa(binaire) });
     if (res.error) { toast(res.error, 'error'); return; }
-    Object.assign(f, res);
+    f.image = res.image;
     this.rendre();
   },
 

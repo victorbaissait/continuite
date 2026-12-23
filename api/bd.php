@@ -22,7 +22,7 @@ function compterMotsBD(string $texte): int {
 
 // Les cases d'une planche, chacune avec sa description et ses bulles dans l'ordre
 function lireBD(string $texte): array {
-    $texte = str_replace(["\r", "\u{2019}", "\u{00A0}", "\u{202F}"], ['', "'", ' ', ' '], $texte);
+    $texte = typoSimple(str_replace("\r", '', $texte));
     $ctx = contexteProse();
     $reLieux = regexNoms($ctx['lieux'] ?? []);
     $cases = [];
@@ -32,7 +32,7 @@ function lireBD(string $texte): array {
         if ($courante !== null) $cases[] = $courante;
         $courante = ['n' => $numero, 'desc' => trim($debut), 'bulles' => [], 'lieu' => null];
     };
-    foreach (explode("\n", $texte) as $ligne) {
+    foreach (explode("\n", sansCote($texte)) as $ligne) {
         $ligne = trim(preg_replace('/^#{1,6}\s+|\*\*|__/u', '', $ligne));
         if ($ligne === '') { $bulle = false; continue; }
         if (preg_match(BD_PLANCHE, $ligne)) continue;
@@ -42,10 +42,17 @@ function lireBD(string $texte): array {
             continue;
         }
         if ($courante === null) $ouvrir(1, '');
-        if (preg_match(BD_BULLE, $ligne, $m) && !preg_match('/\s(de|du|des|et|à|en|sur|dans)\s/iu', ' ' . $m[1] . ' ') && !preg_match(BD_PAS_NOM, $m[1])) {
-            $qui = trim($m[1]);
-            $type = preg_match(BD_RECITATIF, $qui) ? 'recitatif' : (preg_match(BD_SON, $qui) ? 'son' : 'bulle');
-            $courante['bulles'][] = ['qui' => mb_strtoupper($qui, 'UTF-8'), 'note' => trim($m[2] ?? '', '() '), 'texte' => trim($m[3]), 'type' => $type];
+        $autre = fn(string $n): bool => !preg_match('/\s(de|du|des|et|à|en|sur|dans)\s/iu', " $n ") && !preg_match(BD_PAS_NOM, $n);
+        $r = preg_match(BD_BULLE, $ligne, $m) && $autre($m[1]) ? [trim($m[1]), trim($m[2] ?? '', '() '), trim($m[3])] : null;
+        if (!ancienneLecture() && (!$r || !preg_match(BD_RECITATIF, $r[0]) && !preg_match(BD_SON, $r[0]))) {
+            // « Bulle 2 : PAUL : … », « BULLE 2 (PAUL) : … », « GARDE 1 (off) : … », « PAUL ET LÉA : … » ; « TITRE : … » n'est dit par personne
+            $sans = preg_replace(['/^bulle\s*\d*\s*[:.—–-]?\s*\(([^()]{1,40})\)\s*:/iu', '/^bulle\s*\d*\s*[:.—–-]?\s*(?=\S.*:)/iu'], ['$1 :', ''], $ligne);
+            $r = nomDevant($sans, estNomNumerote(...)) ?? ($r && !estLibelle($r[0]) ? $r : null);
+        }
+        if ($r) {
+            [$qui, $note, $dit] = $r;
+            $type = preg_match(BD_RECITATIF, $qui) || (!ancienneLecture() && preg_match('/^(?:vo|voix[ -]off)$/iu', $qui)) ? 'recitatif' : (preg_match(BD_SON, $qui) ? 'son' : 'bulle');
+            $courante['bulles'][] = ['qui' => mb_strtoupper($qui, 'UTF-8'), 'note' => $note, 'texte' => $dit, 'type' => $type];
             $bulle = true;
             continue;
         }
@@ -71,11 +78,9 @@ function bdVersScript(string $texte): string {
     $lignes = [];
     foreach (lireBD($texte) as $c) {
         $lignes[] = 'INT. ' . ($c['lieu'] ?? '');
-        // Une description en capitales serait lue comme un nom de personnage
-        if ($c['desc'] !== '') $lignes[] = mb_strtoupper($c['desc'], 'UTF-8') === $c['desc'] ? mb_convert_case($c['desc'], MB_CASE_TITLE, 'UTF-8') : $c['desc'];
+        if ($c['desc'] !== '') $lignes[] = recitLu($c['desc']);
         foreach ($c['bulles'] as $b) {
-            if ($b['type'] === 'bulle') $lignes[] = $b['qui'] . "\n" . $b['texte'];
-            else $lignes[] = mb_convert_case(mb_strtolower($b['qui'], 'UTF-8'), MB_CASE_TITLE, 'UTF-8') . ' — ' . $b['texte'];
+            $lignes[] = $b['type'] === 'bulle' ? repliqueLue($b['qui'], $b['texte']) : texteLu(mb_convert_case(mb_strtolower($b['qui'], 'UTF-8'), MB_CASE_TITLE, 'UTF-8') . ' — ' . $b['texte']);
         }
     }
     return implode("\n\n", $lignes);

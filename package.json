@@ -2,7 +2,7 @@
   "name": "continuite",
   "productName": "Continuité",
   "dossierDonnees": "Continuite",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Atelier d'écriture local pour séries, films, romans, BD, théâtre, pub et jeux : personnages, secrets, continuité. Les données restent sur l'ordinateur.",
   "private": true,
   "main": "electron/main.js",
@@ -22,7 +22,9 @@
     "test:mises-a-jour": "node electron/test-mises-a-jour.js",
     "test:verrou": "node electron/test-verrou.js",
     "test:surveillance": "node electron/test-surveillance.js",
-    "test:lecture-reseau": "node electron/test-lecture-reseau.js"
+    "test:lecture-reseau": "node electron/test-lecture-reseau.js",
+    "test:robustesse": "node electron/test-robustesse.js",
+    "test:calculs": "node electron/test-calculs.js"
   },
   "devDependencies": {
     "electron": "^44.5.1",
@@ -48,6 +50,7 @@
       "electron/prompt.html",
       "electron/loading.html",
       "electron/verrou.js",
+      "electron/fichiers.js",
       "electron/surveillance.js",
       "electron/lecture-reseau.js",
       "electron/verrou.html"
@@ -80,7 +83,8 @@
       "hardenedRuntime": false,
       "artifactName": "Continuite-${version}-mac-${arch}.${ext}",
       "extendInfo": {
-        "CFBundleDisplayName": "Continuité"
+        "CFBundleDisplayName": "Continuité",
+        "NSMicrophoneUsageDescription": "Pour enregistrer ta voix sur l'animatique du storyboard. Le son reste dans ton projet."
       },
       "icon": "electron/build/icon.png"
     },

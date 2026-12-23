@@ -5,7 +5,7 @@ function route(PDO $db, string $method, string $path, array $body): void {
     $parts = explode('/', trim($path, '/'));
     $resource = $parts[0] ?? '';
     $id = isset($parts[1]) && is_numeric($parts[1]) ? (int)$parts[1] : null;
-    reglesNoms($db);
+    contexteNoms($db);
 
     if (str_starts_with($resource, 'ecriture_')) {
         handleEcriture($db, $resource, $method, $body);
@@ -117,6 +117,19 @@ function route(PDO $db, string $method, string $path, array $body): void {
         return;
     }
 
+    // Enregistrer un élément supprimé entre-temps (dans l'autre fenêtre) ne doit pas répondre « enregistré »
+    $tables = ['saisons' => 'saisons', 'episodes' => 'episodes', 'personnages' => 'personnages', 'personnage_moments' => 'personnage_moments_decisifs',
+        'personnage_signatures' => 'personnage_signatures', 'lieux' => 'lieux', 'themes' => 'themes', 'bible_notes' => 'bible_notes', 'promesses' => 'promesses_narratives', 'frise' => 'episodes', 'lecteurs' => 'lecteurs'];
+    if ($method === 'PUT' && isset($tables[$resource]) && ($parts[1] ?? '') !== 'ordre') {
+        $st = $db->prepare("SELECT 1 FROM {$tables[$resource]} WHERE id = ?");
+        $st->execute([(int)$id]);
+        if (!$st->fetchColumn()) {
+            http_response_code(404);
+            echo json_encode(['error' => 'Cet élément n\'existe plus : il a été supprimé, peut-être dans une autre fenêtre. Rien n\'a été enregistré.']);
+            return;
+        }
+    }
+
     switch ($resource) {
         case 'saisons':    handleSaisons($db, $method, $id, $body); break;
         case 'episodes':   handleEpisodes($db, $method, $id, $body); break;
@@ -153,17 +166,32 @@ function handleSaisons(PDO $db, string $method, ?int $id, array $body): void {
             }
             break;
         case 'POST':
+            $la = $db->prepare('SELECT 1 FROM saisons WHERE numero = ?');
+            $la->execute([(int)($body['numero'] ?? 1)]);
+            if ($la->fetchColumn()) throw new RequeteInvalide('Le numéro ' . (int)($body['numero'] ?? 1) . ' existe déjà.');
             $st = $db->prepare('INSERT INTO saisons (numero, nom, couleur) VALUES (?, ?, ?)');
             $st->execute([$body['numero'] ?? 1, $body['nom'] ?? null, $body['couleur'] ?? '#e74c3c']);
             echo json_encode(['id' => $db->lastInsertId()]);
             break;
         case 'PUT':
-            $st = $db->prepare('UPDATE saisons SET numero=?, nom=?, couleur=? WHERE id=?');
-            $st->execute([$body['numero'] ?? 1, $body['nom'] ?? null, $body['couleur'] ?? '#888', $id]);
+            // Ce que la demande ne cite pas ne bouge pas : la couleur et le nom se changent chacun de son côté
+            $st = $db->prepare('SELECT numero, nom, couleur FROM saisons WHERE id = ?');
+            $st->execute([$id]);
+            $s = array_merge($st->fetch() ?: [], array_intersect_key($body, ['numero' => 1, 'nom' => 1, 'couleur' => 1]));
+            $db->prepare('UPDATE saisons SET numero=?, nom=?, couleur=? WHERE id=?')->execute([$s['numero'] ?? 1, $s['nom'] ?? null, $s['couleur'] ?? '#888', $id]);
             echo json_encode(['ok' => true]);
             break;
         case 'DELETE':
-            $db->prepare('DELETE FROM saisons WHERE id = ?')->execute([$id]);
+            if (aDesScripts($db, 'saison_id', $id)) copieAvantSuppression($db);
+            toutOuRien($db, function () use ($db, $id) {
+                $st = $db->prepare('SELECT id FROM episodes WHERE saison_id = ?');
+                $st->execute([$id]);
+                $eps = array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
+                deplacerBornesEtats($db, $eps);
+                $nes = decorsNesDans($db, $eps);
+                $db->prepare('DELETE FROM saisons WHERE id = ?')->execute([$id]);
+                foreach ($nes as $lieu) syncPasEncoreAvantPremiereApparition($db, $lieu, null, -1);
+            });
             echo json_encode(['ok' => true]);
             break;
     }
@@ -175,6 +203,7 @@ function handleSaisons(PDO $db, string $method, ?int $id, array $body): void {
 function ensureEpisodesSchema(PDO $db): void {
     // Migration : ajout colonne etat_episode si absente
     try { $db->exec("ALTER TABLE episodes ADD COLUMN etat_episode TEXT DEFAULT NULL"); } catch (Exception $e) {}
+    try { $db->exec("ALTER TABLE episodes ADD COLUMN source TEXT DEFAULT NULL"); } catch (Exception $e) {}
     // Migration : ajout colonnes dates d'écriture 1er jet
     try { $db->exec("ALTER TABLE episodes ADD COLUMN date_debut_ecriture TEXT DEFAULT NULL"); } catch (Exception $e) {}
     try { $db->exec("ALTER TABLE episodes ADD COLUMN date_debut_qual TEXT DEFAULT 'exacte'"); } catch (Exception $e) {}
@@ -223,6 +252,13 @@ function ensureEpisodesSchema(PDO $db): void {
     try { $db->exec("ALTER TABLE episode_stats ADD COLUMN nb_scenes INTEGER DEFAULT NULL"); } catch (Exception $e) {}
 }
 
+// Un script ou un brouillon : de quoi mériter une copie avant de supprimer
+function aDesScripts(PDO $db, string $colonne, ?int $id): bool {
+    $st = $db->prepare("SELECT 1 FROM episodes e WHERE e.$colonne = ? AND (COALESCE(TRIM(e.texte_episode), '') != '' OR EXISTS (SELECT 1 FROM analyse_notes n WHERE n.cle = 'brouillon:' || e.id AND TRIM(n.valeur) != '')) LIMIT 1");
+    try { $st->execute([(int)$id]); } catch (PDOException $e) { return true; }
+    return (bool)$st->fetchColumn();
+}
+
 function handleEpisodes(PDO $db, string $method, ?int $id, array $body): void {
     switch ($method) {
         case 'GET':
@@ -233,15 +269,23 @@ function handleEpisodes(PDO $db, string $method, ?int $id, array $body): void {
             }
             break;
         case 'POST':
-            $epId = createEpisode($db, $body);
+            $epId = toutOuRien($db, fn() => createEpisode($db, $body));
             echo json_encode(['id' => $epId]);
             break;
         case 'PUT':
-            updateEpisode($db, $id, $body);
+            // Changer l'état depuis la liste ne touche à rien d'autre : la liste affichée peut dater
+            if (array_keys($body) === ['etat_episode']) $db->prepare('UPDATE episodes SET etat_episode = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')->execute([texteCorps($body['etat_episode'] ?? '') ?: null, $id]);
+            else toutOuRien($db, fn() => updateEpisode($db, $id, $body));
             echo json_encode(['ok' => true]);
             break;
         case 'DELETE':
-            $db->prepare('DELETE FROM episodes WHERE id = ?')->execute([$id]);
+            if (aDesScripts($db, 'id', $id)) copieAvantSuppression($db);
+            toutOuRien($db, function () use ($db, $id) {
+                deplacerBornesEtats($db, [(int)$id]);
+                $nes = decorsNesDans($db, [(int)$id]);
+                $db->prepare('DELETE FROM episodes WHERE id = ?')->execute([$id]);
+                foreach ($nes as $lieu) syncPasEncoreAvantPremiereApparition($db, $lieu, null, -1);
+            });
             echo json_encode(['ok' => true]);
             break;
     }
@@ -456,7 +500,7 @@ function syncEpisodeStatsTables(PDO $db, int $episodeId, array $stats): void {
             (int)($row['nb_scenes'] ?? 0),
             (int)($row['nb_repliques'] ?? 0),
             (int)($row['nb_mots'] ?? 0),
-            (int)($row['duree_min'] ?? 0),
+            (float)($row['duree_min'] ?? 0),
             encodeStatsJson($row['personnages'] ?? []),
         ]);
     }
@@ -488,8 +532,8 @@ function syncEpisodeStatsTables(PDO $db, int $episodeId, array $stats): void {
         ]);
 
         sort($persos, SORT_NATURAL | SORT_FLAG_CASE);
-        $maxSize = min(8, count($persos));
-        for ($size = 2; $size <= $maxSize; $size++) {
+        // Les paires seulement : une foule de 30 personnes ferait des millions de groupes, et l'enregistrement échouerait
+        foreach (count($persos) > 1 ? [2] : [] as $size) {
             foreach (combinaisonsValeurs($persos, $size) as $combo) {
                 $key = implode('||', $combo);
                 if (!isset($coPresenceAgg[$size][$key])) {
@@ -546,9 +590,12 @@ function ensureStatsTablesBackfilled(PDO $db): void {
     if ($current->fetchColumn() === '1') return;
 
     $ownTransaction = !$db->inTransaction();
-    if ($ownTransaction) $db->beginTransaction();
+    if ($ownTransaction) debuterEcriture($db);
 
     try {
+        // Plusieurs scripts déposés ensemble dans un projet neuf : un autre a pu le faire pendant l'attente
+        $current->execute();
+        if ($current->fetchColumn() === '1') { if ($ownTransaction) $db->rollBack(); return; }
         $rows = $db->query('SELECT episode_id, stats_json FROM episode_stats WHERE stats_json IS NOT NULL')->fetchAll();
         foreach ($rows as $row) {
             $stats = json_decode($row['stats_json'] ?? '', true);
@@ -621,7 +668,7 @@ function fetchStatsLieuxByEpisode(PDO $db, array $ids = []): array {
             'nb_scenes' => (int)$row['nb_scenes'],
             'nb_repliques' => (int)$row['nb_repliques'],
             'nb_mots' => (int)$row['nb_mots'],
-            'duree_min' => (int)$row['duree_min'],
+            'duree_min' => (float)$row['duree_min'],
             'personnages' => json_decode($row['personnages_json'] ?? '[]', true) ?: [],
         ];
     }
@@ -1039,7 +1086,7 @@ function getEpisodeCompareBundle(PDO $db, int $episodeId): array {
     ];
 }
 
-function getEpisodeTopWords(PDO $db, string $texte): array {
+function getEpisodeTopWords(PDO $db, string $texte, ?int $combien = 80): array {
     if (trim($texte) === '') return [];
 
     $stop = array_flip([
@@ -1111,7 +1158,7 @@ function getEpisodeTopWords(PDO $db, string $texte): array {
     arsort($freq);
 
     $out = [];
-    foreach (array_slice($freq, 0, 80, true) as $mot => $nb) {
+    foreach (array_slice($freq, 0, $combien, true) as $mot => $nb) {
         $out[] = ['mot' => $mot, 'nb' => $nb];
     }
     return $out;
@@ -1172,7 +1219,7 @@ function compareById(array $left, array $right, string $idKey = 'id'): array {
     ];
 }
 
-function compareWords(array $wordsA, array $wordsB): array {
+function compareWords(array $wordsA, array $wordsB, array $tousA = [], array $tousB = []): array {
     $a = [];
     $b = [];
     foreach ($wordsA as $row) $a[$row['mot']] = (int)$row['nb'];
@@ -1184,10 +1231,12 @@ function compareWords(array $wordsA, array $wordsB): array {
     }
     usort($shared, fn($x, $y) => $y['total'] <=> $x['total']);
 
+    // Les listes ne gardent que les mots les plus fréquents : un mot plus rare de l'autre côté n'y est pas « absent »
+    $absents = fn(array $x, array $y, array $tous) => array_diff_key($x, $y, array_flip($tous));
     return [
         'shared' => array_slice($shared, 0, 30),
-        'only_a' => array_slice(array_values(array_map(fn($mot, $nb) => ['mot' => $mot, 'nb' => $nb], array_keys(array_diff_key($a, $b)), array_values(array_diff_key($a, $b)))), 0, 20),
-        'only_b' => array_slice(array_values(array_map(fn($mot, $nb) => ['mot' => $mot, 'nb' => $nb], array_keys(array_diff_key($b, $a)), array_values(array_diff_key($b, $a)))), 0, 20),
+        'only_a' => array_slice(array_map(fn($mot, $nb) => ['mot' => $mot, 'nb' => $nb], array_keys($x = $absents($a, $b, $tousB)), array_values($x)), 0, 20),
+        'only_b' => array_slice(array_map(fn($mot, $nb) => ['mot' => $mot, 'nb' => $nb], array_keys($x = $absents($b, $a, $tousA)), array_values($x)), 0, 20),
     ];
 }
 
@@ -1212,6 +1261,7 @@ function compareStructure(array $a, array $b): array {
         $vb = $eb[$key] ?? null;
         $rows[] = [
             'label' => $field['label'],
+            'cle' => $key,
             'a' => $va,
             'b' => $vb,
             'same' => $va !== null && $va !== '' && (string)$va === (string)$vb,
@@ -1286,7 +1336,7 @@ function handleComparateur(PDO $db, string $method, array $body): void {
     $idB = (int)($body['episode_b_id'] ?? 0);
     if (!$idA || !$idB || $idA === $idB) {
         http_response_code(400);
-        echo json_encode(['error' => 'Sélectionnez deux épisodes différents']);
+        echo json_encode(['error' => 'Choisis deux épisodes différents']);
         return;
     }
 
@@ -1306,7 +1356,8 @@ function handleComparateur(PDO $db, string $method, array $body): void {
     $personnages = compareById($a['personnages'], $b['personnages']);
     $lieux = compareById($a['lieux'], $b['lieux']);
     $themes = compareById($a['themes'], $b['themes']);
-    $mots = compareWords($a['mots'], $b['mots']);
+    $tous = fn(array $x) => array_column(getEpisodeTopWords($db, (string)($x['episode']['texte_episode'] ?? ''), null), 'mot');
+    $mots = compareWords($a['mots'], $b['mots'], $tous($a), $tous($b));
     $scenes = compareScenes($a, $b);
 
     $score = min(100,
@@ -1426,6 +1477,9 @@ function getEpisodeDetail(PDO $db, int $id): array {
 
 function createEpisode(PDO $db, array $body): int {
     $chron = normalizeEpisodeChronology($body);
+    $la = $db->prepare("SELECT 1 FROM episodes WHERE saison_id = ? AND numero_episode = ? AND COALESCE(titre, '') = ?");
+    $la->execute([(int)exigerTexte($body, 'saison_id'), (int)exigerTexte($body, 'numero_episode'), texteCorps($body['titre'] ?? '')]);
+    if ($la->fetchColumn()) throw new RequeteInvalide('Cet épisode existe déjà : même saison, même numéro, même titre.');
 
     $st = $db->prepare("
         INSERT INTO episodes (saison_id, numero_episode, titre, titre_fr, date_diege, code, jet, avancement, nb_pages,
@@ -1438,11 +1492,11 @@ function createEpisode(PDO $db, array $body): int {
         (int)exigerTexte($body, 'saison_id'), (int)exigerTexte($body, 'numero_episode'), $body['titre'] ?? null,
         $body['titre_fr'] ?? null,
         $chron['date_diege'], $body['code'] ?? null, $body['jet'] ?? '1er jet',
-        $body['avancement'] ?? 0, $body['nb_pages'] ?? 0,
+        nombreEntre($body['avancement'] ?? 0, 0, 100), nombreEntre($body['nb_pages'] ?? 0, 0, 100000),
         $body['intrigue_a'] ?? null, $body['intrigue_b'] ?? null, $body['intrigue_c'] ?? null,
         $body['resume'] ?? null,
         $body['faux_site_web'] ?? null, $body['commentaires'] ?? null,
-        $body['lieux_autres'] ?? null,
+        lieuxAutresEnTexte($body['lieux_autres'] ?? null),
         $body['etat_episode'] ?? null,
         $body['date_debut_ecriture'] ?? null, $body['date_debut_qual'] ?? 'exacte',
         $body['date_fin_ecriture'] ?? null,   $body['date_fin_qual'] ?? 'exacte',
@@ -1454,8 +1508,15 @@ function createEpisode(PDO $db, array $body): int {
     return $epId;
 }
 
+// La fiche lue donne une liste, le formulaire un texte : les deux s'enregistrent pareil
+function lieuxAutresEnTexte($v): ?string {
+    if (is_array($v)) $v = implode(', ', array_filter(array_map(fn($x) => trim((string)(is_array($x) ? ($x['description'] ?? '') : $x)), $v)));
+    return $v === null ? null : (string)$v;
+}
+
 function updateEpisode(PDO $db, int $id, array $body): void {
     $chron = normalizeEpisodeChronology($body);
+    $place = getEpisodeOrder($db, $id);
 
     $st = $db->prepare("
         UPDATE episodes SET saison_id=?, numero_episode=?, titre=?, titre_fr=?, date_diege=?, code=?, jet=?,
@@ -1470,11 +1531,11 @@ function updateEpisode(PDO $db, int $id, array $body): void {
         (int)exigerTexte($body, 'saison_id'), (int)exigerTexte($body, 'numero_episode'), $body['titre'] ?? null,
         $body['titre_fr'] ?? null,
         $chron['date_diege'], $body['code'] ?? null, $body['jet'] ?? '1er jet',
-        $body['avancement'] ?? 0, $body['nb_pages'] ?? 0,
+        nombreEntre($body['avancement'] ?? 0, 0, 100), nombreEntre($body['nb_pages'] ?? 0, 0, 100000),
         $body['intrigue_a'] ?? null, $body['intrigue_b'] ?? null, $body['intrigue_c'] ?? null,
         $body['resume'] ?? null,
         $body['faux_site_web'] ?? null, $body['commentaires'] ?? null,
-        $body['lieux_autres'] ?? null,
+        lieuxAutresEnTexte($body['lieux_autres'] ?? null),
         $body['etat_episode'] ?? null,
         $body['date_debut_ecriture'] ?? null, $body['date_debut_qual'] ?? 'exacte',
         $body['date_fin_ecriture'] ?? null,   $body['date_fin_qual'] ?? 'exacte',
@@ -1483,6 +1544,7 @@ function updateEpisode(PDO $db, int $id, array $body): void {
         $id
     ]);
     saveEpisodeRelations($db, $id, $body);
+    if ($place && $place != getEpisodeOrder($db, $id)) revoirPasEncore($db, $id);
 }
 
 // Intrigues au-delà de A, B et C. Absentes du corps : celles déjà enregistrées ne bougent pas.
@@ -1510,12 +1572,25 @@ function fetchIntriguesSup(PDO $db): array {
 
 function saveEpisodeRelations(PDO $db, int $epId, array $body): void {
     if (isset($body['intrigues_sup']) && is_array($body['intrigues_sup'])) saveEpisodeIntrigues($db, $epId, $body['intrigues_sup']);
+    if (array_key_exists('source', $body)) $db->prepare('UPDATE episodes SET source = ? WHERE id = ?')->execute([texteCorps($body['source'] ?? '') ?: null, $epId]);
 
-    // Personnages
-    $db->prepare('DELETE FROM episode_personnages WHERE episode_id = ?')->execute([$epId]);
+    // Une fiche restée ouverte peut citer un personnage, un décor ou un thème supprimé depuis : on le laisse de côté, le reste est gardé
+    $existe = function (string $table, $id) use ($db): bool {
+        $st = $db->prepare("SELECT 1 FROM $table WHERE id = ?");
+        $st->execute([(int)$id]);
+        return (bool)$st->fetchColumn();
+    };
+
+    // Un personnage, un décor ou un thème que la fiche ne cite pas ne bouge pas : elle a pu s'ouvrir avant qu'il existe.
+    // Pour les répliques comptées dans le script, celles de la fiche passent seulement si elle en donne
+    $st = $db->prepare('SELECT personnage_id, nb_repliques FROM episode_personnages WHERE episode_id = ?');
+    $st->execute([$epId]);
+    $repliques = array_column($st->fetchAll(), 'nb_repliques', 'personnage_id');
     foreach ($body['personnages'] ?? [] as $p) {
+        $db->prepare('DELETE FROM episode_personnages WHERE episode_id = ? AND personnage_id = ?')->execute([$epId, (int)($p['personnage_id'] ?? 0)]);
+        if (!$existe('personnages', $p['personnage_id'] ?? 0)) continue;
         $db->prepare('INSERT INTO episode_personnages (episode_id, personnage_id, present, nb_repliques) VALUES (?,?,?,?)')
-           ->execute([$epId, $p['personnage_id'], $p['present'] ?? 0, $p['nb_repliques'] ?? 0]);
+           ->execute([$epId, $p['personnage_id'], $p['present'] ?? 0, $p['nb_repliques'] ?? $repliques[(int)$p['personnage_id']] ?? 0]);
     }
 
     // Extras
@@ -1528,16 +1603,17 @@ function saveEpisodeRelations(PDO $db, int $epId, array $body): void {
     }
 
     // Lieux
-    $db->prepare('DELETE FROM episode_lieux WHERE episode_id = ?')->execute([$epId]);
     foreach ($body['lieux'] ?? [] as $l) {
+        $db->prepare('DELETE FROM episode_lieux WHERE episode_id = ? AND lieu_id = ?')->execute([$epId, (int)($l['lieu_id'] ?? 0)]);
+        if (!$existe('lieux', $l['lieu_id'] ?? 0)) continue;
         $db->prepare('INSERT INTO episode_lieux (episode_id, lieu_id, statut) VALUES (?,?,?)')
            ->execute([$epId, $l['lieu_id'], $l['statut'] ?? 'absent']);
     }
 
-    // Thèmes
-    $db->prepare('DELETE FROM episode_themes WHERE episode_id = ?')->execute([$epId]);
+    // Thèmes : une intensité vide retire le thème
     foreach ($body['themes'] ?? [] as $t) {
-        if (!empty($t['intensite'])) {
+        $db->prepare('DELETE FROM episode_themes WHERE episode_id = ? AND theme_id = ?')->execute([$epId, (int)($t['theme_id'] ?? 0)]);
+        if (!empty($t['intensite']) && $existe('themes', $t['theme_id'] ?? 0)) {
             $db->prepare('INSERT INTO episode_themes (episode_id, theme_id, intensite) VALUES (?,?,?)')
                ->execute([$epId, $t['theme_id'], $t['intensite']]);
         }
@@ -1564,7 +1640,7 @@ function saveEpisodeRelations(PDO $db, int $epId, array $body): void {
     $db->prepare('DELETE FROM episode_liens WHERE episode_id = ?')->execute([$epId]);
     foreach ($body['liens'] ?? [] as $lien) {
         $episodeLieId = (int)($lien['episode_lie_id'] ?? 0);
-        if ($episodeLieId <= 0 || $episodeLieId === $epId) continue;
+        if ($episodeLieId <= 0 || $episodeLieId === $epId || !$existe('episodes', $episodeLieId)) continue;
         $db->prepare('INSERT INTO episode_liens (episode_id, episode_lie_id, type_lien) VALUES (?,?,?)')
            ->execute([$epId, $episodeLieId, $lien['type_lien'] ?? 'flashback']);
     }
@@ -1573,7 +1649,7 @@ function saveEpisodeRelations(PDO $db, int $epId, array $body): void {
     $db->prepare('DELETE FROM episode_mentions WHERE episode_id = ?')->execute([$epId]);
     foreach ($body['mentions'] ?? [] as $mention) {
         $episodeMentionneId = (int)($mention['episode_mentionne_id'] ?? 0);
-        if ($episodeMentionneId <= 0 || $episodeMentionneId === $epId) continue;
+        if ($episodeMentionneId <= 0 || $episodeMentionneId === $epId || !$existe('episodes', $episodeMentionneId)) continue;
         $db->prepare('INSERT INTO episode_mentions (episode_id, episode_mentionne_id, niveau) VALUES (?,?,?)')
            ->execute([$epId, $episodeMentionneId, $mention['niveau'] ?? 'mineure']);
     }
@@ -1794,7 +1870,8 @@ function updateFriseEpisode(PDO $db, int $id, array $body): void {
     ");
     $stmt->execute([$dateDiege, $moment, $estFlashback, $dateFlashback, $id]);
 
-    $stmt = $db->prepare('SELECT id FROM episode_plages WHERE episode_id = ? ORDER BY id LIMIT 1');
+    // Le jour principal, même s'il n'est pas noté en premier : un jour secondaire ne prend pas sa place
+    $stmt = $db->prepare("SELECT id FROM episode_plages WHERE episode_id = ? ORDER BY (COALESCE(importance, 'principal') = 'principal') DESC, id LIMIT 1");
     $stmt->execute([$id]);
     $plageId = $stmt->fetchColumn();
 
@@ -1860,6 +1937,36 @@ function personnageLabel(array $p): string {
     return trim(($p['prenom'] ?? '') . ' ' . ($p['nom'] ?? '')) ?: ($p['nom_affichage'] ?? ('Personnage #' . ($p['id'] ?? '?')));
 }
 
+// À appeler avant toute lecture de script : les règles de Config → Noms détectés, et les noms des fiches
+function contexteNoms(PDO $db): void {
+    reglesNoms($db);
+    nomsDesFiches($db);
+}
+
+// Les noms des fiches tels qu'on les compare. Chargés par contexteNoms(), comme les règles
+function nomsDesFiches(?PDO $db = null): array {
+    static $noms = [];
+    if ($db) $noms = nomsDeCesFiches($db->query('SELECT prenom, nom, nom_affichage FROM personnages')->fetchAll());
+    return $noms;
+}
+
+function nomsDeCesFiches(array $personnages): array {
+    $noms = [];
+    foreach ($personnages as $p) {
+        // Une abréviation d'une lettre ne suffit pas : « M », « U », « R », « S » épelés l'un sous l'autre ne sont pas des personnages
+        foreach ([$p['prenom'], mb_strlen(trim((string)$p['nom_affichage'])) > 1 ? $p['nom_affichage'] : '', trim($p['prenom'] . ' ' . $p['nom'])] as $x) if (($n = normaliserNomPersoPourMatch((string)$x)) !== '') $noms[$n] = $x;
+    }
+    return $noms;
+}
+
+// « PAUL ET LÉA », « PAUL / LÉA » : une réplique dite à plusieurs, si chacun a sa fiche. Sinon, une liste vide
+function nomsReunis(string $nom): array {
+    $parts = array_map('trim', preg_split('/\s+(?:ET|&)\s+|\s*\/\s*/iu', $nom) ?: []);
+    if (count($parts) < 2) return [];
+    foreach ($parts as $p) if (!isset(nomsDesFiches()[normaliserNomPersoPourMatch($p)])) return [];
+    return $parts;
+}
+
 // Correspondance exacte ou par alias : les noms ambigus passent par Config → Noms détectés
 function matcherPersonnageDepuisNom(string $nom, array $personnages): ?array {
     $nomN = normaliserNomPersoPourMatch($nom);
@@ -1872,35 +1979,119 @@ function matcherPersonnageDepuisNom(string $nom, array $personnages): ?array {
         }
     }
 
-    foreach ($personnages as $p) {
-        $prenomN = normaliserNomPersoPourMatch($p['prenom'] ?? '');
-        $nomFamN = normaliserNomPersoPourMatch($p['nom'] ?? '');
-        $affichageN = normaliserNomPersoPourMatch($p['nom_affichage'] ?? '');
-        $prenomNomN = trim($prenomN . ' ' . $nomFamN);
-
-        if ($prenomN && $prenomN === $nomN) return $p;
-        if ($nomFamN && $nomFamN === $nomN) return $p;
-        if ($affichageN && $affichageN === $nomN) return $p;
-        if ($prenomNomN && $prenomNomN === $nomN) return $p;
+    // Rangées par nom une fois pour toutes : la même liste sert à relire des centaines d'épisodes
+    static $liste = null;
+    static $index = [];
+    if ($liste !== $personnages) {
+        $liste = $personnages;
+        $index = $familles = [];
+        foreach ($personnages as $k => $p) {
+            $prenomN = normaliserNomPersoPourMatch($p['prenom'] ?? '');
+            $nomFamN = normaliserNomPersoPourMatch($p['nom'] ?? '');
+            foreach ([$prenomN, normaliserNomPersoPourMatch($p['nom_affichage'] ?? ''), trim($prenomN . ' ' . $nomFamN)] as $n) if ($n !== '') $index[$n] ??= $k;
+            if ($nomFamN !== '') $familles[$nomFamN] ??= $k;
+        }
+        // « CLÉMENT » : le personnage qui se prénomme Clément d'abord, puis celui dont c'est le nom de famille
+        $index += $familles;
     }
-    return null;
+    return isset($index[$nomN]) ? $personnages[$index[$nomN]] : null;
 }
 
-// Reporte les répliques détectées sur episode_personnages
-function syncPresencePersonnages(PDO $db, int $epId, array $stats): void {
+// Un nom seul sur sa ligne : « PAUL », « M. DUPONT (OFF) », et « PAUL / LÉA » si les deux ont leur fiche
+function nomEnTeteDeReplique(string $ligne): ?string {
+    if (ancienneLecture()) return preg_match('/^([' . ANCIEN_NOM . '][' . ANCIEN_NOM . '\s\'\-\d]{0,35})(\s*\(.*\))?$/u', $ligne, $m) ? trim($m[1]) : null;
+    if (str_starts_with($ligne, NOM_LU)) return trim(substr($ligne, strlen(NOM_LU)));
+    // En Fountain, « PAUL ^ » parle en même temps que le précédent, et « @McDonald » est un nom malgré ses minuscules
+    $ligne = (string)preg_replace('/\s*\^$/u', '', $ligne);
+    if (preg_match('/^@(\p{Lu}[^()]{0,35}?)(\s*\(.*\))?$/u', $ligne, $m)) return trim($m[1]);
+    if (preg_match('/^(' . NOM_CAPITALES . ')(\s*\(.*\))?$/u', $ligne, $m)) return trim($m[1]);
+    if (!preg_match('/^(\p{Lu}[^()a-z]*[\/&][^()a-z]*?)\s*(?:\(.*\))?$/u', $ligne, $m)) return null;
+    return nomsReunis($m[1]) ? trim($m[1]) : null;
+}
+
+// « PAUL : Bonjour. », « GARDE 1 (off) : Bonjour. » : [le nom, sa réplique]. « Je précise : … » est une phrase, « DÉPART 12:30 » une heure
+function repliqueEnLigne(string $ligne): ?array {
+    $motif = ancienneLecture() ? '/^([' . ANCIEN_NOM . '][A-Za-zÀ-ÿ\s\-\']{0,25})\s*:\s*(.+)/u' : '/^(' . NOM_EN_LIGNE . ')\s*(?:\([^()]{1,60}\)\s*)?(?!(?<=\d):\d):\s*(.+)/u';
+    return preg_match($motif, $ligne, $m) && estNomEnLigne(trim($m[1])) ? [trim($m[1]), trim($m[2])] : null;
+}
+
+// Le nom affiché dans les graphiques, par identifiant : le prénom, avec le nom de famille si deux personnages ont le même prénom
+function nomsCourts(array $personnages): array {
+    $cle = fn($p) => normaliserNomPersoPourMatch((string)$p['prenom']);
+    $memes = array_count_values(array_map($cle, $personnages));
+    $courts = [];
+    foreach ($personnages as $p) {
+        $prenom = trim((string)$p['prenom']);
+        $courts[(int)$p['id']] = $prenom === '' || $memes[$cle($p)] > 1 ? personnageLabel($p) : $prenom;
+    }
+    return $courts;
+}
+
+/**
+ * Une fiche renommée, ou un second « Paul » qui fait passer le premier à « Paul Morel » :
+ * ses états, ce qu'il sait des secrets et ses notes d'arc suivent le nouveau nom.
+ */
+function suivreNoms(PDO $db, array $avant): void {
+    $avant = nomsCourts($avant);
+    $apres = nomsCourts($db->query('SELECT id, prenom, nom, nom_affichage FROM personnages')->fetchAll());
+    $change = [];
+    // Une fiche toute neuve peut prendre le nom (« Paul », à côté de Paul Martin) : les notes restent à celui qui les avait
+    foreach ($apres as $id => $n) if (isset($avant[$id]) && $avant[$id] !== $n && !in_array($avant[$id], array_intersect_key($apres, $avant), true)) $change[$avant[$id]] ??= $n;
+    if (!$change) return;
+    // Une fiche supprimée laisse son nom à un autre : ses notes ne deviennent pas les siennes
+    foreach (array_diff_key($avant, $apres) as $n) if (in_array($n, $change, true) && !in_array($n, array_intersect_key($avant, $apres), true)) $change = [$n => "$n (fiche supprimée)"] + $change;
+    $neuf = fn($n) => is_string($n) ? $change[$n] ?? $n : $n;
+    $etats = lireNoteJson($db, 'etats');
+    if (is_array($etats['etats'] ?? null)) {
+        foreach ($etats['etats'] as &$e) if (is_array($e)) foreach (['nom', 'avec'] as $c) if (isset($e[$c])) $e[$c] = $neuf($e[$c]);
+        unset($e);
+        ecrireNoteJson($db, 'etats', $etats);
+    }
+    $secrets = lireNoteJson($db, 'secrets');
+    if (is_array($secrets['secrets'] ?? null)) {
+        foreach ($secrets['secrets'] as &$s) {
+            if (!is_array($s) || !is_array($s['savent'] ?? null)) continue;
+            $savent = [];
+            foreach ($s['savent'] as $n => $q) $savent[$neuf((string)$n)] ??= $q;
+            $s['savent'] = (object)$savent;
+        }
+        unset($s);
+        ecrireNoteJson($db, 'secrets', $secrets);
+    }
+    $casting = lireNoteJson($db, 'casting');
+    if (is_array($casting) && array_intersect_key($casting, $change)) {
+        $x = [];
+        foreach ($casting as $n => $c) $x[$neuf((string)$n)] ??= $c;
+        ecrireNoteJson($db, 'casting', $x);
+    }
+    foreach ($change as $de => $vers) foreach (['arc:', 'sb-couleurs:'] as $cle) $db->prepare('UPDATE OR IGNORE analyse_notes SET cle = ? WHERE cle = ?')->execute([$cle . $vers, $cle . $de]);
+}
+
+// Reporte les répliques détectées sur episode_personnages. $relu : ce que la lecture d'avant avait compté, quand le texte est le même
+function syncPresencePersonnages(PDO $db, int $epId, array $stats, ?array $relu = null): void {
     $personnages = $db->query('SELECT * FROM personnages')->fetchAll();
     // Plusieurs graphies d'un même personnage peuvent coexister dans un épisode
-    $repliquesParId = [];
-    foreach ($stats['repliques_par_perso'] as $nom => $data) {
-        $matched = matcherPersonnageDepuisNom((string)$nom, $personnages);
-        if ($matched) {
-            $pid = (int)$matched['id'];
-            $repliquesParId[$pid] = ($repliquesParId[$pid] ?? 0) + (int)$data['nb_repliques'];
+    $parFiche = function (array $noms) use ($personnages): array {
+        [$parId, $sansFiche] = [[], 0];
+        foreach ($noms as $nom => $data) {
+            $nb = (int)($data['nb_repliques'] ?? 0);
+            if ($p = matcherPersonnageDepuisNom((string)$nom, $personnages)) $parId[(int)$p['id']] = ($parId[(int)$p['id']] ?? 0) + $nb;
+            else $sansFiche += $nb;
         }
-    }
+        return [$parId, $sansFiche];
+    };
+    [$repliquesParId] = $parFiche($stats['repliques_par_perso']);
 
     // Le script fait foi : qui n'y parle plus perd ses répliques. Une présence notée à la main, sans réplique, reste.
-    if ($repliquesParId) $db->prepare('UPDATE episode_personnages SET present = 0, nb_repliques = 0 WHERE episode_id = ? AND nb_repliques > 0')->execute([$epId]);
+    // Le même texte relu ne retire rien à une fiche renommée, que le script appelle encore par son ancien nom.
+    [$luAvant, $sansFiche] = $parFiche($relu ?? []);
+    $la = $db->prepare('SELECT personnage_id, nb_repliques FROM episode_personnages WHERE episode_id = ? AND nb_repliques > 0');
+    $la->execute([$epId]);
+    $vider = $db->prepare('UPDATE episode_personnages SET present = 0, nb_repliques = 0 WHERE episode_id = ? AND personnage_id = ?');
+    foreach ($la->fetchAll() as $r) {
+        if ($relu !== null && !isset($luAvant[(int)$r['personnage_id']]) && (int)$r['nb_repliques'] <= $sansFiche) continue;
+        $vider->execute([$epId, $r['personnage_id']]);
+    }
 
     $sync = $db->prepare('
         INSERT INTO episode_personnages (episode_id, personnage_id, present, nb_repliques) VALUES (?, ?, 1, ?)
@@ -2089,7 +2280,7 @@ function handlePersonnages(PDO $db, string $method, ?int $id, array $body): void
                     $durStmt = $db->prepare("
                         SELECT COALESCE(SUM(
                             CASE WHEN es.nb_repliques_total > 0
-                                THEN es.duree_estimee_min * ep.nb_repliques / es.nb_repliques_total
+                                THEN es.duree_estimee_min * 1.0 * ep.nb_repliques / es.nb_repliques_total
                                 ELSE 0
                             END
                         ), 0)
@@ -2115,17 +2306,26 @@ function handlePersonnages(PDO $db, string $method, ?int $id, array $body): void
             }
             break;
         case 'POST':
+            $avant = $db->query('SELECT id, prenom, nom, nom_affichage FROM personnages')->fetchAll();
+            $lues = presencesLues($db);
             $st = $db->prepare("INSERT INTO personnages (prenom, nom, couleur_identite, est_principal, sexe, age, date_naissance, profession, caracteristiques, nom_affichage) VALUES (?,?,?,?,?,?,?,?,?,?)");
             $st->execute([exigerTexte($body, 'prenom'), $body['nom'] ?? null, $body['couleur_identite'] ?? '#888', $body['est_principal'] ?? 0, $body['sexe'] ?? null, $body['age'] ?? null, $body['date_naissance'] ?? null, $body['profession'] ?? null, $body['caracteristiques'] ?? null, $body['nom_affichage'] ?? null]);
-            echo json_encode(['id' => $db->lastInsertId()]);
+            $nouveau = $db->lastInsertId();
+            suivreFiches($db, $avant, $lues);
+            echo json_encode(['id' => $nouveau]);
             break;
         case 'PUT':
+            $avant = $db->query('SELECT id, prenom, nom, nom_affichage FROM personnages')->fetchAll();
             $st = $db->prepare("UPDATE personnages SET prenom=?, nom=?, couleur_identite=?, est_principal=?, sexe=?, age=?, date_naissance=?, profession=?, caracteristiques=?, nom_affichage=? WHERE id=?");
             $st->execute([exigerTexte($body, 'prenom'), $body['nom'] ?? null, $body['couleur_identite'] ?? '#888', $body['est_principal'] ?? 0, $body['sexe'] ?? null, $body['age'] ?? null, $body['date_naissance'] ?? null, $body['profession'] ?? null, $body['caracteristiques'] ?? null, $body['nom_affichage'] ?? null, $id]);
+            suivreFiches($db, $avant);
             echo json_encode(['ok' => true]);
             break;
         case 'DELETE':
+            $avant = $db->query('SELECT id, prenom, nom, nom_affichage FROM personnages')->fetchAll();
+            $lues = presencesLues($db);
             $db->prepare('DELETE FROM personnages WHERE id = ?')->execute([$id]);
+            suivreFiches($db, $avant, $lues);
             echo json_encode(['ok' => true]);
             break;
     }
@@ -2142,9 +2342,9 @@ function handlePersonnageMoments(PDO $db, string $method, ?int $id, array $body)
             $st->execute([
                 (int)($body['personnage_id'] ?? 0),
                 !empty($body['episode_id']) ? (int)$body['episode_id'] : null,
-                trim($body['titre'] ?? ''),
-                trim($body['type_moment'] ?? 'Décision'),
-                trim($body['description'] ?? ''),
+                trim(texteCorps($body['titre'] ?? '')),
+                trim(texteCorps($body['type_moment'] ?? 'Décision')),
+                trim(texteCorps($body['description'] ?? '')),
             ]);
             echo json_encode(['id' => $db->lastInsertId()]);
             break;
@@ -2156,9 +2356,9 @@ function handlePersonnageMoments(PDO $db, string $method, ?int $id, array $body)
             ");
             $st->execute([
                 !empty($body['episode_id']) ? (int)$body['episode_id'] : null,
-                trim($body['titre'] ?? ''),
-                trim($body['type_moment'] ?? 'Décision'),
-                trim($body['description'] ?? ''),
+                trim(texteCorps($body['titre'] ?? '')),
+                trim(texteCorps($body['type_moment'] ?? 'Décision')),
+                trim(texteCorps($body['description'] ?? '')),
                 $id,
             ]);
             echo json_encode(['ok' => true]);
@@ -2183,8 +2383,8 @@ function handlePersonnageSignatures(PDO $db, string $method, ?int $id, array $bo
             $st->execute([
                 (int)($body['personnage_id'] ?? 0),
                 !empty($body['episode_id']) ? (int)$body['episode_id'] : null,
-                trim($body['expression'] ?? ''),
-                trim($body['note'] ?? ''),
+                trim(texteCorps($body['expression'] ?? '')),
+                trim(texteCorps($body['note'] ?? '')),
             ]);
             echo json_encode(['id' => $db->lastInsertId()]);
             break;
@@ -2196,8 +2396,8 @@ function handlePersonnageSignatures(PDO $db, string $method, ?int $id, array $bo
             ");
             $st->execute([
                 !empty($body['episode_id']) ? (int)$body['episode_id'] : null,
-                trim($body['expression'] ?? ''),
-                trim($body['note'] ?? ''),
+                trim(texteCorps($body['expression'] ?? '')),
+                trim(texteCorps($body['note'] ?? '')),
                 $id,
             ]);
             echo json_encode(['ok' => true]);
@@ -2232,7 +2432,7 @@ function getPersonnageDetail(PDO $db, int $id): array {
         SELECT e.id, e.titre, e.numero_episode, s.numero as saison_numero, s.couleur as saison_couleur,
                ep.nb_repliques,
                CASE WHEN es.nb_repliques_total > 0
-                    THEN es.duree_estimee_min * ep.nb_repliques / es.nb_repliques_total
+                    THEN es.duree_estimee_min * 1.0 * ep.nb_repliques / es.nb_repliques_total
                     ELSE 0
                END as duree_estimee_min
         FROM episode_personnages ep
@@ -2270,7 +2470,7 @@ function getPersonnageDetail(PDO $db, int $id): array {
     $durStmt = $db->prepare("
         SELECT COALESCE(SUM(
             CASE WHEN es.nb_repliques_total > 0
-                THEN es.duree_estimee_min * ep.nb_repliques / es.nb_repliques_total
+                THEN es.duree_estimee_min * 1.0 * ep.nb_repliques / es.nb_repliques_total
                 ELSE 0
             END
         ), 0)
@@ -2407,8 +2607,39 @@ function episodeOrderBefore(?array $current, ?array $target): bool {
         || ($current['saison'] === $target['saison'] && $current['episode'] < $target['episode']);
 }
 
-function syncPasEncoreAvantPremiereApparition(PDO $db, int $lieuId, ?int $episodeId): void {
-    if (!$episodeId) return;
+// Les décors dont la première apparition est dans l'un de ces épisodes
+function decorsNesDans(PDO $db, array $episodes): array {
+    $la = $db->query('SELECT id, premiere_apparition_episode_id p FROM lieux WHERE premiere_apparition_episode_id IS NOT NULL')->fetchAll();
+    return array_map(fn($l) => (int)$l['id'], array_values(array_filter($la, fn($l) => in_array((int)$l['p'], $episodes, true))));
+}
+
+// Un épisode a changé de numéro ou de saison : les décors qui n'existent « pas encore » suivent
+function revoirPasEncore(PDO $db, int $id): void {
+    foreach (decorsNesDans($db, [$id]) as $lieu) syncPasEncoreAvantPremiereApparition($db, $lieu, $id, -1);
+    $ici = getEpisodeOrder($db, $id);
+    $statut = $db->prepare('SELECT statut FROM episode_lieux WHERE episode_id = ? AND lieu_id = ?');
+    $change = false;
+    foreach ($db->query("SELECT id, premiere_apparition_episode_id p FROM lieux WHERE premiere_apparition_episode_id IS NOT NULL AND premiere_apparition_episode_id <> $id")->fetchAll() as $l) {
+        $statut->execute([$id, $l['id']]);
+        $pasEncore = episodeOrderBefore($ici, getEpisodeOrder($db, (int)$l['p']));
+        if (($statut->fetchColumn() === 'pas encore existant') === $pasEncore) continue;
+        $db->prepare('DELETE FROM episode_lieux WHERE episode_id = ? AND lieu_id = ?')->execute([$id, $l['id']]);
+        if ($pasEncore) $db->prepare("INSERT INTO episode_lieux (episode_id, lieu_id, statut) VALUES (?, ?, 'pas encore existant')")->execute([$id, $l['id']]);
+        $change = true;
+    }
+    if ($change) relireLieux($db, [$id]);
+}
+
+// $ancien : la première apparition d'avant (-1 : l'épisode a été supprimé, ou a changé de numéro)
+function syncPasEncoreAvantPremiereApparition(PDO $db, int $lieuId, ?int $episodeId, ?int $ancien = null): void {
+    // La première apparition a été avancée ou effacée : les épisodes marqués « pas encore existant » à cause d'elle sont rendus
+    if ($ancien && $ancien !== $episodeId) {
+        $rendus = $db->prepare("SELECT episode_id FROM episode_lieux WHERE lieu_id = ? AND statut = 'pas encore existant'");
+        $rendus->execute([$lieuId]);
+        $rendus = $rendus->fetchAll(PDO::FETCH_COLUMN);
+        $db->prepare("DELETE FROM episode_lieux WHERE lieu_id = ? AND statut = 'pas encore existant'")->execute([$lieuId]);
+    }
+    if (!$episodeId) { relireLieux($db, $rendus ?? []); return; }
 
     $target = getEpisodeOrder($db, $episodeId);
     if (!$target) return;
@@ -2430,6 +2661,124 @@ function syncPasEncoreAvantPremiereApparition(PDO $db, int $lieuId, ?int $episod
 
     $db->prepare('DELETE FROM episode_lieux WHERE episode_id = ? AND lieu_id = ?')->execute([$episodeId, $lieuId]);
     $db->prepare('INSERT INTO episode_lieux (episode_id, lieu_id, statut) VALUES (?, ?, ?)')->execute([$episodeId, $lieuId, 'present']);
+    relireLieux($db, $rendus ?? []);
+}
+
+// Qui parle dans quel épisode, d'après les répliques déjà comptées, les fiches et les règles de noms du moment
+function presencesLues(PDO $db): array {
+    contexteNoms($db);
+    $personnages = $db->query('SELECT * FROM personnages')->fetchAll();
+    $lues = [];
+    foreach ($db->query('SELECT episode_id, nom, nb_repliques FROM episode_stat_personnages WHERE nb_repliques > 0')->fetchAll() as $r) {
+        $p = matcherPersonnageDepuisNom((string)$r['nom'], $personnages);
+        if ($p) $lues[(int)$r['episode_id']][(int)$p['id']] = ($lues[(int)$r['episode_id']][(int)$p['id']] ?? 0) + (int)$r['nb_repliques'];
+    }
+    return $lues;
+}
+
+/**
+ * Une fiche créée, renommée ou supprimée, ou une règle de noms : qui parle dans quel épisode se remet à jour tout de suite.
+ * Les présences notées à la main, sans réplique, ne bougent pas. $avant : presencesLues() d'avant le changement. Seul ce qu'elle
+ * donnait se retire : une fiche renommée garde ses épisodes, car le script porte peut-être encore son ancien nom.
+ */
+function relirePresences(PDO $db, array $avant): void {
+    $voulu = presencesLues($db);
+    $ecrire = $db->prepare('INSERT INTO episode_personnages (episode_id, personnage_id, present, nb_repliques) VALUES (?, ?, ?, ?)
+        ON CONFLICT(episode_id, personnage_id) DO UPDATE SET present = excluded.present, nb_repliques = excluded.nb_repliques');
+    // Seuls les épisodes dont le script a été lu : ailleurs, les chiffres sont ceux de l'auteur
+    foreach ($db->query("SELECT ep.episode_id, ep.personnage_id, ep.nb_repliques FROM episode_personnages ep JOIN episode_stats es ON es.episode_id = ep.episode_id JOIN episodes e ON e.id = ep.episode_id
+        WHERE ep.nb_repliques > 0 AND TRIM(COALESCE(e.texte_episode, '')) <> ''")->fetchAll() as $r) {
+        [$ep, $p] = [(int)$r['episode_id'], (int)$r['personnage_id']];
+        $n = $voulu[$ep][$p] ?? 0;
+        if ($n !== (int)$r['nb_repliques'] && ($n > 0 || isset($avant[$ep][$p]))) $ecrire->execute([$ep, $p, $n > 0 ? 1 : 0, $n]);
+        unset($voulu[$ep][$p]);
+    }
+    foreach ($voulu as $ep => $persos) foreach ($persos as $p => $n) $ecrire->execute([$ep, $p, 1, $n]);
+}
+
+/**
+ * Une fiche créée, renommée ou supprimée : ses notes et ses épisodes suivent. $avant : les fiches d'avant ; $lues : presencesLues() d'avant.
+ * « LA MÈRE DE PAUL », « JO », « PAUL ET LÉA » ne se lisent comme des noms que si la fiche existe : les scripts qui les citent sont relus.
+ */
+function suivreFiches(PDO $db, array $avant, array $lues = []): void {
+    suivreNoms($db, $avant);
+    $apres = $db->query('SELECT id, prenom, nom, nom_affichage FROM personnages')->fetchAll();
+    if ($avant !== $apres) relirePresences($db, $lues);
+    $noms = array_diff_key(nomsDeCesFiches($apres), nomsDeCesFiches($avant));
+    // Dans un roman, tout nom connu aide à savoir qui parle, et « dit-il » suit le sexe indiqué sur la fiche
+    if (estRoman()) {
+        $connus = contexteProse()['persos'];
+        $noms = array_keys(array_filter(contexteProse($db)['persos'], fn($p, $n) => ($connus[$n] ?? null) !== $p, ARRAY_FILTER_USE_BOTH));
+    }
+    relireScriptsCitant($db, $noms);
+}
+
+// Relit les scripts qui citent ces noms. Dans un scénario, un nom ordinaire est déjà lu, fiche ou pas : il ne manque que ses répliques
+// dites à plusieurs, sauf si $tous (une règle vient de changer ce qu'on en fait)
+function relireScriptsCitant(PDO $db, array $noms, bool $tous = false): void {
+    // « NARRATEUR », « INCONNU » ne sont écrits nulle part dans un roman : une règle le relit en entier
+    if ($tous && estRoman()) {
+        relireLieux($db, episodesCitant($db, ['/^/']));
+        return;
+    }
+    // Un scénario met ses noms en capitales, ou derrière le « @ » de Fountain ; ailleurs, on les écrit comme on veut
+    $capitales = estScenario();
+    $motifs = [];
+    foreach ($noms as $nom) {
+        $ecrit = trim(typoSimple((string)$nom));
+        if ($ecrit === '') continue;
+        $nom = mb_strtoupper($ecrit, 'UTF-8');
+        foreach (array_filter([$nom, normaliserNomPersoPourMatch($nom), $capitales ? "@$ecrit" : '']) as $n) {
+            $mot = preg_quote((string)$n, '/');
+            $motifs[$n] = ($tous || estRoman() || estFauxPersonnage($nom, false) ? "/(?<!\\p{L})$mot(?!\\p{L})/u" : "/(?<!\\p{L})$mot\\s*(?:ET(?!\\p{L})|[&\\/])|(?:(?<!\\p{L})ET\\s+|[&\\/]\\s*)$mot(?!\\p{L})/u") . ($capitales ? '' : 'i');
+        }
+    }
+    relireLieux($db, episodesCitant($db, $motifs, $capitales));
+}
+
+// Les épisodes dont le texte répond à l'un de ces motifs. $exacts : la clé du motif s'y trouve telle quelle, ce qui se cherche bien plus vite
+function episodesCitant(PDO $db, array $motifs, bool $exacts = false): array {
+    $ids = [];
+    if ($motifs) foreach ($db->query("SELECT id, texte_episode FROM episodes WHERE TRIM(COALESCE(texte_episode, '')) <> ''") as $e) {
+        $texte = typoSimple($e['texte_episode']);
+        foreach ($motifs as $n => $m) if ((!$exacts || str_contains($texte, (string)$n)) && preg_match($m, $texte)) { $ids[] = (int)$e['id']; break; }
+    }
+    return $ids;
+}
+
+// Un décor créé ou renommé : les épisodes qui ont une scène à ce nom sont relus (ceux de l'ancien nom lui restent)
+function relireDecor(PDO $db, array $lieu): void {
+    $ids = [];
+    $reconnu = [];
+    foreach ($db->query("SELECT DISTINCT episode_id, lieu_raw FROM episode_stat_scenes WHERE COALESCE(lieu_raw, '') <> ''")->fetchAll() as $r) {
+        if ($reconnu[$r['lieu_raw']] ??= (bool)matcherSceneDecors((string)$r['lieu_raw'], [$lieu])) $ids[(int)$r['episode_id']] = true;
+    }
+    // Un roman ou une BD n'a pas d'en-têtes : une scène a pour décor le premier décor connu que son texte cite
+    if (estRoman() || estBD()) {
+        contexteProse($db);
+        if (($cite = lieuProse((string)$lieu['nom'])) !== '') $ids += array_flip(episodesCitant($db, [regexNoms([$cite => true])]));
+    }
+    relireLieux($db, array_keys($ids));
+}
+
+// Un épisode qui n'a plus de script : ni chiffres, ni personnages, ni décors lus dans l'ancien
+function viderPresences(PDO $db, int $id): void {
+    $rien = ['repliques_par_perso' => [], 'scenes' => []];
+    syncPresencePersonnages($db, $id, $rien);
+    enrichirStatsLieuxEpisode($db, $id, $rien);
+    $db->prepare('DELETE FROM episode_stats WHERE episode_id = ?')->execute([$id]);
+    syncEpisodeStatsTables($db, $id, []);
+}
+
+// Relit les décors de ces épisodes dans leur script
+function relireLieux(PDO $db, array $ids): void {
+    if (!$ids) return;
+    if (estRoman() || estBD()) contexteProse($db);
+    $st = $db->prepare("SELECT texte_episode FROM episodes WHERE id = ? AND TRIM(COALESCE(texte_episode, '')) <> ''");
+    foreach ($ids as $id) {
+        $st->execute([$id]);
+        if (($texte = $st->fetchColumn()) !== false) garderScriptEpisode($db, (int)$id, (string)$texte, analyserTexte((string)$texte));
+    }
 }
 
 function getLieuListStats(PDO $db): array {
@@ -2492,6 +2841,12 @@ function getLieuListStats(PDO $db): array {
 function handleLieux(PDO $db, string $method, ?int $id, array $body): void {
     switch ($method) {
         case 'GET':
+            if ($id) {
+                $st = $db->prepare('SELECT * FROM lieux WHERE id = ?');
+                $st->execute([$id]);
+                echo json_encode($st->fetch());
+                break;
+            }
             $lieux = $db->query('SELECT * FROM lieux ORDER BY est_principal DESC, nom')->fetchAll();
             $statsByLieu = getLieuListStats($db);
             foreach ($lieux as &$l) {
@@ -2510,17 +2865,31 @@ function handleLieux(PDO $db, string $method, ?int $id, array $body): void {
             $st->execute([exigerTexte($body, 'nom'), $body['description'] ?? null, isset($body['est_principal']) ? (int)$body['est_principal'] : 0, $body['nom_affichage'] ?? null, $premiereApparitionId]);
             $newId = (int)$db->lastInsertId();
             syncPasEncoreAvantPremiereApparition($db, $newId, $premiereApparitionId);
+            relireDecor($db, ['id' => $newId, 'nom' => $body['nom'], 'nom_affichage' => $body['nom_affichage'] ?? null]);
             echo json_encode(['id' => $newId]);
             break;
         case 'PUT':
+            $st = $db->prepare('SELECT nom, description, est_principal, nom_affichage, premiere_apparition_episode_id FROM lieux WHERE id = ?');
+            $st->execute([$id]);
+            $lieuAvant = $st->fetch() ?: ['nom' => '', 'description' => null, 'est_principal' => 0, 'nom_affichage' => null, 'premiere_apparition_episode_id' => null];
+            // Ce que la demande ne cite pas ne bouge pas : cocher « principal » ne ramène pas la description d'avant
+            $body = array_merge($lieuAvant, array_intersect_key($body, $lieuAvant));
             $premiereApparitionId = !empty($body['premiere_apparition_episode_id']) ? (int)$body['premiere_apparition_episode_id'] : null;
+            $ancien = (int)$lieuAvant['premiere_apparition_episode_id'] ?: null;
             $st = $db->prepare('UPDATE lieux SET nom=?, description=?, est_principal=?, nom_affichage=?, premiere_apparition_episode_id=? WHERE id=?');
             $st->execute([exigerTexte($body, 'nom'), $body['description'] ?? null, isset($body['est_principal']) ? (int)$body['est_principal'] : 0, $body['nom_affichage'] ?? null, $premiereApparitionId, $id]);
-            syncPasEncoreAvantPremiereApparition($db, (int)$id, $premiereApparitionId);
+            syncPasEncoreAvantPremiereApparition($db, (int)$id, $premiereApparitionId, $ancien);
+            $lieuApres = ['id' => $id, 'nom' => $body['nom'], 'nom_affichage' => $body['nom_affichage'] ?? null];
+            if ([$lieuAvant['nom'], (string)$lieuAvant['nom_affichage']] !== [$lieuApres['nom'], (string)$lieuApres['nom_affichage']]) relireDecor($db, $lieuApres);
             echo json_encode(['ok' => true]);
             break;
         case 'DELETE':
+            // Ses scènes n'ont plus de décor, ou en retrouvent un autre : leurs épisodes sont relus
+            $st = $db->prepare("SELECT DISTINCT episode_id FROM episode_stat_scenes WHERE lieux_detectes_json GLOB '*[[,]' || ? || '[],]*'");
+            $st->execute([(int)$id]);
+            $ids = array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
             $db->prepare('DELETE FROM lieux WHERE id = ?')->execute([$id]);
+            relireLieux($db, $ids);
             echo json_encode(['ok' => true]);
             break;
     }
@@ -2531,21 +2900,18 @@ function handleLieux(PDO $db, string $method, ?int $id, array $body): void {
 function handleThemes(PDO $db, string $method, ?int $id, array $body): void {
     switch ($method) {
         case 'GET':
+            if ($id) {
+                $st = $db->prepare('SELECT * FROM themes WHERE id = ?');
+                $st->execute([$id]);
+                echo json_encode($st->fetch());
+                break;
+            }
             $rows = $db->query("
                 SELECT t.*, COUNT(DISTINCT et.episode_id) as nb_episodes
                 FROM themes t
                 LEFT JOIN episode_themes et ON et.theme_id = t.id
                 GROUP BY t.id ORDER BY t.nom
             ")->fetchAll();
-            // Pour chaque thème, charger les épisodes avec leurs données
-            if (!$id) {
-                // Enrichir avec les données thèmes pour la matrice
-                $allEpThemes = $db->query("
-                    SELECT et.*, t.couleur
-                    FROM episode_themes et JOIN themes t ON t.id = et.theme_id
-                ")->fetchAll();
-                // Les épisodes seront chargés séparément par le JS
-            }
             echo json_encode($rows);
             break;
         case 'POST':
@@ -2554,6 +2920,9 @@ function handleThemes(PDO $db, string $method, ?int $id, array $body): void {
             echo json_encode(['id' => $db->lastInsertId()]);
             break;
         case 'PUT':
+            $st = $db->prepare('SELECT nom, couleur, description FROM themes WHERE id = ?');
+            $st->execute([$id]);
+            $body = array_merge($st->fetch() ?: [], array_intersect_key($body, ['nom' => 1, 'couleur' => 1, 'description' => 1]));
             $st = $db->prepare('UPDATE themes SET nom=?, couleur=?, description=? WHERE id=?');
             $st->execute([exigerTexte($body, 'nom'), $body['couleur'] ?? '#ff6b6b', $body['description'] ?? null, $id]);
             echo json_encode(['ok' => true]);
@@ -2772,7 +3141,7 @@ function handlePromessesNarratives(PDO $db, string $method, ?int $id, array $bod
                 !empty($body['episode_resolution_id']) ? (int)$body['episode_resolution_id'] : null,
                 !empty($body['theme_id']) ? (int)$body['theme_id'] : null,
                 normalizePromesseThemeLien($body['theme_lien_type'] ?? null),
-                trim($body['titre'] ?? ''),
+                trim(texteCorps($body['titre'] ?? '')),
                 normalizePromesseType($body['type_promesse'] ?? null),
                 normalizePromesseStatut($body['statut'] ?? null),
                 $body['description'] ?? null,
@@ -2794,7 +3163,7 @@ function handlePromessesNarratives(PDO $db, string $method, ?int $id, array $bod
                 !empty($body['episode_resolution_id']) ? (int)$body['episode_resolution_id'] : null,
                 !empty($body['theme_id']) ? (int)$body['theme_id'] : null,
                 normalizePromesseThemeLien($body['theme_lien_type'] ?? null),
-                trim($body['titre'] ?? ''),
+                trim(texteCorps($body['titre'] ?? '')),
                 normalizePromesseType($body['type_promesse'] ?? null),
                 normalizePromesseStatut($body['statut'] ?? null),
                 $body['description'] ?? null,
@@ -2819,14 +3188,25 @@ function handleUpload(PDO $db, array $body): void {
 
     // Fichier uploadé
     if (!empty($_FILES['fichier'])) {
-        $texte = file_get_contents($_FILES['fichier']['tmp_name']);
+        $octets = is_string($_FILES['fichier']['tmp_name'] ?? null) ? (string)@file_get_contents($_FILES['fichier']['tmp_name']) : '';
+        // Un fichier qui n'est pas du texte (image, son…) remplacerait le script par des signes sans queue ni tête
+        $format = formatReconnu($octets);
+        if ($format !== 'utf16' && ($format === 'pdf' || !ressembleATexte($octets))) throw new RequeteInvalide('Ce fichier n\'est pas du texte. Passe par l\'import pour un document Word, Final Draft, PDF…');
+        $texte = texteLisible($octets);
     } elseif (!empty($body['texte'])) {
-        $texte = $body['texte'];
+        $texte = texteCorps($body['texte']);
     }
 
-    if (!$texte || !$epId) {
+    if (trim($texte) === '' || !$epId) {
         http_response_code(400);
         echo json_encode(['error' => 'Texte ou épisode manquant']);
+        return;
+    }
+    $la = $db->prepare('SELECT 1 FROM episodes WHERE id = ?');
+    $la->execute([$epId]);
+    if (!$la->fetchColumn()) {
+        http_response_code(404);
+        echo json_encode(['error' => 'Cet épisode n\'existe plus : rien n\'a été enregistré.']);
         return;
     }
 
@@ -2835,8 +3215,29 @@ function handleUpload(PDO $db, array $body): void {
 
 // Enregistre le script d'un épisode et tout ce qui en découle : statistiques, scènes, décors, présence des personnages
 function enregistrerScriptEpisode(PDO $db, int $epId, string $texte): array {
+    $texte = texteLisible($texte);
+    contexteNoms($db);
     $stats = analyserTexte($texte);
+    return toutOuRien($db, fn() => garderScriptEpisode($db, $epId, $texte, $stats));
+}
+
+// Les noms et leurs répliques à la dernière lecture du script
+function repliquesComptees(PDO $db, int $epId): array {
+    $st = $db->prepare('SELECT stats_json FROM episode_stats WHERE episode_id = ?');
+    $st->execute([$epId]);
+    return array_filter((array)(json_decode((string)$st->fetchColumn(), true)['repliques_par_perso'] ?? []), 'is_array');
+}
+
+function garderScriptEpisode(PDO $db, int $epId, string $texte, array $stats): array {
     enrichirStatsLieuxEpisode($db, $epId, $stats, true);
+
+    // Un script remplacé (mauvais fichier déposé, par exemple) reste dans les Versions de l'épisode
+    $st = $db->prepare('SELECT texte_episode FROM episodes WHERE id = ?');
+    $st->execute([$epId]);
+    $ancien = (string)$st->fetchColumn();
+    $change = trim($ancien) === '' || !memeTexte($ancien, $texte);
+    if ($change && trim($ancien) !== '') garderVersion($db, $epId, $ancien, 'Script avant remplacement');
+    $relu = $change ? null : repliquesComptees($db, $epId);
 
     // Sauvegarder le texte dans l'épisode
     $db->prepare('UPDATE episodes SET texte_episode = ? WHERE id = ?')->execute([$texte, $epId]);
@@ -2855,7 +3256,8 @@ function enregistrerScriptEpisode(PDO $db, int $epId, string $texte): array {
     ]);
     syncEpisodeStatsTables($db, $epId, $stats);
 
-    syncPresencePersonnages($db, $epId, $stats);
+    syncPresencePersonnages($db, $epId, $stats, $relu);
+    if (!suiviSuspendu()) suivreScenes($db, [$epId => $ancien], [$epId => $texte]);
 
     return $stats;
 }
@@ -2883,6 +3285,7 @@ function handleReanalyse(PDO $db, array $body): void {
     }
 
     $stats = analyserTexte($row['texte_episode']);
+    $relu = repliquesComptees($db, $epId);
     enrichirStatsLieuxEpisode($db, $epId, $stats, true);
 
     $db->prepare("
@@ -2899,7 +3302,7 @@ function handleReanalyse(PDO $db, array $body): void {
     ]);
     syncEpisodeStatsTables($db, $epId, $stats);
 
-    syncPresencePersonnages($db, $epId, $stats);
+    syncPresencePersonnages($db, $epId, $stats, $relu);
 
     echo json_encode(['ok' => true, 'stats' => $stats]);
 }
@@ -2910,10 +3313,13 @@ function handleReanalyse(PDO $db, array $body): void {
  * "phrase" en majuscules qui contient un verbe ou préposition (≥ 3 mots distincts
  * avec des mots courants).
  */
-function estFauxPersonnage(string $nom): bool {
+function estFauxPersonnage(string $nom, bool $fiches = true): bool {
     // Règles saisies dans Config → Noms détectés : priment sur les heuristiques ci-dessous
-    $regle = reglesNoms()[normaliserNomPersoPourMatch($nom)] ?? null;
+    $nomN = normaliserNomPersoPourMatch($nom);
+    $regle = reglesNoms()[$nomN] ?? null;
     if ($regle) return $regle['regle'] === 'ignorer';
+    // Un nom qui a sa fiche (« Jo », « La mère de Marc ») n'est jamais une didascalie ; « PAUL ET LÉA » non plus si les deux en ont une
+    if ($fiches && !ancienneLecture() && (isset(nomsDesFiches()[$nomN]) || count(nomsReunis($nom)) > 1)) return false;
 
     // Contient des chiffres → pas un personnage, SAUF si c'est un nom court type "P1", "VISITEUR 1", "GARDE 2", "INFIRMIÈRE DE NUIT 1"
     // On accepte les noms d'1-4 mots où le chiffre est à la fin (ex: "P1", "VISITEUR 3", "INFIRMIÈRE DE NUIT 2")
@@ -2922,13 +3328,13 @@ function estFauxPersonnage(string $nom): bool {
         $dernierMot = end($mots);
         $premierMot = $mots[0];
         $nomCourt = count($mots) <= 4
-            && (preg_match('/^[A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ]+\d+$/', $premierMot)   // P1, P12
+            && (preg_match('/^\p{Lu}+\d+$/u', $premierMot)   // P1, P12
              || preg_match('/^\d+$/', $dernierMot));                      // GARDE 2, INFIRMIÈRE DE NUIT 1
         if (!$nomCourt) return true;
     }
 
     // Une transition n'est jamais un nom, même si elle ne figure pas dans les règles
-    if (preg_match('/^(FONDU|COUPE|G[ÉE]N[ÉE]RIQUE)\b/u', $nom)) return true;
+    if (preg_match('/^(FONDU|COUPE|G[ÉE]N[ÉE]RIQUE)\b/u', $nom) || (!ancienneLecture() && preg_match('/^FIN\b/u', $nom))) return true;
 
     // Trop long (> 5 mots) → probablement une didascalie
     $mots = preg_split('/\s+/', trim($nom));
@@ -2958,8 +3364,9 @@ function estFauxPersonnage(string $nom): bool {
         if (in_array(strtoupper($m), $motsCourants)) return true;
     }
 
-    // Contient de la ponctuation (sauf tiret) → pas un nom
-    if (preg_match('/[,.;:!?()\[\]\/]/', $nom)) return true;
+    // Contient de la ponctuation (sauf tiret) → pas un nom ; « M. DUPONT » et « DR. HOUSE » en sont
+    $sansTitre = ancienneLecture() ? $nom : preg_replace('/^((?:LE |LA |L\')?(?:MM|MR|MMES|MME|MLLE|MRS|MS|DR|PR|ME|STE|ST|M))\.\s*(?=\p{L}{2})/u', '$1 ', $nom);
+    if (preg_match('/[,.;:!?()\[\]\/]/', $sansTitre)) return true;
 
     // Un seul mot entièrement en majuscules de plus de 12 caractères → probablement une didascalie
     // Exception : les pseudos/noms avec chiffres (ex: ROBOT3000) sont acceptés
@@ -3006,13 +3413,120 @@ function normaliserTexteDecor(string $s): string {
     return trim(preg_replace('/\s+/', ' ', $s));
 }
 
+// Le numéro qu'un logiciel pose devant et derrière un en-tête : « 12. INT. SALON - JOUR 12 », « INT. SALON #12# »
+function sansNumeroScene(string $ligne): string {
+    $l = trim((string)preg_replace('/\s*#[\w.-]+#\s*$/u', '', $ligne));
+    if (!preg_match('/^' . NUMERO_SCENE . '(?=' . INT_EXT . ')/iu', $l, $m)) return $l;
+    $l = mb_substr($l, mb_strlen($m[0]));
+    return preg_match('/\d+[A-Z]?/iu', $m[0], $n) ? (string)preg_replace('/\s+' . $n[0] . '\.?$/iu', '', $l) : $l;
+}
+
+/**
+ * Le décor, le moment et INT ou EXT d'un en-tête. Le moment se lit après le tiret (« BOÎTE DE NUIT - JOUR » se passe le jour),
+ * ou au bout du décor quand rien ne les sépare (« SALON NUIT », « SALON, NUIT ») ; « BOÎTE DE NUIT » tout court est un décor.
+ */
+function lireEnTete(string $ligne): array {
+    $moments = 'JOUR|NUIT|MATIN|SOIR|AUBE|CR[ÉE]PUSCULE|PLUS TARD|CONTINU';
+    $l = sansNumeroScene($ligne);
+    $ext = (bool)preg_match('/^EXT/iu', $l);
+    $l = (string)preg_replace('/^[\s\/:\-–—]+/u', '', (string)preg_replace('/^' . INT_EXT . '/iu', '', $l));
+    // « SALON-JOUR » : le moment, même collé
+    $l = (string)preg_replace('/(?<=\p{L}|\d)(?<!DE)(?<!DEMI)(?<!MI)[-–—](?=(?:' . $moments . ')\s*\d*$)/iu', ' - ', $l);
+    $l = trim((string)preg_replace('/(?<!\p{L})FLASH-?BACK(?!\p{L})/iu', '', $l));
+    $parts = array_values(array_filter(array_map(fn($p) => trim($p, " \t.,;:()"), preg_split('/\s+[-–—]\s*|[-–—]\s+|\s+\/\s+|\s+\|\s+|\s*\(/u', $l) ?: []), fn($p) => $p !== ''));
+    $moment = '';
+    $noter = function (string $m) use (&$moment): void { if ($moment === '') $moment = str_replace('CREPUSCULE', 'CRÉPUSCULE', mb_strtoupper($m, 'UTF-8')); };
+    $lieu = '';
+    foreach ($parts as $k => $p) {
+        if ($lieu !== '') {
+            if (preg_match('/(?<!\p{L})(?<!DE )(?<!D\')(' . $moments . ')(?!\p{L})/iu', $p, $m)) $noter($m[1]);
+            continue;
+        }
+        $av = '';
+        while (preg_match('/^(.*?)(?:^|[\s.,\/])\s*(' . $moments . ')\s*\d*$/iu', $p, $m) && !preg_match('/(?:^|[\s\'’])(?:DE|DU|D|LA|LE|L|AU|[ÀA])[\s\'’]*$/iu', $m[1])) {
+            $av = $m[2];
+            $p = rtrim($m[1], " \t.,;:/");
+        }
+        if ($av !== '') $noter($av);
+        if (preg_match('/^(JOUR|NUIT)[\s.,:]+(?=\S)/iu', $p, $m)) { $noter($m[1]); $p = substr($p, strlen($m[0])); }
+        $lieu = $p;
+    }
+    return ['lieu' => trim((string)preg_replace('/\s+/u', ' ', $lieu)), 'moment' => $moment, 'ext' => $ext];
+}
+
 function extraireLieuSlugline(string $line): string {
-    $raw = trim($line);
-    $raw = preg_replace('/^(INT\.?|EXT\.?|INT\/EXT\.?|I\/E\.?)\s*/iu', '', $raw);
-    $parts = preg_split('/\s+[-–—](?:\s+|$)|\s+\/\s+|\s+\|\s+|\s+\(/u', $raw);
-    $lieu = trim($parts[0] ?? $raw);
-    $lieu = preg_replace('/\b(JOUR|NUIT|MATIN|SOIR|AUBE|CRÉPUSCULE|CREPUSCULE|PLUS TARD|CONTINU|FLASHBACK)\b/iu', '', $lieu);
+    if (!ancienneLecture()) return lireEnTete($line)['lieu'];
+    $raw = (string)preg_replace('/^(INT\.?|EXT\.?|INT\/EXT\.?|I\/E\.?)\s*/iu', '', trim($line));
+    $lieu = preg_replace('/\b(JOUR|NUIT|MATIN|SOIR|AUBE|CRÉPUSCULE|CREPUSCULE|PLUS TARD|CONTINU|FLASHBACK)\b/iu', '', trim((preg_split('/\s+[-–—](?:\s+|$)|\s+\/\s+|\s+\|\s+|\s+\(/u', $raw) ?: [$raw])[0]));
     return trim(preg_replace('/\s+/', ' ', $lieu));
+}
+
+// Les capitales qu'un nom pouvait porter avant la version 0.1.2
+const ANCIEN_NOM = 'A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ';
+
+// Lire comme avant la version 0.1.2 : sert une fois par projet, pour savoir quelle scène d'avant est devenue laquelle (relireScripts)
+function ancienneLecture(?bool $etat = null): bool {
+    static $ancienne = false;
+    if ($etat !== null) $ancienne = $etat;
+    return $ancienne;
+}
+
+function ouvreScene(string $ligne): bool {
+    return ancienneLecture() ? (bool)preg_match('/^(INT\.|EXT\.|INT |EXT |INT$|EXT$)/iu', $ligne) : estSlugline($ligne);
+}
+
+// Les réglages que le logiciel Beat range à la fin d'un script : ils ne sont pas du texte, et n'ont de sens qu'entiers et à leur place
+const BLOC_BEAT = '\/\*[^*{]{0,200}?BEAT:[\s\S]*?END_BEAT\s*\*\/';
+
+// Un script de série ou de film, le seul où les signes de Fountain ont un sens
+function estScenario(): bool { return !genreTexte() && !estRoman() && !estBD(); }
+
+// Ce que l'auteur met de côté : un passage entre /* et */ ; en Fountain (série, film), aussi une note entre [[ et ]], qui ne saute pas de ligne vide
+function motifCote(bool $notes = true): string {
+    return BLOC_BEAT . '|\/\*[^*]*+(?:\*(?!\/)[^*]*+)*+\*\/'
+        . ($notes && estScenario() ? '|\[\[(?:(?!\]\]|\n[ \t\r]*\n)[\s\S])*+\]\]' : '');
+}
+
+// Le texte où chaque ligne d'un passage mis de côté est remplacée par un signe : il reste autant de lignes
+function marquerCote(string $texte, bool $notes = true): string {
+    if (ancienneLecture() || (!str_contains($texte, '/*') && !str_contains($texte, '[['))) return $texte;
+    return preg_replace_callback('/' . motifCote($notes) . '/', fn($m) => "\0" . str_repeat("\n\0", substr_count($m[0], "\n")), str_replace("\0", '', $texte)) ?? $texte;
+}
+
+// Les lignes du texte, sans ce qui est mis de côté : il en reste autant, pour savoir laquelle ouvre une scène
+function lignesHorsCote(string $texte): array {
+    return explode("\n", str_replace("\0", '', marquerCote($texte)));
+}
+
+// Le texte à lire, à compter, à imprimer. Une ligne qui n'était que de côté disparaît : elle ne coupe pas une réplique en deux
+function sansCote(string $texte, bool $notes = true): string {
+    $marque = marquerCote($texte, $notes);
+    if (!str_contains($marque, "\0")) return $texte;
+    return preg_replace(['/^[ \t]*\0[ \t\r\0]*(?:\n|\z)/m', '/^\0+[ \t]*/m', '/[ \t]+\0+(?=[ \t\r.,)]|$)/m', '/\0/'], '', $marque) ?? $texte;
+}
+
+function sansBeat(string $texte): string {
+    return preg_replace('/' . BLOC_BEAT . '/', '', $texte) ?? $texte;
+}
+
+// Beat y note la place du curseur : à chaque enregistrement le fichier change, pas le texte
+function memeTexte(string $a, string $b): bool {
+    return trim(sansBeat(texteLisible($a))) === trim(sansBeat(texteLisible($b)));
+}
+
+// L'ancienne lecture retirait déjà les commentaires d'un script, en laissant leur ligne vide
+function scriptSansCote(string $texte): string {
+    return ancienneLecture() ? preg_replace('/\/\*.*?\*\//s', '', $texte) ?? $texte : sansCote($texte);
+}
+
+// Ce qui précède le premier en-tête (page de titre, « Une histoire écrite par… ») ne se compte pas
+function depuisPremiereScene(string $texte): string {
+    $place = 0;
+    foreach (explode("\n", $texte) as $l) {
+        if (ancienneLecture() ? preg_match('/^(INT|EXT)[. ]/i', $l) : estSlugline(trim($l))) return substr($texte, $place);
+        $place += strlen($l) + 1;
+    }
+    return $texte;
 }
 
 function decorTokensSignificatifs(string $s): array {
@@ -3062,10 +3576,11 @@ function matcherSceneDecors(string $sceneLieu, array $lieux): array {
 function enrichirStatsLieuxEpisode(PDO $db, int $episodeId, array &$stats, bool $syncEpisodeLieux = true): array {
     ensureStatsTablesBackfilled($db);
     $lieux = $db->query('SELECT * FROM lieux')->fetchAll();
-    if (!$lieux || empty($stats['scenes'])) {
+    if (!$lieux) {
         $stats['repliques_par_lieu'] = [];
         return [];
     }
+    $stats['scenes'] ??= [];
 
     $firstAppearanceIds = array_values(array_filter(array_map(fn($l) => (int)($l['premiere_apparition_episode_id'] ?? 0), $lieux)));
     $episodeOrders = chargerEpisodeOrders($db, array_merge([$episodeId], $firstAppearanceIds));
@@ -3133,7 +3648,8 @@ function enrichirStatsLieuxEpisode(PDO $db, int $episodeId, array &$stats, bool 
     unset($scene);
 
     foreach ($agg as &$row) {
-        $row['duree_min'] = (int)round($row['duree_min']);
+        // Arrondi au moment d'afficher : dix scènes de 25 secondes font 4 minutes, pas zéro
+        $row['duree_min'] = round($row['duree_min'], 2);
         $persos = [];
         foreach ($row['personnages'] as $nom => $nb) $persos[] = ['nom' => $nom, 'nb_repliques' => $nb];
         usort($persos, fn($a, $b) => $b['nb_repliques'] <=> $a['nb_repliques']);
@@ -3195,22 +3711,81 @@ function handleDecorsAuto(PDO $db): void {
     ]);
 }
 
-// Apostrophe courbe et espace insécable cachent sinon des noms comme L’HOMME ou VISITEUR 1
+// On lit et on compare avec des apostrophes droites et des espaces ordinaires : « L’HOMME », « VISITEUR 1 » avec une insécable, la fiche « D’Artagnan »
+function typoSimple(?string $t): string {
+    return str_replace(["\u{2019}", "\u{00A0}", "\u{202F}"], ["'", ' ', ' '], (string)$t);
+}
+
+// Une pièce, un roman, une BD, un spot ou un jeu sont réécrits en script. Deux marques invisibles y gardent ce que le genre a reconnu : un nom
+// qui parle, et un texte dit ou raconté. « NON ! » en capitales dans une bulle n'y est donc pas un nom, ni « FIN » une transition
+const NOM_LU = "\u{2063}";
+const TEXTE_LU = "\u{2060}";
+
+function texteLu(string $t): string {
+    return ancienneLecture() ? $t : TEXTE_LU . str_replace(["\n", NOM_LU, TEXTE_LU], [' ', '', ''], $t);
+}
+
+// Avant la version 0.1.2, une description en capitales, lue comme un nom, passait en minuscules
+function recitLu(string $t): string {
+    if (!ancienneLecture()) return texteLu($t);
+    return mb_strtoupper($t, 'UTF-8') === $t ? mb_convert_case($t, MB_CASE_TITLE, 'UTF-8') : $t;
+}
+
+function repliqueLue(string $qui, string $t): string {
+    if (ancienneLecture()) return "$qui\n" . texteLu($t);
+    return nomIgnore($qui) ? texteLu("$qui — $t") : NOM_LU . $qui . "\n" . texteLu($t);
+}
+
+// Un nom écarté dans Config → Noms détectés
+function nomIgnore(string $nom): bool {
+    return (reglesNoms()[normaliserNomPersoPourMatch($nom)]['regle'] ?? '') === 'ignorer';
+}
+
+// Dans un scénario, les didascalies aussi s'écrivent en capitales : un nom qui n'y ressemble pas est écarté, sauf si le texte le met au moins une fois
+// à la place d'un nom : devant « : » ou, comme en Fountain, une ligne vide au-dessus et la réplique collée dessous (« L'APPRENTI-BOULANGER »)
+function nomsEcartes(array $lignes): Closure {
+    $aSaPlace = null;
+    return function (string $nom) use ($lignes, &$aSaPlace): bool {
+        if (ancienneLecture()) return estFauxPersonnage($nom);
+        if (!estScenario()) return nomIgnore($nom);
+        if (!estFauxPersonnage($nom)) return false;
+        if (!estNomDevant($nom)) return true;
+        if ($aSaPlace === null) {
+            $aSaPlace = [];
+            foreach ($lignes as $i => $l) {
+                $l = trim($l);
+                if (str_contains($l, ':') && ($r = repliqueEnLigne($l))) { $aSaPlace[$r[0]] = true; continue; }
+                $avant = trim($lignes[$i - 1] ?? '');
+                $dessous = trim($lignes[$i + 1] ?? '');
+                if ($dessous === '' || ($avant !== '' && !ouvreScene($avant)) || ($n = nomEnTeteDeReplique($l)) === null) continue;
+                if (preg_match('/\p{Ll}|^\(/u', $dessous) && !ouvreScene($dessous) && nomEnTeteDeReplique($dessous) === null) $aSaPlace[$n] = true;
+            }
+        }
+        return !isset($aSaPlace[$nom]);
+    };
+}
+
 function normaliserScript(string $texte): string {
     if (estRoman()) return proseVersScript($texte);
     if (estBD()) return bdVersScript($texte);
     if (genreTexte()) return genreVersScript($texte);
-    return str_replace(["\u{2019}", "\u{00A0}", "\u{202F}"], ["'", ' ', ' '], $texte);
+    return typoSimple($texte);
 }
 
 // Une transition collée à une réplique n'en fait pas partie
 function estTransition(string $ligne): bool {
-    return preg_match('/^(FONDU|COUPE|G[ÉE]N[ÉE]RIQUE|FIN\b)/u', $ligne) && mb_strtoupper($ligne, 'UTF-8') === $ligne;
+    // Fountain force une transition avec « > ». « COUPERIN », « COUPEZ ! » n'en sont pas
+    return preg_match('/^(?:>\s*)?(?:FONDU|COUPE|G[ÉE]N[ÉE]RIQUE|FIN)\b/u', $ligne) && mb_strtoupper($ligne, 'UTF-8') === $ligne;
+}
+
+// Collées sous une réplique, « FONDU AU NOIR. », « COUPE SUR : », « FIN DU TEASER » ne sont dites par personne ; « COUPE LE MOTEUR », « FIN DE LA DISCUSSION ! » le sont
+function transitionSousReplique(string $ligne): bool {
+    return estTransition($ligne) && (ancienneLecture() || !preg_match('/[!?]\s*[»"]?$|^COUPE (?:(?:LE|LA|LES|LUI|MOI|TOUT|TON|TA|TES|[ÇC]A|VITE|DONC)\b|L\')/u', $ligne));
 }
 
 // « Je précise : … » est une phrase ; seul un nom en capitales ouvre une réplique en ligne
 function estNomEnLigne(string $nom): bool {
-    return mb_strtoupper($nom, 'UTF-8') === $nom && !estFauxPersonnage($nom);
+    return mb_strtoupper($nom, 'UTF-8') === $nom && (ancienneLecture() ? !estFauxPersonnage($nom) : estNomDevant($nom));
 }
 
 // $dejaScript : texte déjà réécrit depuis la prose d'un roman
@@ -3235,19 +3810,14 @@ function analyserTexte(string $texte, bool $dejaScript = false): array {
     }
     if (estFilm() && !$dejaScript) {
         // Une séquence sans dialogue reste une séquence ; la durée se lit à la page
-        $stats = analyserTexte(str_replace(["\u{2019}", "\u{00A0}", "\u{202F}"], ["'", ' ', ' '], $texte), true);
+        $stats = analyserTexte(typoSimple($texte), true);
         $stats['duree_estimee_min'] = max(1, (int)round(array_sum(paginerScenario(blocsScenario($texte), miseEnPageCourante())['sequences'])));
         return $stats;
     }
     if (!$dejaScript) $texte = normaliserScript($texte);
-    // Supprimer les commentaires BEAT/Fountain /* ... */ (métadonnées de l'app)
-    $texte = preg_replace('/\/\*.*?\*\//s', '', $texte);
-    // Supprimer aussi les lignes de titre/métadonnées Fountain au tout début
-    // (ex: "Une histoire écrite par Paul" avant le premier slugline)
-    // On coupe tout ce qui précède le premier INT. ou EXT.
-    if (preg_match('/^(INT\.|EXT\.|INT |EXT )/im', $texte, $m, PREG_OFFSET_CAPTURE)) {
-        $texte = substr($texte, $m[0][1]);
-    }
+    // Sans les passages mis de côté ni les réglages de Beat
+    $texte = scriptSansCote($texte);
+    $texte = depuisPremiereScene($texte);
 
     $lines = explode("\n", $texte);
     $repliques = [];
@@ -3259,17 +3829,18 @@ function analyserTexte(string $texte, bool $dejaScript = false): array {
     $scenes = [];
     $currentScene = ['persos' => [], 'repliques' => [], 'mots' => 0, 'lieu_raw' => null, 'slugline' => null];
     $isSlugline = function(string $line): bool {
-        if (preg_match('/^(INT\.|EXT\.|INT |EXT |INT$|EXT$)/iu', $line)) return true;
+        if (ouvreScene($line)) return true;
         if (preg_match('/^[-=]{3,}\s*$/', $line)) return true;
         return false;
     };
     $scenePerso = null;
 
+    $ecarte = nomsEcartes($lines);
     foreach ($lines as $line) {
         $line = trim($line);
 
         // Ligne vide → ferme le bloc dialogue en cours
-        if (empty($line)) {
+        if ($line === '') {
             // Le bloc de dialogue est fini : ce qui suit est une didascalie, sauf nouveau nom
             if ($dialogueOuvert) $currentPerso = null;
             $dialogueOuvert = false;
@@ -3303,14 +3874,13 @@ function analyserTexte(string $texte, bool $dejaScript = false): array {
 
         // Détection format screenplay BEAT/Fountain : NOM EN MAJUSCULES seul sur une ligne
         // (avec éventuellement un parenthetical sur la même ligne : "MARIE (V.O.)")
-        if (preg_match('/^([A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ\s\'\-\d]{0,35})(\s*\(.*\))?$/u', $line, $m)) {
-            $nom = trim($m[1]);
-            if (!estFauxPersonnage($nom)) {
+        if (($nom = nomEnTeteDeReplique($line)) !== null) {
+            if (!$ecarte($nom)) {
                 $currentPerso   = $nom;
                 $scenePerso     = $nom;
                 $dialogueOuvert = false; // Le bloc dialogue commence à la prochaine ligne de texte
                 continue;
-            } elseif (!$currentPerso || estTransition($line)) {
+            } elseif (!$currentPerso || transitionSousReplique($line)) {
                 // Didascalie en majuscules : fin du bloc dialogue
                 $currentPerso   = null;
                 $scenePerso     = null;
@@ -3321,28 +3891,32 @@ function analyserTexte(string $texte, bool $dejaScript = false): array {
         }
 
         // Détection format "NOM: réplique" (scripts non-Fountain)
-        if (preg_match('/^([A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-Za-zÀ-ÿ\s\-\']{0,25})\s*:\s*(.+)/u', $line, $m)) {
-            $nom     = trim($m[1]);
-            $replique = trim($m[2]);
-            if (estNomEnLigne($nom)) {
-                if (!isset($repliques[$nom])) $repliques[$nom] = ['nb_repliques' => 0, 'nb_mots' => 0, 'type' => 'autre'];
-                $repliques[$nom]['nb_repliques']++;
-                $nMots = compterMots($replique);
-                $repliques[$nom]['nb_mots'] += $nMots;
-                $mots += $nMots;
-                if (!isset($currentScene['repliques'][$nom])) $currentScene['repliques'][$nom] = 0;
-                $currentScene['repliques'][$nom]++;
-                if (!in_array($nom, $currentScene['persos'])) $currentScene['persos'][] = $nom;
-                $currentScene['mots'] += $nMots;
-                $currentPerso   = null;
-                $scenePerso     = null;
-                $dialogueOuvert = false;
-                continue;
-            }
+        if ($enLigne = repliqueEnLigne($line)) {
+            [$nom, $replique] = $enLigne;
+            if (!isset($repliques[$nom])) $repliques[$nom] = ['nb_repliques' => 0, 'nb_mots' => 0, 'type' => 'autre'];
+            $repliques[$nom]['nb_repliques']++;
+            $nMots = compterMots($replique);
+            $repliques[$nom]['nb_mots'] += $nMots;
+            $mots += $nMots;
+            if (!isset($currentScene['repliques'][$nom])) $currentScene['repliques'][$nom] = 0;
+            $currentScene['repliques'][$nom]++;
+            if (!in_array($nom, $currentScene['persos'])) $currentScene['persos'][] = $nom;
+            $currentScene['mots'] += $nMots;
+            $currentPerso   = null;
+            $scenePerso     = null;
+            $dialogueOuvert = false;
+            continue;
+        }
+
+        // « FONDU AU NOIR. » collé sous une réplique n'est pas dit par le personnage
+        if ($currentPerso !== null && !ancienneLecture() && transitionSousReplique($line)) {
+            $currentPerso = null;
+            $dialogueOuvert = false;
+            continue;
         }
 
         // Ligne de dialogue après un nom détecté (format screenplay Fountain)
-        if ($currentPerso) {
+        if ($currentPerso !== null) {
             // C'est une ligne de dialogue : on l'accumule
             if (!isset($repliques[$currentPerso])) $repliques[$currentPerso] = ['nb_repliques' => 0, 'nb_mots' => 0, 'type' => 'autre'];
 
@@ -3372,11 +3946,8 @@ function analyserTexte(string $texte, bool $dejaScript = false): array {
         $scenes[] = $currentScene;
     }
 
-    // Si rien détecté (texte sans format screenplay), compter les mots bruts
-    if (empty($repliques)) {
-        $totalMots = str_word_count($texte);
-        $mots = $totalMots;
-    }
+    // Aucune réplique : tous les mots du texte, sans les en-têtes
+    if (empty($repliques)) $mots = compterMots(implode("\n", array_filter($lines, fn($l) => !$isSlugline(trim($l)))));
 
     // Trier par nombre de répliques
     arsort($repliques);
@@ -3384,6 +3955,24 @@ function analyserTexte(string $texte, bool $dejaScript = false): array {
     $totalRepliques = array_sum(array_column($repliques, 'nb_repliques'));
     // Estimation : ~2 minutes par page, ~175 mots/min
     $duree = max(1, (int)round($mots / 175));
+
+    // « PAUL ET LÉA » : une seule réplique dans le total, mais dite par chacun des deux
+    foreach (array_keys($repliques) as $nom) {
+        if (ancienneLecture() || isset(nomsDesFiches()[normaliserNomPersoPourMatch((string)$nom)]) || !($reunis = nomsReunis((string)$nom))) continue;
+        foreach ($reunis as $r) {
+            $repliques[$r] ??= ['nb_repliques' => 0, 'nb_mots' => 0, 'type' => 'autre'];
+            foreach (['nb_repliques', 'nb_mots'] as $c) $repliques[$r][$c] += $repliques[$nom][$c];
+        }
+        unset($repliques[$nom]);
+        foreach ($scenes as &$sc) {
+            if (!isset($sc['repliques'][$nom])) continue;
+            foreach ($reunis as $r) $sc['repliques'][$r] = ($sc['repliques'][$r] ?? 0) + $sc['repliques'][$nom];
+            unset($sc['repliques'][$nom]);
+            $sc['persos'] = array_values(array_unique(array_merge(array_diff($sc['persos'], [$nom]), $reunis)));
+        }
+        unset($sc);
+        arsort($repliques);
+    }
 
     // ── Sérialiser les scènes (format allégé pour stats_json) ───────────────
     $scenesOut = [];
@@ -3440,14 +4029,16 @@ function handleAnalyse(PDO $db, array $body): void {
 
     // Répliques par personnage (depuis episode_personnages + extras)
     $stmt = $db->prepare("
-        SELECT p.id as personnage_id, p.prenom as nom, p.est_principal,
+        SELECT p.id as personnage_id, p.est_principal,
                ep.nb_repliques, ep.present, ep.episode_id
         FROM episode_personnages ep
         JOIN personnages p ON p.id = ep.personnage_id
         WHERE ep.episode_id IN ($placeholders)
     ");
     $stmt->execute($ids);
-    $presences = $stmt->fetchAll();
+    $tousPersonnages = $db->query('SELECT * FROM personnages')->fetchAll();
+    $courts = nomsCourts($tousPersonnages);
+    $presences = array_map(fn($pr) => ['nom' => $courts[(int)$pr['personnage_id']]] + $pr, $stmt->fetchAll());
 
     // Extras
     $stmt = $db->prepare("SELECT * FROM episode_extras WHERE episode_id IN ($placeholders)");
@@ -3465,8 +4056,10 @@ function handleAnalyse(PDO $db, array $body): void {
 
     // Agréger par personnage
     $parPersonnage = [];
+    $comptees = [];
     foreach ($presences as $pr) {
         $nom = $pr['nom'];
+        $comptees[$nom][(int)$pr['episode_id']] = (int)$pr['nb_repliques'];
         if (!isset($parPersonnage[$nom])) {
             $parPersonnage[$nom] = [
                 'personnage_id'  => $pr['personnage_id'],
@@ -3493,43 +4086,28 @@ function handleAnalyse(PDO $db, array $body): void {
         }
     }
 
-    // Charger tous les personnages pour la résolution de correspondance
-    $tousPersonnages = $db->query('SELECT * FROM personnages')->fetchAll();
-
-    /**
-     * Normalise une chaîne : lowercase, sans accents, sans tirets superflus.
-     * "JEAN-PAUL ÉDOUARD" → "jean paul edouard"
-     * "Jean-Marc" → "jean marc"
-     */
-    $norm = function(string $s): string {
-        $s = mb_strtolower(trim($s), 'UTF-8');
-        $s = str_replace(['é','è','ê','ë'], 'e', $s);
-        $s = str_replace(['à','â','ä'], 'a', $s);
-        $s = str_replace(['î','ï'], 'i', $s);
-        $s = str_replace(['ô','ö'], 'o', $s);
-        $s = str_replace(['ù','û','ü'], 'u', $s);
-        $s = str_replace(['ç'], 'c', $s);
-        $s = str_replace(['-', '_'], ' ', $s);
-        $s = preg_replace('/\s+/', ' ', $s);
-        return trim($s);
-    };
-
-    /**
-     * Trouver la clé dans $parPersonnage qui correspond au nom parsé du script.
-     * Retourne le prénom DB si trouvé, null sinon.
-     */
-    $resolveNomParse = function(string $nomParse) use ($tousPersonnages): ?string {
-        return matcherPersonnageDepuisNom($nomParse, $tousPersonnages)['prenom'] ?? null;
+    // Le nom affiché de la fiche qui correspond au nom lu dans le script, null sans fiche
+    $resolus = [];
+    $resolveNomParse = function(string $nomParse) use ($tousPersonnages, $courts, &$resolus): ?string {
+        if (!array_key_exists($nomParse, $resolus)) $resolus[$nomParse] = $courts[(int)(matcherPersonnageDepuisNom($nomParse, $tousPersonnages)['id'] ?? 0)] ?? null;
+        return $resolus[$nomParse];
     };
 
     // Extras dans les répliques — passent par le resolver pour éviter les doublons
+    $saisis = [];
+    // Un extra saisi à la main (« Le serveur ») est aussi lu dans le script (« LE SERVEUR ») : un seul compte, le plus grand
+    $extrasParNom = [];
     foreach ($extras as $x) {
         $cleDB = $resolveNomParse($x['nom']);
-        $key = ($cleDB && isset($parPersonnage[$cleDB])) ? $cleDB : $x['nom'];
+        $key = $cleDB ?? $x['nom'];
+        if (!$cleDB) $extrasParNom[normaliserNomPersoPourMatch($key)] ??= $key;
+        $key = $cleDB ?? $extrasParNom[normaliserNomPersoPourMatch($key)];
         if (!isset($parPersonnage[$key])) {
             $parPersonnage[$key] = ['personnage_id' => null, 'nom' => $key, 'total_repliques' => 0, 'nb_presences' => 0, 'episodes_details' => []];
         }
-        $parPersonnage[$key]['total_repliques'] += (int)$x['nb_repliques'];
+        // Devenu une fiche, ses répliques sont peut-être déjà comptées dans cet épisode
+        if ($cleDB) $parPersonnage[$key]['total_repliques'] += max(0, (int)$x['nb_repliques'] - ($comptees[$key][(int)$x['episode_id']] ?? 0));
+        else $saisis[$key][(int)$x['episode_id']] = ($saisis[$key][(int)$x['episode_id']] ?? 0) + (int)$x['nb_repliques'];
     }
 
     // Stats des textes analysés
@@ -3543,6 +4121,10 @@ function handleAnalyse(PDO $db, array $body): void {
 
         $ep = array_values(array_filter($episodes, fn($e) => $e['id'] == $epId))[0] ?? null;
         $epCode = $ep ? ('S' . $ep['saison_numero'] . 'E' . str_pad($ep['numero_episode'], 2, '0', STR_PAD_LEFT)) : '?';
+
+        // Une fiche renommée garde les répliques que le script donne encore à son ancien nom : elles ne se comptent qu'une fois
+        $gardees = array_filter(array_map(fn($parEp) => $parEp[(int)$epId] ?? 0, $comptees));
+        foreach ($statsPersosByEpisode[(int)$epId] ?? [] as $nomParse => $data) unset($gardees[$resolveNomParse((string)$nomParse) ?? '']);
 
         foreach ($statsPersosByEpisode[(int)$epId] ?? [] as $nomParse => $data) {
             $nbRepl = (int)($data['nb_repliques'] ?? 0);
@@ -3568,7 +4150,10 @@ function handleAnalyse(PDO $db, array $body): void {
                 }
             } else {
                 // Non reconnu dans la DB → filtrer les faux personnages
-                if (estFauxPersonnage($nomParse)) continue;
+                if (nomIgnore((string)$nomParse)) continue;
+                if (($renommee = array_search($nbRepl, $gardees, true)) !== false) { unset($gardees[$renommee]); continue; }
+                $nomParse = $extrasParNom[normaliserNomPersoPourMatch($nomParse)] ?? $nomParse;
+                if (isset($saisis[$nomParse][(int)$epId])) $saisis[$nomParse][(int)$epId] = max(0, $saisis[$nomParse][(int)$epId] - $nbRepl);
                 if (!isset($parPersonnage[$nomParse])) {
                     $parPersonnage[$nomParse] = [
                         'personnage_id'    => null,
@@ -3583,6 +4168,8 @@ function handleAnalyse(PDO $db, array $body): void {
             }
         }
     }
+
+    foreach ($saisis as $nom => $reste) $parPersonnage[$nom]['total_repliques'] += array_sum($reste);
 
     // Nb épisodes uploadés par saison
     $nbUploadedBySaison = [];
@@ -3602,7 +4189,7 @@ function handleAnalyse(PDO $db, array $body): void {
             $durStmt = $db->prepare("
                 SELECT COALESCE(SUM(
                     CASE WHEN es.nb_repliques_total > 0
-                        THEN es.duree_estimee_min * ep.nb_repliques / es.nb_repliques_total
+                        THEN es.duree_estimee_min * 1.0 * ep.nb_repliques / es.nb_repliques_total
                         ELSE 0
                     END
                 ), 0)
@@ -3635,153 +4222,7 @@ function handleAnalyse(PDO $db, array $body): void {
     // Stats avancement
     $avgAvancement = count($episodes) ? (int)round(array_sum(array_column($episodes, 'avancement')) / count($episodes)) : 0;
     $totalPages = array_sum(array_column($episodes, 'nb_pages'));
-    $nbFinals = count(array_filter($episodes, fn($e) => $e['jet'] === 'Final'));
-
-    // ── Récurrences : co-présences par épisode (depuis episode_personnages) ──
-    // Pour chaque épisode, on prend les personnages present=1 et on génère
-    // toutes les combinaisons (duos, trios, quartets…).
-    // Source : $presences déjà chargé plus haut.
-
-    // Construire : episode_id → [noms des persos présents]
-    $persosParEpisode = []; // episode_id → [nom, ...]
-    foreach ($presences as $pr) {
-        if (!$pr['present']) continue;
-        $epId = $pr['episode_id'];
-        if (!isset($persosParEpisode[$epId])) $persosParEpisode[$epId] = [];
-        $persosParEpisode[$epId][] = $pr['nom']; // prénom DB direct
-    }
-
-    // Construire : episode_id → scenes[] depuis stats_json (pour nb_scenes et duree_min précis)
-    // Chaque scène contient 'persos' (noms parsés) et 'mots'
-    // On construit aussi un index nom_parsé → nom_DB via $resolveNomParse
-    $scenesParEpisode = []; // episode_id → [['persos_db' => [...], 'mots' => int], ...]
-    foreach ($statsMap as $epId => $st) {
-        $scenesParEpisode[$epId] = [];
-        foreach ($statsScenesByEpisode[(int)$epId] ?? [] as $sc) {
-            $persosDB = [];
-            foreach ($sc['persos'] as $nomParse) {
-                $resolved = $resolveNomParse($nomParse);
-                $persosDB[] = $resolved ?? $nomParse;
-            }
-            $scenesParEpisode[$epId][] = [
-                'persos_db' => array_unique($persosDB),
-                'mots'      => (int)($sc['mots'] ?? 0),
-            ];
-        }
-    }
-
-    // Fonction générant toutes les combinaisons de taille $r
-    $combinaisons = function(array $arr, int $r) use (&$combinaisons): array {
-        $n = count($arr);
-        if ($r > $n || $r === 0) return [];
-        if ($r === $n) return [$arr];
-        if ($r === 1) return array_map(fn($x) => [$x], $arr);
-        $result = [];
-        $first = array_shift($arr);
-        foreach ($combinaisons($arr, $r - 1) as $sub) {
-            $result[] = array_merge([$first], $sub);
-        }
-        foreach ($combinaisons($arr, $r) as $sub) {
-            $result[] = $sub;
-        }
-        return $result;
-    };
-
-    $coPresence = []; // clé = noms triés "||" → [persos[], taille, nb_episodes, nb_repliques, nb_scenes, duree_min]
-
-    foreach ($persosParEpisode as $epId => $nomsDuEp) {
-        $nomsDuEp = array_values(array_unique($nomsDuEp));
-        $n = count($nomsDuEp);
-        if ($n < 2) continue;
-
-        sort($nomsDuEp);
-
-        // Répliques totales des persos dans cet épisode (depuis episode_personnages)
-        $repliquesEp = []; // nom → nb_repliques
-        foreach ($presences as $pr) {
-            if ($pr['episode_id'] != $epId || !$pr['present']) continue;
-            $repliquesEp[$pr['nom']] = (int)$pr['nb_repliques'];
-        }
-
-        // Durée et mots totaux de l'épisode (pour calculer la proportion)
-        $dureeEp  = (int)($statsMap[$epId]['duree_estimee_min'] ?? 0);
-        $motsEp   = (int)($statsMap[$epId]['nb_mots'] ?? 0);
-        $scenesEp = $scenesParEpisode[$epId] ?? [];
-
-        $maxTaille = min($n, 6);
-        for ($taille = 2; $taille <= $maxTaille; $taille++) {
-            foreach ($combinaisons($nomsDuEp, $taille) as $combo) {
-                sort($combo);
-                $key = implode('||', $combo);
-
-                if (!isset($coPresence[$key])) {
-                    $coPresence[$key] = [
-                        'persos'       => $combo,
-                        'taille'       => $taille,
-                        'nb_episodes'  => 0,
-                        'nb_repliques' => 0,
-                        'nb_scenes'    => 0,
-                        'duree_min'    => 0,
-                    ];
-                }
-                $coPresence[$key]['nb_episodes']++;
-                foreach ($combo as $p) {
-                    $coPresence[$key]['nb_repliques'] += $repliquesEp[$p] ?? 0;
-                }
-
-                // Compter les scènes où TOUS les persos de la combo sont présents
-                // et calculer leur durée proportionnelle aux mots
-                if ($scenesEp && $dureeEp > 0 && $motsEp > 0) {
-                    foreach ($scenesEp as $sc) {
-                        $comboPresente = true;
-                        foreach ($combo as $p) {
-                            if (!in_array($p, $sc['persos_db'])) {
-                                $comboPresente = false;
-                                break;
-                            }
-                        }
-                        if ($comboPresente) {
-                            $coPresence[$key]['nb_scenes']++;
-                            // Durée proportionnelle aux mots de la scène
-                            $coPresence[$key]['duree_min'] += $dureeEp * ($sc['mots'] / $motsEp);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Arrondir les durées
-    foreach ($coPresence as &$cp) {
-        $cp['duree_min'] = (int)round($cp['duree_min']);
-    }
-    unset($cp);
-
-    // Trier par taille puis nb_episodes décroissant
-    usort($coPresence, function($a, $b) {
-        if ($a['taille'] !== $b['taille']) return $a['taille'] - $b['taille'];
-        return $b['nb_episodes'] - $a['nb_episodes'];
-    });
-
-    // Personnages qui ne se croisent jamais (aucun épisode en commun)
-    $pairesExistantes = [];
-    foreach ($coPresence as $cp) {
-        if ($cp['taille'] === 2) {
-            $pairesExistantes[implode('||', $cp['persos'])] = true;
-        }
-    }
-    $persosActifs = array_values(array_filter($parPersonnage, fn($p) => $p['nb_presences'] > 0));
-    $jamaisEnsemble = [];
-    for ($i = 0; $i < count($persosActifs); $i++) {
-        for ($j = $i + 1; $j < count($persosActifs); $j++) {
-            $a = $persosActifs[$i]['nom'];
-            $b = $persosActifs[$j]['nom'];
-            $kAB = ($a < $b) ? $a . '||' . $b : $b . '||' . $a;
-            if (!isset($pairesExistantes[$kAB])) {
-                $jamaisEnsemble[] = ['perso_a' => $a, 'perso_b' => $b];
-            }
-        }
-    }
+    $nbFinals = count(array_filter($episodes, fn($e) => in_array($e['jet'], JETS_FINIS, true)));
 
     // ── par_episode_scenes : détail des scènes par épisode (pour Densité et Timeline) ──
     // On extrait les scènes depuis stats_json déjà stocké par analyserTexte().
@@ -3797,7 +4238,7 @@ function handleAnalyse(PDO $db, array $body): void {
 
         $scenes = [];
         foreach ($storedScenes as $sc) {
-            // Résoudre les noms parsés vers les noms DB (même logique que les récurrences)
+            // Résoudre les noms parsés vers les noms DB
             $persosDB = [];
             foreach ($sc['persos'] ?? [] as $nomParse) {
                 $resolved = $resolveNomParse($nomParse);
@@ -3853,7 +4294,7 @@ function handleAnalyse(PDO $db, array $body): void {
     foreach ($tousPersonnages as $p) {
         foreach (['prenom','nom','nom_affichage'] as $champ) {
             if (!empty($p[$champ])) {
-                $nomsPersoExclus[] = $norm($p[$champ]); // $norm déjà défini plus haut
+                $nomsPersoExclus[] = normaliserNomPersoPourMatch($p[$champ]);
             }
         }
     }
@@ -3950,8 +4391,6 @@ function handleAnalyse(PDO $db, array $body): void {
         'nb_finals'              => $nbFinals,
         'nb_uploaded_by_saison'  => $nbUploadedBySaison,
         'total_episodes_serie'   => $totalEpisodesSerie,
-        'recurrences'            => array_values($coPresence),
-        'jamais_ensemble'        => $jamaisEnsemble,
         'par_episode_scenes'     => $parEpisodeScenes,
         'top_mots'               => $topMotsSansVerbes,
         'top_mots_avec_verbes'   => $topMotsAvecVerbes,
@@ -3959,6 +4398,11 @@ function handleAnalyse(PDO $db, array $body): void {
         'all_mots_avec_verbes'   => $allMotsAvecVerbes,
     ]);
 }
+// Un nombre tapé, collé ou importé : jamais du texte, jamais hors des bornes
+function nombreEntre($v, int $min, int $max): int|float {
+    return is_scalar($v) && is_numeric($v) ? max($min, min($max, $v + 0)) : $min;
+}
+
 // ===================== BATCH =====================
 
 function handleBatch(PDO $db, array $body): void {
@@ -3975,6 +4419,9 @@ function handleBatch(PDO $db, array $body): void {
 
     // episode_ids peut être vide uniquement si toutes les opérations sont des créations
     $toutesCreations = !empty($operations) && count(array_filter($operations, fn($o) => ($o['type'] ?? '') !== 'creer_episodes')) === 0;
+    // Un épisode supprimé entre-temps ne fait pas échouer tous les autres
+    $la = array_flip($db->query('SELECT id FROM episodes')->fetchAll(PDO::FETCH_COLUMN));
+    $episodeIds = array_values(array_filter($episodeIds, fn($i) => is_scalar($i) && isset($la[(int)$i])));
     if (empty($episodeIds) && !$toutesCreations) {
         http_response_code(400);
         echo json_encode(['error' => 'Aucun épisode sélectionné']);
@@ -3984,10 +4431,24 @@ function handleBatch(PDO $db, array $body): void {
     $resultats = [];
     $erreurs   = [];
 
-    $db->beginTransaction();
+    // Ce que lit l'auteur, dans le bandeau et le Journal : le nom d'un champ, d'une fiche ou d'un épisode, jamais une colonne ni un numéro interne
+    $champDit = ['jet' => 'Jet', 'etat_episode' => 'État', 'avancement' => 'Avancement', 'nb_pages' => 'Pages', 'code' => 'Code', 'date_diege' => 'Date diégétique',
+        'date_debut_ecriture' => "Début d'écriture", 'date_fin_ecriture' => "Fin d'écriture", 'intrigue_a' => 'Intrigue A', 'intrigue_b' => 'Intrigue B', 'intrigue_c' => 'Intrigue C',
+        'resume' => 'Résumé', 'commentaires' => 'Commentaires'];
+    $combien = fn(int $n) => $n . ($n > 1 ? ' épisodes' : ' épisode');
+    $surTous = $combien(count($episodeIds));
+    $nomsEpisodes = nomsEpisodesJournal($db);
+    $fiche = function (string $quoi, string $table, int $id) use ($db): string {
+        $st = $db->prepare('SELECT ' . ($table === 'personnages' ? "TRIM(COALESCE(prenom, '') || ' ' || COALESCE(nom, ''))" : 'nom') . " FROM $table WHERE id = ?");
+        $st->execute([$id]);
+        $nom = trim((string)$st->fetchColumn());
+        return $nom === '' ? $quoi : "$quoi « $nom »";
+    };
+
+    debuterEcriture($db);
     try {
         foreach ($operations as $op) {
-            $type = $op['type'] ?? '';
+            $type = is_array($op) ? texteCorps($op['type'] ?? '') : '';
 
             switch ($type) {
 
@@ -4004,6 +4465,16 @@ function handleBatch(PDO $db, array $body): void {
                         $erreurs[] = "Champ non autorisé : $champ";
                         break;
                     }
+                    $valeur = match (true) {
+                        $valeur === null => null,
+                        $champ === 'avancement' => nombreEntre($valeur, 0, 100),
+                        $champ === 'nb_pages' => nombreEntre($valeur, 0, 100000),
+                        default => texteCorps($valeur),
+                    };
+                    if (str_starts_with($champ, 'date_') && $valeur !== null && $valeur !== '' && !dateReelle($valeur)) {
+                        $erreurs[] = 'Cette date n\'existe pas.';
+                        break;
+                    }
                     foreach ($episodeIds as $epId) {
                         // Récupérer valeur avant pour le journal
                         $avStmt = $db->prepare("SELECT $champ FROM episodes WHERE id = ?");
@@ -4015,9 +4486,9 @@ function handleBatch(PDO $db, array $body): void {
 
                         // Journal
                         $db->prepare("INSERT INTO journal (action, categorie, entite_label, champ, valeur_avant, valeur_apres, description) VALUES (?,?,?,?,?,?,?)")
-                           ->execute(['update', 'episodes', "Épisode #$epId", $champ, $av, $valeur, "Batch — $champ mis à jour"]);
+                           ->execute(['update', 'episodes', $nomsEpisodes[$epId] ?? '', $champDit[$champ], $av, $valeur, "Batch — {$champDit[$champ]}"]);
                     }
-                    $resultats[] = "✓ $champ mis à jour sur " . count($episodeIds) . " épisode(s)";
+                    $resultats[] = "{$champDit[$champ]} : $surTous mis à jour";
                     break;
                 }
 
@@ -4025,22 +4496,29 @@ function handleBatch(PDO $db, array $body): void {
                 case 'dates_sequentielles': {
                     $champ     = $op['champ'] ?? 'date_diege'; // date_diege | date_debut_ecriture | date_fin_ecriture
                     $dateDebut = $op['date_debut'] ?? null;
-                    $pas       = max(1, (int)($op['pas_jours'] ?? 7));
+                    $pas       = (int)nombreEntre($op['pas_jours'] ?? 7, 1, 36500);
                     $champsOk  = ['date_diege', 'date_debut_ecriture', 'date_fin_ecriture'];
                     if (!in_array($champ, $champsOk) || !$dateDebut) {
-                        $erreurs[] = "dates_sequentielles : champ ou date_debut invalide";
+                        $erreurs[] = 'Choisis la date de départ.';
                         break;
                     }
-                    $dt = new DateTime($dateDebut);
+                    $dt = dateReelle($dateDebut);
+                    if (!$dt) {
+                        $erreurs[] = "Cette date n'existe pas.";
+                        break;
+                    }
+                    $avant = $db->prepare("SELECT $champ FROM episodes WHERE id = ?");
                     foreach ($episodeIds as $epId) {
+                        $avant->execute([$epId]);
+                        $av = $avant->fetchColumn();
                         $valeur = $dt->format('Y-m-d');
                         $db->prepare("UPDATE episodes SET $champ = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                            ->execute([$valeur, $epId]);
                         $db->prepare("INSERT INTO journal (action, categorie, entite_label, champ, valeur_avant, valeur_apres, description) VALUES (?,?,?,?,?,?,?)")
-                           ->execute(['update', 'episodes', "Épisode #$epId", $champ, null, $valeur, "Batch — dates séquentielles"]);
+                           ->execute(['update', 'episodes', $nomsEpisodes[$epId] ?? '', $champDit[$champ], $av ?: null, $valeur, 'Batch — dates à la suite']);
                         $dt->modify("+$pas days");
                     }
-                    $resultats[] = "✓ $champ séquentielles appliquées sur " . count($episodeIds) . " épisode(s)";
+                    $resultats[] = "{$champDit[$champ]}, à la suite : $surTous mis à jour";
                     break;
                 }
 
@@ -4051,15 +4529,17 @@ function handleBatch(PDO $db, array $body): void {
                     $count = 0;
                     foreach ($valeurs as $v) {
                         $epId   = (int)($v['episode_id'] ?? 0);
-                        $pages  = (int)($v['nb_pages'] ?? 0);
+                        $pages  = (int)nombreEntre($v['nb_pages'] ?? 0, 0, 100000);
                         if (!in_array($epId, $episodeIds)) continue;
+                        $avant = $db->query("SELECT nb_pages FROM episodes WHERE id = $epId")->fetchColumn();
+                        if ((int)$avant === $pages) continue;
                         $db->prepare("UPDATE episodes SET nb_pages = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                            ->execute([$pages, $epId]);
                         $db->prepare("INSERT INTO journal (action, categorie, entite_label, champ, valeur_avant, valeur_apres, description) VALUES (?,?,?,?,?,?,?)")
-                           ->execute(['update', 'episodes', "Épisode #$epId", 'nb_pages', null, $pages, "Batch — pages individuelles"]);
+                           ->execute(['update', 'episodes', $nomsEpisodes[$epId] ?? '', $champDit['nb_pages'], $avant, $pages, 'Batch — pages de chaque épisode']);
                         $count++;
                     }
-                    $resultats[] = "✓ nb_pages mis à jour sur $count épisode(s)";
+                    $resultats[] = 'Pages : ' . ($count ? $combien($count) . ' mis à jour' : 'rien à changer');
                     break;
                 }
 
@@ -4067,28 +4547,31 @@ function handleBatch(PDO $db, array $body): void {
                 case 'ajouter_personnage': {
                     $pId      = (int)($op['personnage_id'] ?? 0);
                     $present  = (int)($op['present'] ?? 1);
-                    $repliques = (int)($op['nb_repliques'] ?? 0);
-                    if (!$pId) { $erreurs[] = "ajouter_personnage : personnage_id manquant"; break; }
+                    $repliques = isset($op['nb_repliques']) ? (int)$op['nb_repliques'] : null;
+                    $deja = $db->prepare('SELECT nb_repliques FROM episode_personnages WHERE episode_id = ? AND personnage_id = ?');
+                    if (!$pId) { $erreurs[] = 'Choisis un personnage.'; break; }
                     foreach ($episodeIds as $epId) {
                         // Upsert : supprimer l'existant puis réinsérer
+                        $deja->execute([$epId, $pId]);
+                        $compte = $repliques ?? (int)$deja->fetchColumn();
                         $db->prepare("DELETE FROM episode_personnages WHERE episode_id = ? AND personnage_id = ?")
                            ->execute([$epId, $pId]);
                         $db->prepare("INSERT INTO episode_personnages (episode_id, personnage_id, present, nb_repliques) VALUES (?,?,?,?)")
-                           ->execute([$epId, $pId, $present, $repliques]);
+                           ->execute([$epId, $pId, $present, $compte]);
                     }
-                    $resultats[] = "✓ Personnage #$pId ajouté sur " . count($episodeIds) . " épisode(s)";
+                    $resultats[] = $fiche('Personnage', 'personnages', $pId) . " ajouté à $surTous";
                     break;
                 }
 
                 // ── Retirer personnage ──────────────────────────────────────
                 case 'retirer_personnage': {
                     $pId = (int)($op['personnage_id'] ?? 0);
-                    if (!$pId) { $erreurs[] = "retirer_personnage : personnage_id manquant"; break; }
+                    if (!$pId) { $erreurs[] = 'Choisis un personnage.'; break; }
                     $placeholders = implode(',', array_fill(0, count($episodeIds), '?'));
                     $params = array_merge([$pId], $episodeIds);
                     $db->prepare("DELETE FROM episode_personnages WHERE personnage_id = ? AND episode_id IN ($placeholders)")
                        ->execute($params);
-                    $resultats[] = "✓ Personnage #$pId retiré de " . count($episodeIds) . " épisode(s)";
+                    $resultats[] = $fiche('Personnage', 'personnages', $pId) . " retiré de $surTous";
                     break;
                 }
 
@@ -4096,26 +4579,26 @@ function handleBatch(PDO $db, array $body): void {
                 case 'ajouter_lieu': {
                     $lId    = (int)($op['lieu_id'] ?? 0);
                     $statut = $op['statut'] ?? 'present';
-                    if (!$lId) { $erreurs[] = "ajouter_lieu : lieu_id manquant"; break; }
+                    if (!$lId) { $erreurs[] = 'Choisis un lieu.'; break; }
                     foreach ($episodeIds as $epId) {
                         $db->prepare("DELETE FROM episode_lieux WHERE episode_id = ? AND lieu_id = ?")
                            ->execute([$epId, $lId]);
                         $db->prepare("INSERT INTO episode_lieux (episode_id, lieu_id, statut) VALUES (?,?,?)")
                            ->execute([$epId, $lId, $statut]);
                     }
-                    $resultats[] = "✓ Lieu #$lId ajouté sur " . count($episodeIds) . " épisode(s)";
+                    $resultats[] = $fiche('Lieu', 'lieux', $lId) . " ajouté à $surTous";
                     break;
                 }
 
                 // ── Retirer lieu ────────────────────────────────────────────
                 case 'retirer_lieu': {
                     $lId = (int)($op['lieu_id'] ?? 0);
-                    if (!$lId) { $erreurs[] = "retirer_lieu : lieu_id manquant"; break; }
+                    if (!$lId) { $erreurs[] = 'Choisis un lieu.'; break; }
                     $placeholders = implode(',', array_fill(0, count($episodeIds), '?'));
                     $params = array_merge([$lId], $episodeIds);
                     $db->prepare("DELETE FROM episode_lieux WHERE lieu_id = ? AND episode_id IN ($placeholders)")
                        ->execute($params);
-                    $resultats[] = "✓ Lieu #$lId retiré de " . count($episodeIds) . " épisode(s)";
+                    $resultats[] = $fiche('Lieu', 'lieux', $lId) . " retiré de $surTous";
                     break;
                 }
 
@@ -4123,26 +4606,26 @@ function handleBatch(PDO $db, array $body): void {
                 case 'ajouter_theme': {
                     $tId      = (int)($op['theme_id'] ?? 0);
                     $intensite = $op['intensite'] ?? 'mention';
-                    if (!$tId) { $erreurs[] = "ajouter_theme : theme_id manquant"; break; }
+                    if (!$tId) { $erreurs[] = 'Choisis un thème.'; break; }
                     foreach ($episodeIds as $epId) {
                         $db->prepare("DELETE FROM episode_themes WHERE episode_id = ? AND theme_id = ?")
                            ->execute([$epId, $tId]);
                         $db->prepare("INSERT INTO episode_themes (episode_id, theme_id, intensite) VALUES (?,?,?)")
                            ->execute([$epId, $tId, $intensite]);
                     }
-                    $resultats[] = "✓ Thème #$tId ajouté sur " . count($episodeIds) . " épisode(s)";
+                    $resultats[] = $fiche('Thème', 'themes', $tId) . " ajouté à $surTous";
                     break;
                 }
 
                 // ── Retirer thème ───────────────────────────────────────────
                 case 'retirer_theme': {
                     $tId = (int)($op['theme_id'] ?? 0);
-                    if (!$tId) { $erreurs[] = "retirer_theme : theme_id manquant"; break; }
+                    if (!$tId) { $erreurs[] = 'Choisis un thème.'; break; }
                     $placeholders = implode(',', array_fill(0, count($episodeIds), '?'));
                     $params = array_merge([$tId], $episodeIds);
                     $db->prepare("DELETE FROM episode_themes WHERE theme_id = ? AND episode_id IN ($placeholders)")
                        ->execute($params);
-                    $resultats[] = "✓ Thème #$tId retiré de " . count($episodeIds) . " épisode(s)";
+                    $resultats[] = $fiche('Thème', 'themes', $tId) . " retiré de $surTous";
                     break;
                 }
 
@@ -4151,10 +4634,13 @@ function handleBatch(PDO $db, array $body): void {
                     $saisonId = (int)($op['saison_id'] ?? 0);
                     $epDebut  = (int)($op['ep_debut']  ?? 0);
                     $epFin    = (int)($op['ep_fin']    ?? 0);
-                    if (!$saisonId || !$epDebut || !$epFin || $epDebut > $epFin) {
-                        $erreurs[] = "creer_episodes : paramètres invalides";
+                    if (!$saisonId || $epDebut < 1 || $epDebut > $epFin || $epFin - $epDebut > 200) {
+                        $erreurs[] = 'Choisis une saison, un premier et un dernier numéro (201 épisodes au plus à la fois).';
                         break;
                     }
+                    $stNumero = $db->prepare('SELECT numero FROM saisons WHERE id = ?');
+                    $stNumero->execute([$saisonId]);
+                    $numeroSaison = (int)$stNumero->fetchColumn();
                     $created = 0;
                     $skipped = 0;
                     for ($num = $epDebut; $num <= $epFin; $num++) {
@@ -4169,26 +4655,25 @@ function handleBatch(PDO $db, array $body): void {
                         $stIns->execute([$saisonId, $num]);
                         $newId = (int)$db->lastInsertId();
                         $db->prepare("INSERT INTO journal (action, categorie, entite_label, champ, valeur_avant, valeur_apres, description) VALUES (?,?,?,?,?,?,?)")
-                           ->execute(['create', 'episodes', "Épisode S{$saisonId}E{$num}", null, null, null, "Batch — création en masse"]);
+                           ->execute(['create', 'episodes', codeEpisode(['saison_numero' => $numeroSaison, 'numero_episode' => $num]), null, null, null, 'Batch — épisodes numérotés']);
                         $created++;
                     }
-                    $msg = "✓ $created épisode(s) créé(s)";
-                    if ($skipped) $msg .= " ($skipped ignoré(s), déjà existants)";
+                    $msg = $combien($created) . ($created > 1 ? ' créés' : ' créé');
+                    if ($skipped) $msg .= $skipped > 1 ? " ($skipped existaient déjà)" : ' (1 existait déjà)';
                     $resultats[] = $msg;
                     break;
                 }
 
                 default:
-                    $erreurs[] = "Type d'opération inconnu : $type";
+                    $erreurs[] = 'Opération inconnue.';
             }
         }
 
         $db->commit();
     } catch (Throwable $e) {
         $db->rollBack();
-        http_response_code(500);
-        echo json_encode(['error' => $e->getMessage()]);
-        return;
+        // Un personnage supprimé entre-temps, un disque plein : index.php sait le dire en clair
+        throw $e;
     }
 
     echo json_encode([
@@ -4217,14 +4702,34 @@ function initJournalTable(PDO $db): void {
     ");
 }
 
+// Un épisode dans le Journal : son titre, ou son code s'il n'en a pas
+function nomsEpisodesJournal(PDO $db): array {
+    $noms = [];
+    foreach ($db->query('SELECT e.id, e.titre, e.numero_episode, s.numero AS saison_numero FROM episodes e JOIN saisons s ON s.id = e.saison_id') as $e) {
+        $noms[(int)$e['id']] = trim((string)$e['titre']) ?: codeEpisode($e);
+    }
+    return $noms;
+}
+
 function handleJournal(PDO $db, string $method, ?int $id, array $body): void {
     initJournalTable($db);
 
     switch ($method) {
         case 'GET':
-            $rows = $db->prepare("SELECT * FROM journal ORDER BY created_at DESC");
-            $rows->execute();
-            echo json_encode($rows->fetchAll());
+            $lignes = $db->query('SELECT * FROM journal ORDER BY created_at DESC, id DESC')->fetchAll();
+            // Un épisode noté par son numéro interne : on dit lequel c'est. Avant la version 0.1.2, l'édition groupée
+            // écrivait « Épisode #57 » ; la première apparition d'un décor garde le numéro, et suit donc un nouveau titre
+            $noms = null;
+            $lequel = function (string $n) use ($db, &$noms): string {
+                $noms ??= nomsEpisodesJournal($db);
+                return $noms[(int)$n] ?? 'Épisode supprimé depuis';
+            };
+            foreach ($lignes as &$l) {
+                if (preg_match('/^Épisode #(\d+)$/u', (string)$l['entite_label'], $m)) $l['entite_label'] = $lequel($m[1]);
+                if ($l['champ'] === 'Première apparition') foreach (['valeur_avant', 'valeur_apres'] as $k) if (ctype_digit((string)$l[$k])) $l[$k] = $lequel($l[$k]);
+            }
+            unset($l);
+            echo json_encode($lignes);
             break;
 
         case 'POST':
@@ -4300,15 +4805,18 @@ function lecteursEnsemble(PDO $db): array {
     $critiques = [];
     foreach ($db->query('SELECT lecteur_id, episode_id, COUNT(*) AS n FROM lecteur_episode_critiques GROUP BY lecteur_id, episode_id')->fetchAll() as $c) $critiques["{$c['lecteur_id']}:{$c['episode_id']}"] = (int)$c['n'];
     $script = [];
-    foreach ($episodes as $e) $script[(int)$e['id']] = trim((string)$e['texte_episode']) !== '' ? md5(trim((string)$e['texte_episode'])) : null;
+    // La seconde empreinte est celle des envois notés avant la version 0.1.2, réglages de Beat compris
+    foreach ($episodes as $e) $script[(int)$e['id']] = trim((string)$e['texte_episode']) !== '' ? [md5(trim(sansBeat((string)$e['texte_episode']))), md5(trim((string)$e['texte_episode']))] : null;
     $cases = [];
     $relances = [];
-    $aujourdhui = new DateTime('today');
+    $aujourdhui = new DateTime(aujourdhui());
     foreach ($db->query('SELECT lecteur_id, episode_id, envoye_le, note, commentaire, empreinte FROM lecteur_episodes')->fetchAll() as $r) {
         $cle = "{$r['lecteur_id']}:{$r['episode_id']}";
         $repondu = $r['note'] !== null || trim((string)$r['commentaire']) !== '' || isset($critiques[$cle]);
-        $jours = preg_match('/^\d{4}-\d{2}-\d{2}/', (string)$r['envoye_le']) ? (int)$aujourdhui->diff(new DateTime(substr($r['envoye_le'], 0, 10)))->days : null;
-        $change = $r['empreinte'] !== null && ($script[(int)$r['episode_id']] ?? null) !== null && $r['empreinte'] !== $script[(int)$r['episode_id']];
+        $envoi = dateReelle(substr((string)$r['envoye_le'], 0, 10));
+        // Un envoi noté dans le futur n'attend pas encore de réponse
+        $jours = $envoi ? max(0, (int)$envoi->diff($aujourdhui)->format('%r%a')) : null;
+        $change = $r['empreinte'] !== null && ($script[(int)$r['episode_id']] ?? null) !== null && !in_array($r['empreinte'], $script[(int)$r['episode_id']], true);
         $cases[$cle] = ['envoye' => (string)$r['envoye_le'], 'note' => $r['note'] === null ? null : (float)$r['note'], 'repondu' => $repondu, 'jours' => $jours, 'change' => $change];
         if (!$repondu && $jours !== null && $jours >= 14) $relances[] = ['lecteur' => (int)$r['lecteur_id'], 'episode' => (int)$r['episode_id'], 'jours' => $jours];
     }
@@ -4334,7 +4842,7 @@ function handleLecteurs(PDO $db, string $method, array $parts, array $body): voi
         $ids = $body['ids'] ?? [];
         if (!is_array($ids)) { http_response_code(422); echo json_encode(['error' => 'Ordre invalide']); return; }
         $update = $db->prepare('UPDATE lecteurs SET ordre = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?');
-        $db->beginTransaction();
+        debuterEcriture($db);
         try {
             foreach (array_values($ids) as $ordre => $id) {
                 if (!is_numeric($id)) continue;
@@ -4436,7 +4944,7 @@ function handleLecteurs(PDO $db, string $method, array $parts, array $body): voi
         $txt->execute([$episodeId]);
         $script = (string)$txt->fetchColumn();
         $st = $db->prepare('INSERT INTO lecteur_episodes (lecteur_id, episode_id, envoye_le, note, commentaire, empreinte) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(lecteur_id, episode_id) DO UPDATE SET envoye_le=excluded.envoye_le, note=excluded.note, commentaire=excluded.commentaire, empreinte=excluded.empreinte, updated_at=CURRENT_TIMESTAMP');
-        $st->execute([$lecteurId, $episodeId, $body['envoye_le'] ?? date('Y-m-d'), ($body['note'] ?? '') !== '' ? (float)$body['note'] : null, trim(texteCorps($body['commentaire'] ?? '')) ?: null, trim($script) !== '' ? md5(trim($script)) : null]);
+        $st->execute([$lecteurId, $episodeId, $body['envoye_le'] ?? aujourdhui(), ($body['note'] ?? '') !== '' ? (float)$body['note'] : null, trim(texteCorps($body['commentaire'] ?? '')) ?: null, trim($script) !== '' ? md5(trim(sansBeat($script))) : null]);
         echo json_encode(['ok' => true]);
     } elseif ($method === 'PUT' && $episodeId) {
         $st = $db->prepare('UPDATE lecteur_episodes SET envoye_le = ?, note = ?, commentaire = ?, updated_at = CURRENT_TIMESTAMP WHERE lecteur_id = ? AND episode_id = ?');

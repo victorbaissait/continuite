@@ -21,9 +21,12 @@ const FeuilleStyle = {
   },
 
   async _enregistrer() {
-    await api.put('analyse_notes', { cle: 'feuille-style', valeur: JSON.stringify(this.style) });
+    await Ecriture.note('feuille-style', JSON.stringify(this.style));
+    // Une autre fenêtre a pu ajouter une graphie entre-temps
+    const garde = objetNote(Ecriture.notes['feuille-style']);
+    if (garde.typo && Array.isArray(garde.graphies)) this.style = garde;
     this.resultat = null;
-    this.rendre();
+    Saisie.apres(this);
   },
 
   regler(regle, oui) {
@@ -36,6 +39,7 @@ const FeuilleStyle = {
     const variantes = (document.getElementById('fs-variantes')?.value || '').split(',').map(v => v.trim()).filter(v => v && v !== bonne);
     if (!bonne || !variantes.length) { toast('Écris la bonne graphie et au moins une variante.', 'info'); return; }
     this.style.graphies.push({ bonne, variantes, noms: document.getElementById('fs-noms')?.checked || false });
+    Saisie.vider('fs-bonne', 'fs-variantes', 'fs-noms');
     this._enregistrer();
   },
 
@@ -83,7 +87,7 @@ const FeuilleStyle = {
             <button type="button" class="btn btn-secondary btn-sm" onclick="FeuilleStyle.ajouterGraphie()">Ajouter</button>
           </div>
           ${this.suggestions.length ? `<h3 class="an-label">Des noms de réplique écrits de plusieurs façons</h3>
-          <ul class="ec-liste">${this.suggestions.map((s, i) => `<li><span><strong>${esc(s.bonne)}</strong> ← ${s.variantes.map(v => esc(v)).join(', ')} <span class="an-note">${s.repliques} répliques</span></span><button type="button" class="ec-lien" onclick="FeuilleStyle.accepterSuggestion(${i})">Ajouter</button></li>`).join('')}</ul>` : ''}
+          <ul class="ec-liste">${this.suggestions.map((s, i) => `<li><span><strong>${esc(s.bonne)}</strong> ← ${s.variantes.map(v => esc(v)).join(', ')} <span class="an-note">${accorder(s.repliques, 'répliques')}</span></span><button type="button" class="ec-lien" onclick="FeuilleStyle.accepterSuggestion(${i})">Ajouter</button></li>`).join('')}</ul>` : ''}
         </section>
       </div>
       <section class="an-carte">
@@ -100,7 +104,7 @@ const FeuilleStyle = {
   },
 
   async verifier() {
-    const r = await api.post('feuille_style', { action: 'verifier' });
+    const r = await api.essai.post('feuille_style', { action: 'verifier' });
     if (r.error) { toast(r.error, 'error'); return; }
     this.resultat = r;
     this.choisis = new Set(r.episodes.map(e => e.id));
@@ -118,8 +122,8 @@ const FeuilleStyle = {
   },
 
   async corriger() {
-    if (!this.choisis.size || !confirm(`Corriger ${this.choisis.size} épisode(s) ? L'ancien texte de chacun reste dans ses Versions.`)) return;
-    const r = await api.post('feuille_style', { action: 'appliquer', ids: [...this.choisis] });
+    if (!this.choisis.size || !confirm(`Corriger ${this.choisis.size} épisode(s) ? L'ancien texte reste à chaque fois dans les Versions.`)) return;
+    const r = await api.essai.post('feuille_style', { action: 'appliquer', ids: [...this.choisis] });
     if (r.error) { toast(r.error, 'error'); return; }
     window.DataStore?.invalidateForMutation('upload');
     toast(`${r.total} correction(s) dans ${r.episodes.length} épisode(s).`, 'success');

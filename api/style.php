@@ -50,17 +50,25 @@ function reglesStyle(array $style): array {
     if ($t['doubles']) $regles[] = ['doubles', '/(?<=\S) {2,}(?=\S)/u', fn($m) => ' '];
     foreach ($style['graphies'] as $g) {
         foreach ($g['variantes'] as $v) {
-            $q = preg_quote($v, '/');
+            // L'apostrophe droite trouve la courbe, sauf si c'est elle qu'on corrige : « l'eau » → « l’eau »
+            $souple = typoSimple($v) !== typoSimple($g['bonne']);
+            $q = $souple ? motifSouple($v) : preg_quote($v, '/');
+            // « Gaston » → « Gaston Lebrun » : là où le nom est déjà entier, on passe, sinon il s'allongerait à chaque correction
+            $saut = mb_strlen($g['bonne']) > mb_strlen($v) && mb_stripos(typoSimple($g['bonne']), typoSimple($v)) !== false
+                ? motifSouple($g['bonne']) . '(?![\p{L}\p{N}])(*SKIP)(*FAIL)|(?<![\p{L}\p{N}])' : '';
             $motif = $g['noms']
                 ? '/^([ \t]*)' . $q . '(?=[ \t]*(?:\(|$))/imu'
-                : '/(?<![\p{L}\p{N}])' . $q . '(?![\p{L}\p{N}])/iu';
-            $bonne = $g['bonne'];
-            $regles[] = ['graphie:' . $bonne, $motif, $g['noms']
-                ? fn($m) => $m[1] . remplacementAdapte(trim(mb_substr($m[0], mb_strlen($m[1]))), $bonne, false)
-                : fn($m) => remplacementAdapte($m[0], $bonne, false)];
+                : '/(?<![\p{L}\p{N}])' . $saut . $q . '(?![\p{L}\p{N}])/iu';
+            // « Dartagnan » devient « D’Artagnan » si la feuille veut des apostrophes courbes
+            $bonne = $t['apostrophe'] ? preg_replace("/(?<=\\p{L})'(?=\\p{L})/u", '’', $g['bonne']) : $g['bonne'];
+            $regles[] = ['graphie:' . $g['bonne'], $motif, $g['noms']
+                ? fn($m) => $m[1] . remplacementAdapte(trim(mb_substr($m[0], mb_strlen($m[1]))), $bonne, false, $souple)
+                : fn($m) => remplacementAdapte($m[0], $bonne, false, $souple)];
         }
     }
-    return $regles;
+    // Ce qui est mis de côté reste tel quel : une scène gardée pour plus tard, une note, et surtout les réglages de Beat
+    $passe = '/(?:' . motifCote() . ')(*SKIP)(*FAIL)|';
+    return array_map(fn($r) => [$r[0], $passe . substr($r[1], 1), $r[2]], $regles);
 }
 
 // Le texte corrigé, le nombre de changements par règle, et quelques exemples
@@ -98,7 +106,7 @@ function handleFeuilleStyle(PDO $db, string $method, array $body): void {
     $episodes = $db->query('SELECT e.id, e.numero_episode, e.titre, e.texte_episode, s.numero AS saison FROM episodes e JOIN saisons s ON s.id = e.saison_id ORDER BY s.numero, e.numero_episode, e.id')->fetchAll();
     $sortie = [];
     $total = 0;
-    if ($appliquer) $db->beginTransaction();
+    if ($appliquer) debuterEcriture($db);
     try {
         foreach ($episodes as $e) {
             $id = (int)$e['id'];

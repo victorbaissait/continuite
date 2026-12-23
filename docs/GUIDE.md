@@ -68,7 +68,7 @@ Pour un roman, **Découper en épisodes** (dans la liste des projets) propose un
 
 Un projet, c'est une œuvre : une série, un roman, un film, une BD, une pièce, une campagne de pub ou un jeu. Le menu en haut à gauche (le nom du projet) permet d'en créer, d'en ouvrir, d'en dupliquer ou d'en retirer. Un projet retiré va dans une corbeille, d'où on peut le restaurer.
 
-Le type du projet change le vocabulaire (saison et épisode, livre et chapitre, acte et scène…) et ajoute des vues propres. Par exemple :
+Le type du projet change le vocabulaire (saison et épisode, livre et chapitre, acte et scène…) et ajoute des vues propres. Seuls les mots de l'app changent : tes titres et tes noms restent comme tu les as écrits. Par exemple :
 - le **film** a ses actes, ses séquences, son plan de travail, ses feuilles de service et son budget ;
 - la **BD** a ses planches, ses bulles et son chemin de fer. Sous les bulles, les **bruitages** : combien, lesquels reviennent trop souvent, et leur variété. Sous les planches, le **temps de lecture** : un regard par case et les mots des bulles, la durée de tout l'album, et les planches bien plus lentes ou bien plus rapides que les autres ;
 - le **théâtre** a sa distribution et ses didascalies. La vue **Conduite** prépare la feuille de régie : chaque effet de lumière ou de son tiré des didascalies (noir, projecteur, musique, on frappe…), avec l'acte, la scène et le « top », c'est-à-dire la fin de la réplique qui le déclenche. Elle s'exporte en tableur. Dans **Temps de parole**, **la fatigue des comédiens** donne pour chaque rôle sa plus longue tirade et le plus long moment passé en scène sans sortir ; au-delà de 250 mots d'affilée ou de 25 minutes, le rôle est signalé ;
@@ -93,7 +93,27 @@ Dans l'onglet **Épisodes**, importe le script de chaque épisode. Formats accep
 - **Un fichier par épisode** : sur la fiche d'un épisode, glisse le fichier ou clique pour le choisir. Un .txt ou un .fountain est analysé tout de suite. Les autres formats sont d'abord lus, puis leur texte est posé dans la zone en dessous : relis-le, puis clique **Analyser le texte** pour le garder.
 - **Plusieurs épisodes d'un coup** : **Projets → Importer des scripts**. Un nom de fichier comme « S2E05 », « 2x05 » ou « Saison 2 épisode 5 » place le script dans le bon épisode. Un épisode qui a déjà un script n'est jamais écrasé.
 - **Toute une série d'un coup** : **Choisir un dossier**. L'app parcourt les sous-dossiers ; un dossier « Saison 2 » donne la saison d'un fichier « Épisode 5 ». Les anciennes copies (« old », « copie », « ancien ») sont écartées, et si deux fichiers donnent le même épisode, le plus récent gagne. Tu vérifies la liste avant d'importer.
+- **Un PDF** : l'app retrouve les paragraphes d'après la place des mots sur la page. Elle recolle les lignes et les mots coupés, et laisse de côté les numéros de page, les titres courants, le filigrane et les « (SUITE) ». Une page scannée est une image : elle n'a pas de texte à lire. Deux textes côte à côte (« IMAGE » et « SON » d'un spot, deux personnes qui parlent en même temps) se mélangent : relis-les.
 - **Un format inconnu** : l'app regarde ce que contient le fichier plutôt que son extension. Un document Word, un Celtx ou un Montage mal nommé est reconnu. Sinon, elle récupère les morceaux de texte lisibles du fichier. Relis toujours l'aperçu : ce texte peut contenir des restes du logiciel d'origine. Pour un PDF ou un ancien .doc, elle explique comment l'exporter.
+
+**Ce que l'app reconnaît** dans un script de série ou de film :
+- une **scène** commence par INT., EXT., INT/EXT. ou I/E., même numérotée (« 12. INT. SALON - JOUR ») ;
+- une **réplique** suit un nom en capitales seul sur sa ligne (PAUL, M. DUPONT, PAUL (OFF)), ou tient sur la même ligne : « PAUL : Bonjour. » ;
+- en Fountain, « PAUL ^ » parle en même temps que le précédent, et « @McDonald » est un nom malgré ses minuscules ;
+- ce qui est entre `/*` et `*/` est mis de côté : rien n'y est compté ni imprimé, et le texte reste à sa place. Dans une série ou un film, les notes de Fountain, entre `[[` et `]]`, aussi ;
+- une **transition** (« COUPE SUR : », « FONDU AU NOIR. », « FIN DE L'ÉPISODE ») n'est dite par personne ; « COUPE LE MOTEUR ! » sous un nom est une réplique ;
+- un nom long ou composé (« LA DAME DU TROISIÈME ») compte dès qu'il est placé comme un nom : une ligne vide au-dessus, la réplique collée dessous.
+
+**Dans les autres projets**, un brouillon vide montre l'exemple à suivre :
+- **théâtre** : « PAUL. — Bonjour. », « PAUL, à part. — Bonjour. », « PAUL (bas) : Bonjour. », ou le nom seul sur sa ligne et la réplique dessous, jusqu'à la ligne vide. Une pièce tapée avec tous ses noms en minuscules (« Paul. — Bonjour. », « Le garde : Halte ! ») se lit aussi. Une ligne entre parenthèses est une didascalie. Sous le titre d'une scène, « PAUL, MARIE » donne les présents ;
+- **BD** : « CASE 1 », la description de l'image, puis « PAUL : Bonjour. » pour une bulle, « RÉCITATIF : … » et « SFX : … » ;
+- **pub** : « PLAN 1 », « IMAGE : une cuisine [3 s] », « PAUL : … », « VO : … », « SON : … », « SUPER : … » ou « SLOGAN : … » pour un texte à l'écran, « MENTION : … » pour la mention légale ;
+- **jeu** : « LIEU : La cuisine », « PAUL : … », « >> … » pour une réponse du joueur, « OBJET : corde », « SORTIE : Le port [si corde] », « ÉNIGME : corde + crochet -> grappin » ;
+- **roman** : un dialogue s'ouvre par un tiret ou des guillemets, et « dit Paul » donne celui qui parle. Trois astérisques séparent deux scènes.
+
+« GARDE 1 », « PAUL (off) », « M. JOURDAIN » et « PAUL ET LÉA » sont lus comme des noms. Un mot qui décrit la page n'en est pas un : « DÉCOR : », « SLOGAN : », « INDICE : ». Si c'est vraiment quelqu'un chez toi, crée sa fiche, ou garde-le dans **Config → Noms détectés**.
+
+Si tu écris dans **Beat**, il range ses réglages à la fin du fichier. L'app les laisse où ils sont, ne les compte pas et ne les corrige jamais ; un enregistrement où seul le curseur a bougé n'est pas pris pour un changement.
 
 Avec Montage, l'app lit le script tel qu'il est dans le fichier, dans l'ordre des scènes. Les vieilles scènes que Montage garde parfois en mémoire (d'un modèle ou d'un épisode copié) sont laissées de côté. Un fichier Montage qui ne contient que la page de titre du modèle est signalé comme vide.
 
@@ -101,7 +121,7 @@ Montage gardait aussi des **notes sur chaque rôle**. Après l'import, l'app les
 
 ### Partager un projet
 
-**Config → Projet portable** enregistre un projet entier dans un seul fichier `.continuite` : textes, réglages, dessins, voix et cartes. On peut n'envoyer qu'une saison, ou seulement la bible.
+**Config → Projet portable** enregistre un projet entier dans un seul fichier `.continuite` : textes, réglages, dessins, voix et cartes. On peut n'envoyer qu'une saison, ou seulement la bible. Si tu envoies tout le projet à quelqu'un, coche **C'est pour quelqu'un d'autre** : tes lecteurs, ton journal et les restes des épisodes supprimés ne partent pas.
 
 Pour ouvrir un projet reçu :
 - double-clique sur le fichier `.continuite` ;
@@ -111,7 +131,7 @@ Pour ouvrir un projet reçu :
 L'app montre un aperçu avant d'importer. Tu choisis ensuite :
 - **Nouveau projet** : il s'ajoute à côté des tiens.
 - **Remplacer** le projet ouvert : l'ancien part dans la corbeille, d'où on peut le restaurer.
-- **Comparer et fusionner** : pour reprendre le travail d'un coauteur. L'app montre, épisode par épisode, ce qui diffère (titre, résumé, intrigues, script et brouillon, avec le nombre de lignes ajoutées et retirées). Pour chaque épisode, tu gardes le tien ou tu prends celui du fichier. Les épisodes qui n'existent que dans le fichier peuvent être ajoutés, comme les personnages et les lieux qui te manquent. Tout texte remplacé est d'abord gardé dans les Versions de l'épisode.
+- **Comparer et fusionner** : pour reprendre le travail d'un coauteur. L'app montre, épisode par épisode, ce qui diffère (titre, résumé, intrigues, script et brouillon, avec le nombre de lignes ajoutées et retirées). Pour chaque épisode, tu gardes le tien ou tu prends celui du fichier. Les épisodes qui n'existent que dans le fichier peuvent être ajoutés, comme les personnages et les lieux qui te manquent. Tout texte remplacé est d'abord gardé dans les Versions de l'épisode. Un champ vide chez l'autre n'efface pas le tien (un résumé, par exemple). Une copie du projet est faite avant la fusion : elle est dans **Config → Sauvegardes**.
 
 Les anciens fichiers `.lemenu` s'ouvrent aussi.
 
@@ -120,7 +140,7 @@ Les anciens fichiers `.lemenu` s'ouvrent aussi.
 ## Les onglets
 
 ### Épisodes
-La liste des épisodes par saison, avec leur titre, leur date dans l'histoire, l'avancement, le nombre de pages et la durée estimée. On y crée et modifie les épisodes, on y importe les scripts, et on y note les intrigues A, B et C.
+La liste des épisodes par saison, avec leur titre, leur date dans l'histoire, l'avancement, le nombre de pages et la durée estimée. On y crée et modifie les épisodes, on y importe les scripts, et on y note les intrigues A, B et C. Dans la fiche d'un épisode, Entrée enregistre. Fermer une fiche commencée demande toujours confirmation.
 
 ### Écriture
 L'atelier pour écrire un épisode, ou pour regarder toute la série. Les vues sont rangées en quatre familles : **Écrire** (reprendre, plan, brouillon, objectifs), **L'histoire** (personnages, mémoire, structure), **Relire** (à revoir, lisibilité, feuille de style) et **Produire** (dépouillement, export, tournage). Config → Interface permet toujours de les masquer ou de changer leur ordre dans chaque famille.
@@ -144,9 +164,9 @@ L'atelier pour écrire un épisode, ou pour regarder toute la série. Les vues s
     - le **PDF à annoter**, avec une grande marge à droite, des lignes numérotées et un interligne double, pour relire au stylo ;
     - le **dossier de présentation**, une page pour un producteur ou un éditeur avec le titre, l'idée en une phrase, le résumé, les personnages principaux (avec leur photo de casting) et les chiffres du projet. Les champs se remplissent une fois et restent dans le projet.
 - **Pour un épisode** :
-  - Préparer, Séquencier, Tableau de liège ;
-  - **Brouillon** : l'éditeur, avec recherche et remplacement dans l'épisode, et le mode concentration ;
-  - Lecture à la table (une voix par personnage), Versions, Structure, Gags par page. Dans **Versions**, **Chutier** réunit les scènes coupées de toute la série : celles qu'une version gardée contenait et que ni le script ni le brouillon n'ont plus. On les cherche, on les relit, et « Copier » en reprend une. **▶ Rejouer l'écriture** fait défiler les versions gardées comme un film : les scènes apparaissent (en vert), sont réécrites (en orange) ou disparaissent (barrées), avec le nombre de mots de chaque version.
+  - Préparer, Séquencier, Tableau de liège. Du séquencier, les cartes partent dans le brouillon ; si l'épisode a déjà un script, elles se placent à la suite ;
+  - **Brouillon** : l'éditeur, avec recherche et remplacement dans l'épisode (⌘Z annule aussi un « Tout remplacer »), et le mode concentration ;
+  - Lecture à la table (une voix par personnage), Versions, Structure, Gags par page. Dans **Versions**, **Chutier** réunit les scènes coupées de tout le projet : celles qu'une version gardée contenait et que ni le script ni le brouillon n'ont plus. On les cherche, on les relit, et « Copier » en reprend une. **▶ Rejouer l'écriture** fait défiler les versions gardées comme un film : les scènes apparaissent (en vert), sont réécrites (en orange) ou disparaissent (barrées), avec le nombre de mots de chaque version.
   - **Lire à plusieurs (Wi-Fi)**, dans la Lecture à la table (app de bureau) : chaque comédien suit le texte sur son téléphone, connecté au même Wi-Fi. L'app donne une adresse à ouvrir. Chacun choisit son rôle, ses répliques sont surlignées, et la ligne lue sur l'ordinateur avance chez tout le monde. Le partage ne sert que cet épisode, en lecture seule, derrière une adresse qui contient un code impossible à deviner. Il s'arrête avec **Arrêter le partage**, au bout de 4 heures, ou quand l'app se ferme. macOS peut demander d'autoriser les connexions entrantes la première fois.
 - Le brouillon reste à part tant que tu ne le valides pas comme script. Chaque version importante est gardée dans **Versions**.
 - **Révisions en couleur**, comme sur un tournage. Au-dessus de la liste des scènes du brouillon, **Figer cette version** la marque blanche, puis la suivante bleue, rose, jaune, verte… Chaque scène garde la couleur de la version où son texte est apparu, et une scène changée depuis la dernière version est hachurée en orange. Chaque envoi à un lecteur fige aussi une version (« Envoyé à … ») : on voit ce qui a changé depuis qu'il l'a reçu.
@@ -162,6 +182,8 @@ L'atelier pour écrire un épisode, ou pour regarder toute la série. Les vues s
 - **Jeu** : **Carte des lieux** (les lieux, leurs sorties et ce qu'il faut pour passer).
 - **Pub** : le **script image et son**, chaque spot en deux colonnes minutées, pour le client.
 - **Arcs** (Atelier) : la courbe d'un personnage, scène par scène, selon qu'il avance vers ce qu'il veut (▲) ou s'en éloigne (▼).
+
+Le storyboard suit le script : une scène déplacée, retouchée ou changée d'épisode garde ses plans, sa voix enregistrée et son plan au sol. Si tu retires une scène, ils attendent sous le storyboard, dans **De côté**. Ils reviennent seuls si tu la remets ; sinon, choisis une autre scène et clique sur **Rattacher**.
 
 ### Personnages
 - **Fiches** : qui est qui. Sur la fiche, **photo de casting** ajoute une image de référence (un comédien, un dessin) pour se représenter le personnage. Elle est réduite et gardée dans le projet ; rien n'est cherché en ligne.
@@ -199,7 +221,7 @@ Tout se recalcule sur les épisodes choisis à gauche (une saison, une sélectio
 Les traitements par lots : réanalyser les scripts, dater les épisodes à la suite, créer plusieurs épisodes d'un coup.
 
 ### Recherche
-Cherche dans les titres, les résumés, les commentaires, les thèmes, les lieux, les mentions et les scripts.
+Cherche dans les titres, les résumés, les commentaires, les thèmes, les lieux, les mentions et les scripts. Les accents et la forme des apostrophes ne comptent pas : « ete » trouve « été », « soeur » trouve « sœur ».
 
 **Remplacer dans toute la série** sert à renommer un personnage ou un lieu partout d'un coup :
 1. Tu vois d'abord un aperçu, épisode par épisode, avec des extraits.
@@ -263,7 +285,7 @@ Chaque projet est enregistré en entier, dans un fichier `.continuite` qu'on rou
 ### Dossier surveillé
 Tu écris dans Final Draft, Word, Fountain ou Montage ? **Config → App de bureau → Dossier surveillé** : choisis le dossier de tes scripts. Ensuite, quand un fichier change, l'app reprend son texte dans l'épisode, toute seule.
 
-- Le nom du fichier donne l'épisode : « S2E05 », « 2x05 » ou « Saison 2 épisode 5 ». Les fichiers sans numéro sont ignorés, comme ceux qui contiennent « old », « copie », « ancien » ou « sauvegarde ».
+- Le nom du fichier donne l'épisode : « S2E05 », « 2x05 » ou « Saison 2 épisode 5 ». Dans un autre projet, il parle comme lui : « Livre 2 chapitre 5 », « Acte II scène 3 », ou juste « Chapitre 5 » quand il n'y a qu'un livre. Les fichiers sans numéro sont ignorés, comme ceux qui contiennent « old », « copie », « ancien » ou « sauvegarde ».
 - Au premier passage, seuls les épisodes encore sans script sont remplis. Rien n'est écrasé tant que tu n'as pas modifié un fichier.
 - Quand un fichier modifié remplace un script, l'ancien texte est gardé dans les **Versions** de l'épisode.
 - Si deux fichiers donnent le même épisode, le plus récent gagne.
@@ -281,7 +303,7 @@ Formats repris : Fountain, texte, Markdown, Final Draft, Montage, Celtx, Highlan
 ### Deux fenêtres
 **Fichier → Nouvelle fenêtre** (⌘⇧N) ouvre une seconde fenêtre. Dans le brouillon d'un épisode, **Autre fenêtre** ouvre ce même brouillon à côté. C'est pratique pour relire l'épisode précédent pendant que tu écris le suivant.
 
-Les deux fenêtres partagent tes projets. Ce que tu écris dans l'une est enregistré dès que tu passes à l'autre, et l'autre se met à jour quand tu y reviens. Évite tout de même d'écrire en même temps dans le même brouillon depuis les deux fenêtres.
+Les deux fenêtres partagent tes projets. Ce que tu écris dans l'une est enregistré dès que tu passes à l'autre, et l'autre se met à jour quand tu y reviens. Si le même brouillon a changé des deux côtés, rien n'est perdu : l'autre texte est gardé dans ses **Versions**, sous le nom « Écrit dans une autre fenêtre ». Une fiche ouverte des deux côtés garde aussi les deux changements, s'ils portent sur des champs différents.
 
 ### Mot de passe
 **Config → App de bureau → Mot de passe** : l'app demande alors ce mot de passe à chaque ouverture. Elle peut aussi se verrouiller toute seule :
@@ -289,6 +311,8 @@ Les deux fenêtres partagent tes projets. Ce que tu écris dans l'une est enregi
 - quand l'ordinateur se met en veille ou se verrouille.
 
 **Fichier → Verrouiller** (⌘L) la verrouille tout de suite. Après plusieurs erreurs, il faut attendre de plus en plus longtemps avant de réessayer.
+
+Une fiche commencée et pas encore enregistrée n'est pas perdue : elle attend, cachée, et revient telle quelle après le mot de passe.
 
 - **Ce n'est pas un chiffrement** : il empêche d'ouvrir tes projets dans l'app, mais les fichiers restent lisibles sur le disque. Pour les protéger aussi, active **FileVault** (Mac) ou **BitLocker** (Windows).
 - **Un mot de passe oublié ne se retrouve pas.** Pour retirer le verrou sans lui, quitte l'app et efface la ligne `"verrou"` du fichier `config.json` (dans `~/Library/Application Support/Continuite` sur Mac). Tes projets ne sont pas touchés.
@@ -302,7 +326,9 @@ Quand une nouvelle version sort, l'app te le propose : Télécharger, Plus tard,
 2. Son empreinte est vérifiée : un fichier abîmé est effacé.
 3. Tu installes toi-même.
 
-Tes projets ne sont pas touchés. **Rechercher les mises à jour…** est dans le menu Continuité (Mac) ou Aide (Windows, Linux).
+Tes projets ne sont pas touchés. Quand une version lit mieux les scripts, elle relit les tiens une fois, à la première ouverture de chaque projet. Le texte ne change pas ; les plans, les intrigues et les notes suivent leur scène. Une copie du projet d'avant reste dans **Config → Sauvegardes**.
+
+**Rechercher les mises à jour…** est dans le menu Continuité (Mac) ou Aide (Windows, Linux).
 
 ### Le clic droit et l'orthographe
 Dans un champ, le clic droit propose Couper, Copier, Coller et Tout sélectionner. Sur un mot souligné, il propose des corrections et **Ajouter au dictionnaire**. Les noms de tes personnages et de tes décors sont ajoutés au dictionnaire tout seuls : le correcteur ne les souligne plus. Sur un texte sélectionné, il propose aussi **Chercher dans la série**.
@@ -329,7 +355,9 @@ Sur Windows et Linux, remplace ⌘ par Ctrl. Chacun se change dans **Config → 
 | ⌘⇧E | Enregistrer la page en PDF |
 | ⌘⇧F | Mode concentration (depuis le brouillon d'un épisode) |
 | ⌘, | Réglages (Config) |
-| Échap | Sortir du mode concentration |
+| Échap | Fermer la fenêtre ouverte, ou sortir du mode concentration |
+
+Tout se fait aussi au clavier : Tab passe d'un élément à l'autre, Entrée ou Espace l'ouvre.
 
 ### Mode concentration
 Depuis le brouillon d'un épisode, le bouton **Concentration** (ou ⌘⇧F) met l'éditeur seul en plein écran, avec le nombre de mots. Échap pour sortir.

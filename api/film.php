@@ -11,18 +11,18 @@ function estFilm(): bool {
 }
 
 function estSlugline(string $ligne): bool {
-    return (bool)preg_match('/^(INT\.|EXT\.|INT |EXT |INT\/EXT|I\/E\b|INT$|EXT$)/iu', $ligne);
+    return (bool)preg_match(EN_TETE, $ligne);
 }
 
 // Les pages d'un morceau de scénario, au huitième près, d'après la place qu'il prendrait mis en page
 function pagesScenario(string $texte): float {
     $lignes = 0;
     $dialogue = false;
-    foreach (explode("\n", str_replace("\r", '', $texte)) as $ligne) {
+    foreach (explode("\n", sansCote(str_replace("\r", '', $texte))) as $ligne) {
         $ligne = trim($ligne);
         if ($ligne === '') { $lignes++; $dialogue = false; continue; }
         if (estSlugline($ligne)) { $lignes += 2; $dialogue = false; continue; }
-        $nom = preg_match('/^[A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ\s\'\-\d.]{0,35}(\s*\(.*\))?$/u', $ligne) && !estTransition($ligne);
+        $nom = preg_match('/^' . NOM_CAPITALES . '(\s*\(.*\))?$/u', $ligne) && !estTransition($ligne);
         if ($nom) { $lignes++; $dialogue = true; continue; }
         if (preg_match('/^\(.*\)$/u', $ligne)) { $lignes++; continue; }
         $lignes += max(1, (int)ceil(mb_strlen($ligne) / ($dialogue ? FILM_LARGEUR_DIALOGUE : FILM_LARGEUR_ACTION)));
@@ -32,11 +32,14 @@ function pagesScenario(string $texte): float {
 
 // Le texte d'avant la première séquence (page de titre), puis une entrée par séquence
 function sequencesScenario(string $texte): array {
-    $texte = str_replace(["\r", "\u{2019}", "\u{00A0}"], ['', "'", ' '], $texte);
+    // Le texte est coupé tel quel : ni les apostrophes ni les espaces ne changent
+    $texte = str_replace("\r", '', $texte);
     $avant = '';
     $sequences = [];
-    foreach (explode("\n", $texte) as $ligne) {
-        if (estSlugline(trim($ligne))) {
+    // Une séquence mise en commentaire n'en est plus une : elle reste où elle est, dans celle d'avant
+    $dehors = lignesHorsCote($texte);
+    foreach (explode("\n", $texte) as $n => $ligne) {
+        if (estSlugline(trim(str_replace("\u{00A0}", ' ', $dehors[$n])))) {
             $sequences[] = trim($ligne) . "\n";
             continue;
         }
@@ -57,12 +60,15 @@ function decouperFilm(string $texte, int $nbActes = 3, ?array $coupes = null): a
     if ($coupes === null) {
         $parts = [3 => [0.25, 0.75], 2 => [0.5], 4 => [0.25, 0.5, 0.75], 5 => [0.2, 0.4, 0.6, 0.8]][$nbActes] ?? [];
         $coupes = [];
-        foreach ($parts as $part) {
+        foreach ($parts as $k => $part) {
             $cumul = 0;
+            $coupe = $n - 1;
             foreach ($pages as $i => $p) {
-                if ($cumul >= $part * $total) { $coupes[] = $i; break; }
+                if ($cumul >= $part * $total) { $coupe = $i; break; }
                 $cumul += $p;
             }
+            // Une séquence qui couvre deux coupes ne fait pas disparaître un acte : chacun garde au moins une séquence
+            $coupes[] = min(max($coupe, ($coupes ? end($coupes) : 0) + 1), $n - (count($parts) - $k));
         }
     }
     $coupes = array_values(array_unique(array_filter(array_map('intval', $coupes), fn($c) => $c > 0 && $c < $n)));
@@ -92,10 +98,7 @@ function importerFilm(PDO $db, array $body): array {
     if (!empty($body['apercu'])) {
         return ['actes' => array_map(fn($a) => ['sequences' => $a['sequences'], 'pages' => $a['pages']], $decoupe['actes']), 'sequences' => $decoupe['sequences'], 'pages' => $decoupe['pages']];
     }
-    $resultats = [];
-    foreach ($decoupe['actes'] as $i => $acte) {
-        $resultats[] = importerScript($db, ['saison' => 1, 'numero' => $i + 1, 'titre' => '', 'texte' => $acte['texte']]);
-    }
+    $resultats = toutOuRien($db, fn() => array_map(fn($i, $acte) => importerScript($db, ['saison' => 1, 'numero' => $i + 1, 'titre' => '', 'texte' => $acte['texte']]), array_keys($decoupe['actes']), $decoupe['actes']));
     return ['actes' => $resultats, 'sequences' => $decoupe['sequences'], 'pages' => $decoupe['pages']];
 }
 
@@ -108,11 +111,9 @@ function recouperFilm(PDO $db, array $body): array {
     if (count($coupes) !== count($actes) - 1) return ['error' => 'Il faut une coupure entre chaque acte.'];
     $decoupe = decouperFilm($texte, count($actes), $coupes);
     if (count($decoupe['actes']) !== count($actes)) return ['error' => 'Chaque acte doit garder au moins une séquence.'];
-    foreach ($actes as $i => $a) {
-        ob_start();
-        handleUpload($db, ['episode_id' => (int)$a['id'], 'texte' => $decoupe['actes'][$i]['texte']]);
-        ob_end_clean();
-    }
+    $textes = [];
+    foreach ($actes as $i => $a) $textes[(int)$a['id']] = $decoupe['actes'][$i]['texte'];
+    remplacerScripts($db, array_column($actes, 'texte_episode', 'id'), $textes);
     return ['ok' => true, 'coupes' => $decoupe['coupes']];
 }
 
@@ -126,21 +127,15 @@ function sequencesFilm(PDO $db): array {
     foreach ($actes as $a) {
         $lu = sequencesScenario((string)$a['texte_episode']);
         foreach ($lu['sequences'] as $n => $seq) {
-            $lignes = explode("\n", trim($seq));
-            $slug = array_shift($lignes);
-            $persos = [];
-            $precedenteVide = true;
-            foreach ($lignes as $l) {
-                $l = trim($l);
-                if ($l === '') { $precedenteVide = true; continue; }
-                if ($precedenteVide && preg_match('/^([A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ][A-ZÀÂÉÈÊËÎÏÔÙÛÜÇ\s\'\-\d.]{0,35}?)\s*(\(.*\))?$/u', $l, $m) && !estTransition($l) && !estFauxPersonnage(trim($m[1]))) $persos[trim($m[1])] = ($persos[trim($m[1])] ?? 0) + 1;
-                $precedenteVide = false;
-            }
-            $moment = preg_match('/\b(JOUR|NUIT|MATIN|SOIR|AUBE|CRÉPUSCULE|PLUS TARD|CONTINU)\b/iu', $slug, $mm) ? mb_strtoupper($mm[1], 'UTF-8') : '';
+            $seq = sansCote(typoSimple($seq));
+            $slug = strtok(trim($seq), "\n");
+            // Qui parle, et combien de fois : la même lecture que l'analyse
+            $persos = array_count_values(array_filter(array_column(lireLignesEpisode($seq)['lignes'], 1), 'is_string'));
+            $lu = lireEnTete($slug);
             $sortie[] = [
                 'g' => $g, 'acte' => (int)$a['id'], 'n' => $n + 1,
-                'slug' => preg_replace('/\s*#[\w.-]+#\s*$/u', '', $slug),
-                'ext' => (bool)preg_match('/^EXT/iu', $slug), 'moment' => $moment,
+                'slug' => sansNumeroScene($slug), 'lieu' => $lu['lieu'],
+                'ext' => $lu['ext'], 'moment' => $lu['moment'],
                 'pages' => $pagination['sequences'][$g++] ?? pagesScenario($seq), 'persos' => array_keys($persos), 'repliques' => $persos,
                 'h' => empreinteSequence($seq),
             ];
@@ -206,7 +201,8 @@ function typeBlocScenario(string $style): string {
 function texteFdx(string $xml): string {
     $xp = new DOMXPath(lireXml($xml));
     $blocs = [];
-    foreach ($xp->query('//Content/Paragraph') as $p) {
+    // Deux répliques dites en même temps sont rangées dans un paragraphe à elles
+    foreach ($xp->query('//Content[not(ancestor::TitlePage)]/Paragraph[not(DualDialogue)] | //Content[not(ancestor::TitlePage)]/Paragraph/DualDialogue//Paragraph') as $p) {
         $texte = '';
         foreach ($xp->query('Text', $p) as $t) $texte .= $t->textContent;
         $blocs[] = [typeBlocScenario($p->getAttribute('Type')), $texte];
@@ -220,7 +216,7 @@ function texteHighland(string $octets): string {
     $zip = ouvrirZip($octets);
     for ($i = 0; $i < $zip->numFiles; $i++) {
         $nom = $zip->getNameIndex($i);
-        if (preg_match('/text\.(fountain|md|markdown|txt)$/i', $nom) && !str_contains($nom, '__MACOSX')) return decoderTexte($zip->getFromIndex($i));
+        if (preg_match('/text\.(fountain|md|markdown|txt)$/i', $nom) && !str_contains($nom, '__MACOSX')) return decoderTexte(lireDansZip($zip, $i));
     }
     throw new RuntimeException('Cette archive Highland ne contient pas de texte.');
 }
@@ -228,7 +224,7 @@ function texteHighland(string $octets): string {
 // Fade In : document.xml au format Open Screenplay Format
 function texteFadeIn(string $octets): string {
     $zip = ouvrirZip($octets);
-    $xml = $zip->getFromName('document.xml');
+    $xml = lireDansZip($zip, 'document.xml');
     if ($xml === false) throw new RuntimeException('Ce fichier Fade In ne contient pas de scénario.');
     $xp = new DOMXPath(lireXml($xml));
     $blocs = [];
@@ -248,7 +244,7 @@ function texteCeltx(string $octets): string {
         $nom = $zip->getNameIndex($i);
         if (!preg_match('/^script.*\.html?$/i', basename($nom))) continue;
         $doc = new DOMDocument();
-        @$doc->loadHTML('<?xml encoding="utf-8"?>' . $zip->getFromIndex($i), LIBXML_NONET);
+        @$doc->loadHTML('<?xml encoding="utf-8"?>' . lireDansZip($zip, $i), LIBXML_NONET);
         $blocs = [];
         foreach ((new DOMXPath($doc))->query('//p[@class]') as $p) {
             $classe = $p->getAttribute('class');

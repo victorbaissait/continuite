@@ -98,6 +98,22 @@ class LectureReseau {
     this.donnees = null;
     this.clients = new Set();
     this.minuteur = null;
+    this.file = Promise.resolve();
+  }
+
+  // Démarrer et arrêter passent l'un après l'autre : deux clics rapides laisseraient sinon un serveur ouvert que plus rien n'arrête
+  _aSonTour(f) {
+    const suite = this.file.then(f);
+    this.file = suite.catch(() => {});
+    return suite;
+  }
+
+  demarrer(options) {
+    return this._aSonTour(() => this._demarrer(options || {}));
+  }
+
+  arreter() {
+    return this._aSonTour(() => this._arreter());
   }
 
   actif() {
@@ -110,17 +126,17 @@ class LectureReseau {
     return { actif: true, urls: adressesLocales().map(a => `http://${a}:${port}/t/${this.jeton}`), lecteurs: this.clients.size, fin: this.fin };
   }
 
-  async demarrer({ titre, lignes }) {
-    await this.arreter();
+  async _demarrer({ titre, lignes }) {
+    await this._arreter();
     const propres = nettoyerLignes(lignes);
     if (!propres.some(l => l.texte.trim())) throw new Error('Rien à partager : l\'épisode est vide.');
     this.donnees = { titre: String(titre || '').slice(0, 200), lignes: propres, i: 0 };
     this.jeton = crypto.randomBytes(16).toString('hex');
     const prefixe = `/t/${this.jeton}`;
-    this.serveur = http.createServer((req, res) => {
+    const serveur = http.createServer((req, res) => {
       const entetes = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
       const chemin = String(req.url || '').split('?')[0];
-      if (req.method !== 'GET' || !(chemin === prefixe || chemin.startsWith(prefixe + '/'))) {
+      if (!this.donnees || req.method !== 'GET' || !(chemin === prefixe || chemin.startsWith(prefixe + '/'))) {
         res.writeHead(404, { ...entetes, 'content-type': 'text/plain; charset=utf-8' });
         res.end('Introuvable');
         return;
@@ -145,9 +161,19 @@ class LectureReseau {
         res.end();
       }
     });
-    this.serveur.headersTimeout = 10000;
-    this.serveur.requestTimeout = 15000;
-    await new Promise((ok, ko) => { this.serveur.once('error', ko); this.serveur.listen(0, '0.0.0.0', ok); });
+    serveur.headersTimeout = 10000;
+    serveur.requestTimeout = 15000;
+    // Sur un Wi-Fi public, n'importe qui peut ouvrir des connexions : l'app garde de la place pour ses propres enregistrements
+    serveur.maxConnections = CLIENTS_MAX * 3;
+    try {
+      await new Promise((ok, ko) => { serveur.once('error', ko); serveur.listen(0, '0.0.0.0', ok); });
+    } catch (e) {
+      this.jeton = null;
+      this.donnees = null;
+      throw new Error(`Le partage n'a pas pu s'ouvrir : ${e.message}`);
+    }
+    serveur.on('error', () => {});
+    this.serveur = serveur;
     this.fin = Date.now() + DUREE_MAX;
     this.minuteur = setTimeout(() => this.arreter(), DUREE_MAX);
     this.minuteur.unref?.();
@@ -162,7 +188,7 @@ class LectureReseau {
     for (const c of this.clients) c.write(`data: ${JSON.stringify({ i: n })}\n\n`);
   }
 
-  async arreter() {
+  async _arreter() {
     clearTimeout(this.minuteur);
     for (const c of this.clients) { try { c.end(); } catch { /* déjà fermé */ } }
     this.clients.clear();

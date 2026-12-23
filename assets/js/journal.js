@@ -89,11 +89,18 @@ const JournalTab = {
     const catLabel = Journal.CATEGORIES[e.categorie] || e.categorie;
 
     // Formatage de la date/heure
-    const dt = new Date(e.created_at);
+    const dt = dateLocale(e.created_at);
     const dateStr = dt.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: '2-digit' });
     const timeStr = dt.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 
     const hasDetail = e.action === 'update' && e.champ;
+
+    // Un titre, un nom, une description sont les mots de l'auteur : « La saison des pluies » reste tel quel dans un roman.
+    // Un code d'épisode et « Épisode supprimé depuis » sont ceux de l'app
+    const dit = t => (/^(S\d+)?E\d+$|^Épisode supprimé depuis$|^Saison \d+$/.test(t) ? esc(t) : `<span class="vo-brut">${esc(t)}</span>`);
+    const nom = `« ${e.entite_label} »`;
+    const phrase = String(e.description || '');
+    const la = e.entite_label ? phrase.indexOf(nom) : -1;
 
     return `
       <div class="journal-entry ${meta.cls}">
@@ -103,17 +110,17 @@ const JournalTab = {
         <div class="journal-entry-body">
           <div class="journal-entry-header">
             <span class="journal-cat-tag">${esc(catLabel)}</span>
-            ${e.entite_label ? `<span class="journal-entity">« ${esc(e.entite_label)} »</span>` : ''}
+            ${e.entite_label ? `<span class="journal-entity">« ${dit(e.entite_label)} »</span>` : ''}
           </div>
           ${hasDetail ? `
             <div class="journal-diff">
-              <span class="journal-champ">${esc(e.champ)}</span>
-              <span class="journal-avant">${esc(this._truncate(e.valeur_avant, 60))}</span>
+              <span class="journal-champ">${esc(Journal.champ(e.champ, e.categorie))}</span>
+              <span class="journal-avant">${dit(this._truncate(Journal.valeur(e.champ, e.valeur_avant), 60))}</span>
               <span class="journal-arrow">→</span>
-              <span class="journal-apres">${esc(this._truncate(e.valeur_apres, 60))}</span>
+              <span class="journal-apres">${dit(this._truncate(Journal.valeur(e.champ, e.valeur_apres), 60))}</span>
             </div>
           ` : `
-            <div class="journal-desc">${esc(e.description)}</div>
+            <div class="journal-desc">${la < 0 ? esc(phrase) : `${esc(phrase.slice(0, la))}« ${dit(e.entite_label)} »${esc(phrase.slice(la + nom.length))}`}</div>
           `}
         </div>
         <div class="journal-entry-time">

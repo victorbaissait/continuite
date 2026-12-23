@@ -71,9 +71,23 @@ function nomProjet(string $slug): string {
     return infosProjet($slug)['nom'];
 }
 
+// Écrit à côté puis met en place d'un coup : une coupure, ou une lecture au même moment, ne trouve jamais un fichier à moitié écrit
+function ecrireFichierSur(string $chemin, string $contenu): void {
+    $tmp = $chemin . '.' . bin2hex(random_bytes(4)) . '.tmp';
+    if (@file_put_contents($tmp, $contenu) !== strlen($contenu) || !@rename($tmp, $chemin)) {
+        @unlink($tmp);
+        throw new RuntimeException('Impossible d\'enregistrer : le disque est plein ou le dossier est protégé.');
+    }
+}
+
+// Déplace un dossier ou un fichier, et le dit si l'ordinateur refuse (fichier encore ouvert sous Windows, dossier protégé)
+function deplacer(string $de, string $vers): void {
+    if (!@rename($de, $vers)) throw new RuntimeException('Impossible de déplacer le projet : un de ses fichiers est encore ouvert, ou le dossier est protégé. Réessaie dans un instant.');
+}
+
 function ecrireInfosProjet(string $slug, array $changements): void {
     $infos = array_merge(infosProjet($slug), $changements);
-    file_put_contents(dossierProjet($slug) . '/projet.json', json_encode($infos, JSON_UNESCAPED_UNICODE));
+    ecrireFichierSur(dossierProjet($slug) . '/projet.json', json_encode($infos, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
 }
 
 function ecrireNomProjet(string $slug, string $nom): void {
@@ -84,7 +98,7 @@ function ouvrirBaseProjet(string $slug): PDO {
     $pdo = new PDO('sqlite:' . dossierProjet($slug) . '/sitcom.db');
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
-    $pdo->exec('PRAGMA busy_timeout = 5000');
+    $pdo->exec('PRAGMA busy_timeout = 20000');
     // Première ouverture (app toute neuve) : la base reçoit sa structure avant qu'on la lise
     mettreAJourSchema($pdo, dossierProjet($slug) . '/sitcom.db');
     return $pdo;
@@ -101,17 +115,52 @@ function resumeProjet(string $slug): array {
     ];
 }
 
+// Ce qui empêche de lire ou d'écrire une base, dit simplement (les numéros sont ceux de SQLite)
+function panneBase(Throwable $e): ?string {
+    if (!$e instanceof PDOException) return null;
+    $code = (int)($e->errorInfo[1] ?? $e->getCode()) & 0xFF;
+    // Sans aucune place, SQLite ne peut même plus ouvrir son fichier : le vrai motif est le disque
+    if (in_array($code, [8, 10, 14], true) && ($place = @disk_free_space(PROJETS_RACINE)) !== false && $place < 1048576) $code = 13;
+    return match ($code) {
+        5, 6 => 'Un autre enregistrement occupe ce projet. Réessaie dans un instant.',
+        8 => 'Le dossier de ce projet est en lecture seule : rien ne peut y être enregistré. Vérifie ses droits.',
+        10 => 'Le disque ne répond pas bien : ce projet n\'a pas pu être lu ou enregistré.',
+        11, 26 => 'Le fichier de ce projet est abîmé. L\'app n\'y a rien changé : reprends une sauvegarde.',
+        13 => 'Le disque est plein : rien n\'a été enregistré. Libère de la place, puis réessaie.',
+        14 => 'Le fichier de ce projet ne s\'ouvre pas. Vérifie son dossier et ses droits.',
+        default => null,
+    };
+}
+
+// Un projet abîmé reste dans la liste, avec la raison : les autres s'ouvrent et se sauvegardent toujours
+function resumeOuPanne(string $slug): array {
+    try {
+        return resumeProjet($slug);
+    } catch (PDOException $e) {
+        error_log((string)$e);
+        return ['slug' => $slug] + infosProjet($slug) + ['episodes' => 0, 'scripts' => 0, 'panne' => panneBase($e) ?? 'Ce projet ne s\'ouvre pas.'];
+    }
+}
+
 function slugsProjets(): array {
     $slugs = [''];
     foreach (glob(PROJETS_RACINE . '/projets/*/sitcom.db') ?: [] as $base) $slugs[] = basename(dirname($base));
     return $slugs;
 }
 
-function nouveauSlug(string $nom): string {
+function slugDe(string $nom, int $max): string {
     $plat = strtr(mb_strtolower($nom), ['à' => 'a', 'â' => 'a', 'ä' => 'a', 'ç' => 'c', 'é' => 'e', 'è' => 'e', 'ê' => 'e', 'ë' => 'e', 'î' => 'i', 'ï' => 'i', 'ô' => 'o', 'ö' => 'o', 'ù' => 'u', 'û' => 'u', 'ü' => 'u', 'œ' => 'oe', 'æ' => 'ae']);
-    $base = substr(trim((string)preg_replace('/[^a-z0-9]+/', '-', $plat), '-'), 0, 32) ?: 'projet';
+    return trim(substr(trim((string)preg_replace('/[^a-z0-9]+/', '-', $plat), '-'), 0, $max), '-');
+}
+
+function nouveauSlug(string $nom, string $sauf = ''): string {
+    $base = slugDe($nom, 32) ?: 'projet';
+    // Windows refuse un dossier qui porte le nom d'un de ses appareils
+    if (preg_match('/^(con|prn|aux|nul|com\d|lpt\d)$/', $base)) $base = "projet-$base";
     $slug = $base;
-    for ($n = 2; is_dir(dossierProjet($slug)); $n++) $slug = "$base-$n";
+    // Un projet retiré garde son identifiant dans la corbeille : un nouveau du même nom n'hérite ni de son dossier surveillé ni de ses sauvegardes
+    $pris = fn($s) => is_dir(dossierProjet($s)) || array_diff(glob(PROJETS_RACINE . "/corbeille/$s-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]") ?: [], [$sauf]);
+    for ($n = 2; $pris($slug); $n++) $slug = "$base-$n";
     return $slug;
 }
 
@@ -197,13 +246,13 @@ function enregistrerModelePerso(string $slug, string $nom): array {
     $st = $db->query("SELECT cle, valeur FROM analyse_notes WHERE cle IN ('interface', 'objectifs', 'mise-en-page', 'feuille-style')");
     foreach ($st->fetchAll() as $r) $notes[$r['cle']] = (string)$r['valeur'];
     $infos = infosProjet($slug);
-    if (!is_dir(dossierModeles())) mkdir(dossierModeles(), 0775, true);
-    $base = trim(preg_replace('/[^a-z0-9]+/', '-', strtolower(iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $nom) ?: 'modele')), '-') ?: 'modele';
-    $id = substr($base, 0, 50);
-    for ($i = 2; is_file(dossierModeles() . "/$id.json"); $i++) $id = substr($base, 0, 50) . "-$i";
+    if (!is_dir(dossierModeles())) @mkdir(dossierModeles(), 0775, true);
+    $base = slugDe($nom, 50) ?: 'modele';
+    $id = $base;
+    for ($i = 2; is_file(dossierModeles() . "/$id.json"); $i++) $id = "$base-$i";
     $modele = ['nom' => $nom, 'type' => $infos['type'], 'livres' => $infos['livres'], 'forme' => $infos['forme'], 'format' => $infos['format'], 'storyboard' => $infos['storyboard'],
         'mots' => $infos['mots'], 'saisons' => $saisons, 'notes' => $notes, 'cree_le' => date('c')];
-    file_put_contents(dossierModeles() . "/$id.json", json_encode($modele, JSON_UNESCAPED_UNICODE));
+    ecrireFichierSur(dossierModeles() . "/$id.json", json_encode($modele, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
     return ['id' => $id] + listerModelesPerso()[array_search($id, array_column(listerModelesPerso(), 'id'))];
 }
 
@@ -245,15 +294,45 @@ function appliquerModele(PDO $pdo, string $slug, string $type, string $modele): 
     $pdo->commit();
 }
 
+// Un dossier rien que pour ce projet : deux créations au même moment ne peuvent pas recevoir le même
+function reserverDossier(string $nom): string {
+    if (!is_dir(PROJETS_RACINE . '/projets')) @mkdir(PROJETS_RACINE . '/projets', 0775);
+    do {
+        $slug = nouveauSlug($nom);
+        if (@mkdir(dossierProjet($slug), 0775)) return $slug;
+        clearstatcache();
+    } while (is_dir(dossierProjet($slug)));
+    throw new RuntimeException('Impossible de créer le projet : le disque est plein ou le dossier est protégé.');
+}
+
+// Un projet qui n'a pas pu être créé en entier ne reste pas à moitié dans la liste
+function dansNouveauDossier(string $nom, callable $remplir): array {
+    $slug = reserverDossier($nom);
+    try {
+        $remplir($slug);
+        return resumeProjet($slug);
+    } catch (Throwable $e) {
+        supprimerDossier(dossierProjet($slug));
+        throw $e;
+    }
+}
+
 function creerProjet(string $nom, ?string $source, array $options = []): array {
-    $slug = nouveauSlug($nom);
-    if (!is_dir(PROJETS_RACINE . '/projets')) mkdir(PROJETS_RACINE . '/projets', 0775);
-    mkdir(dossierProjet($slug), 0775);
+    return dansNouveauDossier($nom, fn($slug) => remplirProjet($slug, $nom, $source, $options));
+}
+
+function remplirProjet(string $slug, string $nom, ?string $source, array $options): void {
     $chemin = dossierProjet($slug) . '/sitcom.db';
     $pdo = new PDO('sqlite:' . $chemin);
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     // La structure vient de la base d'origine : elle porte toutes les colonnes ajoutées au fil du temps
-    $structure = ouvrirBaseProjet('')->query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type = 'table' DESC, rowid")->fetchAll(PDO::FETCH_COLUMN);
+    try {
+        $structure = ouvrirBaseProjet('')->query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type = 'table' DESC, rowid")->fetchAll(PDO::FETCH_COLUMN);
+    } catch (PDOException $e) {
+        // Projet d'origine abîmé : le nouveau reçoit la structure d'une app toute neuve
+        $structure = [];
+        mettreAJourSchema($pdo, $chemin);
+    }
     // La base d'origine peut venir d'un import : son schéma n'est qu'une donnée. Seules des tables et des index
     // sont recréés, une instruction à la fois (prepare n'en exécute qu'une : rien d'autre ne peut se glisser derrière)
     foreach ($structure as $sql) {
@@ -261,7 +340,7 @@ function creerProjet(string $nom, ?string $source, array $options = []): array {
         $pdo->prepare($sql)->execute();
     }
     // Les règles de noms de la série d'origine ne valent pas pour une autre
-    $pdo->exec("INSERT INTO app_meta (key, value) VALUES ('noms_regles_seed_v1', '1'), ('stats_tables_backfilled_v1', '1')");
+    $pdo->exec("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('noms_regles_seed_v1', '1'), ('stats_tables_backfilled_v1', '1')");
     migrateSchema($pdo);
     $type = in_array($options['type'] ?? '', PROJET_TYPES, true) ? $options['type'] : 'serie';
     ecrireInfosProjet($slug, ['nom' => $nom, 'type' => $type, 'livres' => (string)($options['livres'] ?? 'un'), 'forme' => (string)($options['forme'] ?? 'long'), 'format' => (string)($options['format'] ?? 'fb'), 'storyboard' => !empty($options['storyboard'])]);
@@ -285,26 +364,28 @@ function creerProjet(string $nom, ?string $source, array $options = []): array {
     } else {
         renommerTitre($pdo, '', $nom);
     }
-    return resumeProjet($slug);
 }
 
 function dupliquerProjet(string $source): array {
     $nom = nomProjet($source) . ' (copie)';
-    $slug = nouveauSlug($nom);
-    if (!is_dir(PROJETS_RACINE . '/projets')) mkdir(PROJETS_RACINE . '/projets', 0775);
-    mkdir(dossierProjet($slug), 0775);
+    return dansNouveauDossier($nom, fn($slug) => remplirCopie($slug, $nom, $source));
+}
+
+function remplirCopie(string $slug, string $nom, string $source): void {
     $cible = dossierProjet($slug) . '/sitcom.db';
     $stmt = ouvrirBaseProjet($source)->prepare('VACUUM INTO ?');
-    $stmt->execute([$cible]);
+    // La base prend sa place en dernier : une copie coupée en route n'apparaît pas dans la liste comme si elle était entière
+    $stmt->execute(["$cible.part"]);
     ecrireInfosProjet($slug, ['nom' => $nom] + infosProjet($source));
-    // Les images du storyboard vivent à côté de la base
-    $images = dossierProjet($source) . '/storyboard';
-    if (is_dir($images)) {
-        mkdir(dossierProjet($slug) . '/storyboard', 0775);
-        foreach (glob("$images/*") ?: [] as $f) copy($f, dossierProjet($slug) . '/storyboard/' . basename($f));
+    // Les images du storyboard et des cartes vivent à côté de la base
+    foreach (['storyboard', 'cartes'] as $sous) {
+        $images = dossierProjet($source) . "/$sous";
+        if (!is_dir($images)) continue;
+        mkdir(dossierProjet($slug) . "/$sous", 0775);
+        foreach (glob("$images/*") ?: [] as $f) if (is_file($f) && !copy($f, dossierProjet($slug) . "/$sous/" . basename($f))) throw new RuntimeException('Toutes les images n\'ont pas pu être copiées : le disque est peut-être plein.');
     }
+    deplacer("$cible.part", $cible);
     renommerTitre(ouvrirBaseProjet($slug), nomProjet($source), $nom);
-    return resumeProjet($slug);
 }
 
 function listerCorbeille(): array {
@@ -321,20 +402,30 @@ function listerCorbeille(): array {
 function restaurerProjet(string $dossier): array {
     $source = PROJETS_RACINE . "/corbeille/$dossier";
     $infos = json_decode((string)@file_get_contents("$source/projet.json"), true);
-    $slug = nouveauSlug((string)($infos['nom'] ?? 'projet'));
-    if (!is_dir(PROJETS_RACINE . '/projets')) mkdir(PROJETS_RACINE . '/projets', 0775);
-    rename($source, dossierProjet($slug));
+    $slug = nouveauSlug((string)($infos['nom'] ?? 'projet'), $source);
+    if (!is_dir(PROJETS_RACINE . '/projets')) @mkdir(PROJETS_RACINE . '/projets', 0775);
+    deplacer($source, dossierProjet($slug));
     return resumeProjet($slug);
 }
 
 // Un projet retiré part dans data/corbeille/ : rien n'est effacé pour de bon
 function retirerProjet(string $slug): void {
     $corbeille = PROJETS_RACINE . '/corbeille';
-    if (!is_dir($corbeille)) mkdir($corbeille, 0775);
-    rename(dossierProjet($slug), "$corbeille/$slug-" . date('Ymd-His'));
+    if (!is_dir($corbeille)) @mkdir($corbeille, 0775);
+    deplacer(dossierProjet($slug), "$corbeille/$slug-" . date('Ymd-His'));
 }
 
 function handleProjets(string $method, array $parts, array $body): void {
+    try {
+        routerProjets($method, $parts, $body);
+    } catch (RuntimeException $e) {
+        if ($e instanceof PDOException || $e instanceof RequeteInvalide) throw $e;
+        http_response_code(409);
+        echo json_encode(['error' => $e->getMessage()], JSON_UNESCAPED_UNICODE);
+    }
+}
+
+function routerProjets(string $method, array $parts, array $body): void {
     $action = $parts[1] ?? '';
     $erreur = function (string $message, int $code = 400): void {
         http_response_code($code);
@@ -345,7 +436,7 @@ function handleProjets(string $method, array $parts, array $body): void {
     if (handlePortable($method, $action, $slugCorps, $body, $erreur, $slugValide)) return;
 
     if ($method === 'GET') {
-        echo json_encode($action === 'corbeille' ? listerCorbeille() : ($action === 'modeles' ? listerModelesPerso() : array_map('resumeProjet', slugsProjets())));
+        echo json_encode($action === 'corbeille' ? listerCorbeille() : ($action === 'modeles' ? listerModelesPerso() : array_map('resumeOuPanne', slugsProjets())));
         return;
     }
     if ($method !== 'POST') {

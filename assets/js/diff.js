@@ -25,7 +25,7 @@ const Diff = {
               <span class="diff-version-badge diff-badge-old">VERSION A</span>
               <span class="diff-panel-label" id="label-a">Version originale</span>
               <div class="diff-panel-actions">
-                <label class="btn btn-ghost btn-sm diff-upload-btn" title="Uploader un fichier texte">
+                <label class="btn btn-ghost btn-sm diff-upload-btn" title="Importer un fichier texte">
                   ↑ Fichier
                   <input type="file" accept=".txt,.fountain,.fdx,.md,.rtf,.pdf" onchange="Diff.loadFile(event,'a')" hidden>
                 </label>
@@ -35,7 +35,7 @@ const Diff = {
             <textarea
               id="diff-input-a"
               class="diff-textarea"
-              placeholder="Collez ici la version A de votre script…&#10;&#10;Ou uploadez un fichier .txt / .fountain / .pdf"
+              placeholder="Colle ici la version A de ton script…&#10;&#10;Ou importe un fichier .txt / .fountain / .pdf"
               spellcheck="false"
               oninput="Diff.onInput()"
             ></textarea>
@@ -57,7 +57,7 @@ const Diff = {
               <span class="diff-version-badge diff-badge-new">VERSION B</span>
               <span class="diff-panel-label" id="label-b">Nouvelle version</span>
               <div class="diff-panel-actions">
-                <label class="btn btn-ghost btn-sm diff-upload-btn" title="Uploader un fichier texte">
+                <label class="btn btn-ghost btn-sm diff-upload-btn" title="Importer un fichier texte">
                   ↑ Fichier
                   <input type="file" accept=".txt,.fountain,.fdx,.md,.rtf,.pdf" onchange="Diff.loadFile(event,'b')" hidden>
                 </label>
@@ -67,7 +67,7 @@ const Diff = {
             <textarea
               id="diff-input-b"
               class="diff-textarea"
-              placeholder="Collez ici la version B de votre script…&#10;&#10;Ou uploadez un fichier .txt / .fountain / .pdf"
+              placeholder="Colle ici la version B de ton script…&#10;&#10;Ou importe un fichier .txt / .fountain / .pdf"
               spellcheck="false"
               oninput="Diff.onInput()"
             ></textarea>
@@ -111,97 +111,15 @@ const Diff = {
     const file = event.target.files[0];
     if (!file) return;
     const label = document.getElementById(`label-${side}`);
-    const isPDF = file.name.toLowerCase().endsWith('.pdf');
-
-    if (isPDF) {
-      label.textContent = '⏳ Extraction PDF…';
-      const reader = new FileReader();
-      reader.onload = async e => {
-        try {
-          const pdfjsLib = window['pdfjs-dist/build/pdf'];
-          pdfjsLib.GlobalWorkerOptions.workerSrc =
-            'assets/vendor/pdfjs/pdf.worker.min.js';
-          const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(e.target.result) }).promise;
-          const lines = [];
-
-          for (let p = 1; p <= pdf.numPages; p++) {
-            const page = await pdf.getPage(p);
-            const content = await page.getTextContent();
-            const viewport = page.getViewport({ scale: 1 });
-            const pageW = viewport.width;
-
-            // 1. Grouper les items par ligne (même Y arrondi)
-            const byY = {};
-            for (const item of content.items) {
-              if (!item.str.trim()) continue;
-              const y = Math.round(item.transform[5]);
-              if (!byY[y]) byY[y] = [];
-              byY[y].push(item);
-            }
-
-            // 2. Trier les lignes de haut en bas (Y décroissant en PDF)
-            const sortedYs = Object.keys(byY).map(Number).sort((a, b) => b - a);
-
-            for (const y of sortedYs) {
-              const items = byY[y].sort((a, b) => a.transform[4] - b.transform[4]);
-              const text = items.map(i => i.str).join(' ').trim();
-              if (!text) continue;
-
-              // 3. Détecter le type de bloc via position X et style
-              const x = items[0].transform[4]; // position X du premier mot
-              const xPct = x / pageW; // position relative 0→1
-
-              // Heuristiques Fountain / script FR
-              const isUpper = text === text.toUpperCase() && /[A-ZÀ-Ü]{2,}/.test(text);
-              const isSceneHeader = isUpper && /^(INT\.|EXT\.|INT\/EXT\.|I\/E\.)/.test(text);
-              const isTransition = isUpper && (text.endsWith(':') || /FONDU|COUPE|CUT|SMASH/.test(text));
-              const isCentered = xPct > 0.35 && xPct < 0.65;
-              const isDialogue = xPct > 0.2 && xPct < 0.75 && !isUpper;
-              const isCharacter = isUpper && isCentered && !isSceneHeader && !isTransition;
-              const isParenthetical = text.startsWith('(') && text.endsWith(')');
-
-              let formatted = '';
-              if (isSceneHeader) {
-                formatted = '\n' + text + '\n';
-              } else if (isTransition) {
-                formatted = '\n' + ' '.repeat(40) + text + '\n';
-              } else if (isCharacter) {
-                formatted = '\n' + ' '.repeat(22) + text;
-              } else if (isParenthetical) {
-                formatted = ' '.repeat(16) + text;
-              } else if (isDialogue) {
-                formatted = ' '.repeat(10) + text;
-              } else {
-                // Action / description
-                formatted = text;
-              }
-              lines.push(formatted);
-            }
-            // Séparateur de page
-            lines.push('\n— Page ' + p + ' —\n');
-          }
-
-          document.getElementById(`diff-input-${side}`).value = lines.join('\n');
-          label.textContent = `${file.name} (${pdf.numPages} p.)`;
-          this._updateStats(side);
-          this.onInput();
-        } catch (err) {
-          console.error(err);
-          label.textContent = '⚠ Erreur lecture PDF';
-          if (typeof toast !== 'undefined') toast('Impossible de lire ce PDF', 'error');
-        }
-      };
-      reader.readAsArrayBuffer(file);
-    } else {
-      const reader = new FileReader();
-      reader.onload = e => {
-        document.getElementById(`diff-input-${side}`).value = e.target.result;
-        label.textContent = file.name;
-        this._updateStats(side);
-        this.onInput();
-      };
-      reader.readAsText(file, 'UTF-8');
-    }
+    // Comme à l'import : PDF, Final Draft, RTF, Word… donnent leur texte, et un vieux .txt garde ses accents
+    const avant = label.textContent;
+    label.textContent = `Lecture de ${file.name}…`;
+    Projets._lireTexte(file).then(texte => {
+      document.getElementById(`diff-input-${side}`).value = texte;
+      label.textContent = file.name;
+      this._updateStats(side);
+      this.onInput();
+    }).catch(e => { label.textContent = avant; toast(e.message || 'Impossible de lire ce fichier.', 'error'); });
     event.target.value = '';
   },
 
@@ -224,7 +142,7 @@ const Diff = {
     const lines = text.split('\n').length;
     const words = text.trim().split(/\s+/).length;
     const chars = text.length;
-    el.textContent = `${lines} lignes · ${words} mots · ${chars} car.`;
+    el.textContent = `${accorder(lines, 'lignes')} · ${accorder(words, 'mots')} · ${chars} car.`;
   },
 
   clearPanel(side) {
@@ -257,34 +175,10 @@ const Diff = {
     this.rerender();
   },
 
-  // ── Algorithme LCS / diff ────────────────────────────────────────────────
+  // ── Différences ligne à ligne (api.js : comparerSuites) ──────────────────
   _computeDiff(linesA, linesB) {
-    // Myers diff simplifié via LCS
-    const n = linesA.length, m = linesB.length;
-    // dp[i][j] = longueur LCS
-    const dp = Array.from({length: n+1}, () => new Uint16Array(m+1));
-    for (let i = n-1; i >= 0; i--) {
-      for (let j = m-1; j >= 0; j--) {
-        if (linesA[i] === linesB[j]) dp[i][j] = dp[i+1][j+1] + 1;
-        else dp[i][j] = Math.max(dp[i+1][j], dp[i][j+1]);
-      }
-    }
-    // backtrack
-    const ops = []; // {type: 'eq'|'del'|'ins', lineA, lineB, text}
-    let i = 0, j = 0;
-    while (i < n || j < m) {
-      if (i < n && j < m && linesA[i] === linesB[j]) {
-        ops.push({type: 'eq', lineA: i+1, lineB: j+1, text: linesA[i]});
-        i++; j++;
-      } else if (j < m && (i >= n || dp[i][j+1] >= dp[i+1][j])) {
-        ops.push({type: 'ins', lineA: null, lineB: j+1, text: linesB[j]});
-        j++;
-      } else {
-        ops.push({type: 'del', lineA: i+1, lineB: null, text: linesA[i]});
-        i++;
-      }
-    }
-    return ops;
+    const type = { '=': 'eq', '-': 'del', '+': 'ins' };
+    return comparerSuites(linesA, linesB).map(o => ({ type: type[o.s], lineA: o.i === undefined ? null : o.i + 1, lineB: o.j === undefined ? null : o.j + 1, text: o.t }));
   },
 
   // Diff inline mot-à-mot pour les lignes modifiées adjacentes
@@ -391,7 +285,7 @@ const Diff = {
           <td class="diff-num">${op.lineB}</td><td class="diff-cell diff-cell-ins">${esc(op.text)}</td>
         </tr>`;
       } else if (op.type === 'chg') {
-        const {htmlA, htmlB} = this._inlineWordDiff(op.textA, op.textB);
+        const {htmlA, htmlB} = op.proche ? this._inlineWordDiff(op.textA, op.textB) : { htmlA: esc(op.textA), htmlB: esc(op.textB) };
         html += `<tr class="diff-row-chg">
           <td class="diff-num">${op.lineA}</td><td class="diff-cell diff-cell-del diff-cell-chg">${htmlA}</td>
           <td class="diff-num">${op.lineB}</td><td class="diff-cell diff-cell-ins diff-cell-chg">${htmlB}</td>
@@ -438,20 +332,49 @@ const Diff = {
     document.getElementById('diff-result').innerHTML = html;
   },
 
-  // Apparie suppressions/ajouts consécutifs en opérations 'chg'
+  // Dans un même passage, la ligne retirée et celle qui la remplace se font face (opération 'chg')
   _pairOps(ops) {
     const result = [];
-    let i = 0;
-    while (i < ops.length) {
-      if (ops[i].type === 'del' && i+1 < ops.length && ops[i+1].type === 'ins') {
-        result.push({type: 'chg', lineA: ops[i].lineA, lineB: ops[i+1].lineB, textA: ops[i].text, textB: ops[i+1].text});
-        i += 2;
-      } else {
-        result.push(ops[i]);
-        i++;
-      }
+    for (let i = 0; i < ops.length;) {
+      if (ops[i].type === 'eq') { result.push(ops[i++]); continue; }
+      const del = [], ins = [];
+      for (; i < ops.length && ops[i].type !== 'eq'; i++) (ops[i].type === 'del' ? del : ins).push(ops[i]);
+      for (const o of this._apparier(del, ins)) result.push(o);
     }
     return result;
+  },
+
+  // Les lignes qui ont le plus de mots en commun vont ensemble, sans changer l'ordre d'aucun des deux textes
+  _apparier(del, ins) {
+    const n = del.length, m = ins.length;
+    const face = (d, i, proche) => ({ type: 'chg', lineA: d.lineA, lineB: i.lineB, textA: d.text, textB: i.text, proche });
+    if (!n || !m) return n ? del : ins;
+    if (n * m > 40000) {
+      const court = Math.min(n, m);
+      return [...del.slice(0, court).map((d, k) => face(d, ins[k], false)), ...del.slice(court), ...ins.slice(court)];
+    }
+    const mots = t => t.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+    const A = del.map(o => mots(o.text)), B = ins.map(o => mots(o.text));
+    const parente = (x, y) => {
+      if (!x.length || !y.length) return 0;
+      const reste = new Map();
+      for (const w of x) reste.set(w, (reste.get(w) || 0) + 1);
+      let communs = 0;
+      for (const w of y) { const k = reste.get(w); if (k) { communs++; reste.set(w, k - 1); } }
+      return 2 * communs / (x.length + y.length);
+    };
+    // Deux lignes sans rapport se font face quand même, faute de mieux ; une ligne vide, jamais
+    const note = A.map(x => B.map(y => (x.length && y.length ? 0.1 + parente(x, y) : 0)));
+    const t = Array.from({ length: n + 1 }, () => new Float64Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) t[i][j] = Math.max(t[i + 1][j], t[i][j + 1], note[i][j] ? note[i][j] + t[i + 1][j + 1] : 0);
+    const result = [];
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (note[i][j] && t[i][j] === note[i][j] + t[i + 1][j + 1]) { result.push(face(del[i], ins[j], note[i][j] >= 0.4)); i++; j++; }
+      else if (t[i][j] === t[i + 1][j]) result.push(del[i++]);
+      else result.push(ins[j++]);
+    }
+    return [...result, ...del.slice(i), ...ins.slice(j)];
   },
 
   copyResult() {

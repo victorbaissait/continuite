@@ -129,7 +129,7 @@
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  width: 58px;
+  width: 68px;
 }
 
 .diff-compare-icon {
@@ -213,7 +213,7 @@
 .diff-result {
   flex: 1;
   overflow: auto;
-  background: var(--bg1, #111);
+  background: var(--bg2);
 }
 
 .diff-table {
@@ -264,7 +264,7 @@
 .diff-cell {
   padding: 4px 16px;
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
   vertical-align: top;
 }
 
