@@ -25,7 +25,7 @@ Les installateurs sont dans l'onglet **Releases** :
 - **Windows** : `Continuite-…-windows-x64.exe` ;
 - **Linux** : `Continuite-…-linux-x86_64.AppImage` ou `…-linux-amd64.deb`.
 
-L'app n'est pas signée par Apple. La première fois, fais un clic droit sur l'app, puis **Ouvrir**.
+L'app n'est pas signée par Apple : le Mac la bloque au premier lancement. Ouvre-la une fois, puis va dans **Réglages Système → Confidentialité et sécurité**, descends et clique sur **Ouvrir quand même**. Avant macOS 15, un clic droit sur l'app, puis **Ouvrir**, suffit.
 
 Tes projets sont rangés ici :
 - macOS : `~/Library/Application Support/Continuite/data`

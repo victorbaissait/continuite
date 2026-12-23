@@ -84,13 +84,12 @@ function findPhp(bundledCandidates = []) {
   return null;
 }
 
-/** Une valeur lue par PHP comme une ligne de php.ini : sans guillemets, « Program Files (x86) » ou « d'Artagnan » la casseraient. */
-const valeurIni = v => '"' + v.replace(/[\\"$]/g, '\\$&') + '"';
-
 /**
  * Options de lancement propres au PHP embarqué (repéré par le runtime.json posé à côté par fetch-php.js) :
  *  -n : ignorer tout php.ini présent sur l'ordinateur, pour ne dépendre d'aucun réglage extérieur ;
- *  extensions séparées (Windows) chargées depuis le dossier ext/ voisin, par chemin absolu.
+ *  extensions séparées (Windows) chargées depuis le dossier ext/ voisin de php.exe, là où Windows cherche d'abord.
+ *  Jamais par un chemin entier : PHP lit ses réglages de lancement dans l'ancien codage de Windows, et ne trouverait
+ *  rien sous un nom d'utilisateur polonais, russe ou japonais.
  * PHP du système (Homebrew…) : rien, il garde sa propre configuration.
  */
 function phpRuntimeArgs(phpPath) {
@@ -100,7 +99,7 @@ function phpRuntimeArgs(phpPath) {
   const args = ['-n'];
   const exts = Array.isArray(info.extensions) ? info.extensions : [];
   if (exts.length) {
-    args.push('-d', 'extension_dir=' + valeurIni(path.join(dir, 'ext')));
+    args.push('-d', 'extension_dir=ext');
     for (const e of exts) args.push('-d', 'extension=' + e);
   }
   return args;
@@ -466,4 +465,4 @@ class PhpServer extends EventEmitter {
   }
 }
 
-module.exports = { PhpServer, findPhp, checkPhp, phpRuntimeArgs, valeurIni, runtimeKey, phpRuntimeKey, devBundledPhp, SECRET_HEADER };
+module.exports = { PhpServer, findPhp, checkPhp, phpRuntimeArgs, runtimeKey, phpRuntimeKey, devBundledPhp, SECRET_HEADER };

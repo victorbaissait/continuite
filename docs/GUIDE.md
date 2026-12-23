@@ -33,8 +33,8 @@ Télécharge l'installateur de ton système sur la page [Releases](https://githu
 | Windows | `Continuite-…-windows-x64.exe` |
 | Linux | `Continuite-…-linux-x86_64.AppImage` ou `…-linux-amd64.deb` |
 
-- **Mac** : ouvre le `.dmg` et glisse Continuité dans Applications. L'app n'est pas signée par Apple : la première fois, fais un clic droit sur l'app, puis **Ouvrir**.
-- **Windows** : lance l'installateur. Il installe au besoin un composant de Microsoft (Visual C++), nécessaire au moteur de l'app.
+- **Mac** : ouvre le `.dmg` et glisse Continuité dans Applications. L'app n'est pas signée par Apple : le Mac la bloque au premier lancement. Ouvre-la une fois, puis va dans **Réglages Système → Confidentialité et sécurité**, descends et clique sur **Ouvrir quand même**. Avant macOS 15, un clic droit sur l'app, puis **Ouvrir**, suffit.
+- **Windows** : lance l'installateur. Il installe au besoin un composant de Microsoft (Visual C++), nécessaire au moteur de l'app. Si Windows prévient que l'app est inconnue, clique sur **Informations complémentaires**, puis sur **Exécuter quand même**.
 - **Linux** : rends l'AppImage exécutable (`chmod +x`) et lance-la, ou installe le `.deb`.
 
 ### Le premier lancement

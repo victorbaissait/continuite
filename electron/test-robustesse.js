@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { PhpServer, findPhp, devBundledPhp, phpRuntimeArgs, valeurIni } = require('./php-server');
+const { PhpServer, findPhp, devBundledPhp, phpRuntimeArgs, checkPhp } = require('./php-server');
 const { lireJson, ecrireJson } = require('./fichiers');
 
 (async () => {
@@ -19,8 +19,8 @@ const { lireJson, ecrireJson } = require('./fichiers');
   await s.start();
   const echecs = [];
   const verifier = (nom, ok, detail) => { console.log(`${ok ? 'OK' : 'KO'} ${nom}${ok || detail === undefined ? '' : ` — ${JSON.stringify(detail).slice(0, 400)}`}`); if (!ok) echecs.push(nom); };
-  const appel = async (methode, chemin, corps, projet) => {
-    const r = await s.request(`/api/index.php?${projet ? `projet=${projet}&` : ''}path=${chemin}`, { method: methode, body: corps === undefined ? undefined : JSON.stringify(corps), headers: { 'content-type': 'application/json' }, timeout: 60000 });
+  const appel = async (methode, chemin, corps, projet, serveur = s) => {
+    const r = await serveur.request(`/api/index.php?${projet ? `projet=${projet}&` : ''}path=${chemin}`, { method: methode, body: corps === undefined ? undefined : JSON.stringify(corps), headers: { 'content-type': 'application/json' }, timeout: 60000 });
     let json = null;
     try { json = JSON.parse(r.body.toString()); } catch { /* pas du JSON */ }
     return { statut: r.status, json, brut: r.body };
@@ -150,10 +150,36 @@ const { lireJson, ecrireJson } = require('./fichiers');
     const ficheLot = await lire(`episodes/${epLot}`);
     verifier('par lot : nombres bornés, personnage disparu dit en clair', Number(ficheLot.avancement) === 0 && Number(ficheLot.nb_pages) === 0 && ficheLot.jet !== 'Array' && absent.statut === 400 && !/SQL|FOREIGN/.test(absent.json.error), { f: [ficheLot.avancement, ficheLot.nb_pages, ficheLot.jet], absent });
 
-    // Dossiers d'installation aux noms particuliers : PHP doit lire le bon chemin
-    const rates = ['C:\\Program Files (x86)\\Continuité\\ext', 'C:\\Users\\d\'Artagnan\\ext', 'C:\\Hugo & Léa;=!~^\\ext', '\\\\serveur\\part\\ext', 'C:\\${HOME}\\$a\\100%#1\\ext']
-      .filter(v => execFileSync(php, ['-n', '-d', `extension_dir=${valeurIni(v)}`, '-r', 'echo ini_get("extension_dir");']).toString() !== v);
-    verifier('PHP trouve ses extensions quel que soit le dossier', rates.length === 0, rates);
+    // Un nom d'utilisateur accentué, d'un autre alphabet, ou des signes que PHP prend pour les siens : l'app, PHP et les projets y vivent
+    const foyer = path.join(dossier, "Jérôme d'Artagnan & Łucja Жанна (x86) 100% #1;=!~^$a ${HOME}");
+    const embarque = fs.existsSync(path.join(path.dirname(php), 'runtime.json'));
+    for (const f of ['api', 'assets', 'router.php', 'index.html']) await fs.promises.cp(path.resolve(__dirname, '..', f), path.join(foyer, 'app', f), { recursive: true });
+    if (embarque) await fs.promises.cp(path.dirname(php), path.join(foyer, 'php'), { recursive: true, filter: f => !/[\\/](dev|extras|lib)$/.test(f) });
+    const phpLa = embarque ? path.join(foyer, 'php', path.basename(php)) : php;
+    const presents = checkPhp(phpLa);
+    verifier('dossier au nom difficile : PHP démarre avec ses extensions', presents.ok, presents);
+    const la = new PhpServer({ phpPath: phpLa, appRoot: path.join(foyer, 'app'), dataDir: path.join(foyer, 'données'), logFile: path.join(foyer, 'php.log'), pool: 2 });
+    await la.start();
+    try {
+      const [accueil, dessin] = [await la.request('/'), await la.request('/assets/css/main.css')];
+      verifier('… la page et ses fichiers arrivent entiers', accueil.status === 200 && accueil.body.equals(fs.readFileSync(path.resolve(__dirname, '../index.html'))) && dessin.body.equals(fs.readFileSync(path.resolve(__dirname, '../assets/css/main.css'))), [accueil.status, dessin.status]);
+      const ici = (methode, chemin, corps, projet) => appel(methode, chemin, corps, projet, la);
+      const loin = (await ici('POST', 'projets/creer', { nom: 'Été à Łódź', type: 'serie' })).json.slug;
+      const saLa = Number((await ici('POST', 'saisons', { numero: 1, nom: 'Une' }, loin)).json.id);
+      const epLa = Number((await ici('POST', 'episodes', { saison_id: saLa, numero_episode: 1, titre: 'Un' }, loin)).json.id);
+      await ici('POST', 'upload', { episode_id: epLa, texte: scene('CUISINE', 'ZOÉ', 'Ça marche ? Жанна !') }, loin);
+      const envoi = (await la.request(`/api/index.php?path=projets/exporter&slug=${loin}&portee=tout`, { timeout: 60000 })).body;
+      const recu = JSON.parse((await la.request('/api/index.php?path=projets/apercu_import', { method: 'POST', body: envoi, headers: { 'content-type': 'application/octet-stream' }, timeout: 60000 })).body.toString());
+      const revenu = (await ici('POST', 'projets/importer', { jeton: recu.jeton, mode: 'nouveau', nom: 'Retour' })).json;
+      const texteRevenu = ((await ici('GET', 'episodes', undefined, revenu.slug)).json || [])[0]?.id;
+      verifier('… un projet s\'y écrit, s\'exporte et revient identique', /Жанна/.test((await ici('GET', `episodes/${texteRevenu}`, undefined, revenu.slug)).json?.texte_episode || '') && fs.existsSync(path.join(foyer, 'données', 'projets', loin)), { loin, recu, revenu });
+      const copiesLa = path.join(foyer, 'copies');
+      fs.mkdirSync(copiesLa);
+      const bilanLa = await require('./sauvegarde').sauvegarder(la, { dossier: copiesLa, frequence: 'jour', garder: 3 });
+      verifier('… et s\'y sauvegarde', bilanLa.projets === 3 && bilanLa.erreurs.length === 0, bilanLa);
+    } finally { await la.stop(); }
+    const plaintes = fs.readFileSync(path.join(foyer, 'php.log'), 'utf8').split('\n').filter(l => /PHP (Warning|Fatal|Deprecated|Notice)|Uncaught|Unable to load/.test(l));
+    verifier('… sans un seul avertissement de PHP', plaintes.length === 0, plaintes.slice(0, 5));
 
     // Le storyboard suit ses scènes quand le script change
     const A = scene('CUISINE', 'PAUL', 'Où est le sel ?', 'Je ne trouve rien.');
